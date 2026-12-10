@@ -13,6 +13,7 @@ pub struct Texel {
 pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
     let a = atlas as f32;
     let mut out = Vec::new();
+    let (mut tris, mut denbad) = (0usize, 0usize);
     for m in meshes {
         let uvs: Vec<[f32; 2]> = m.uvs.clone();
         for (t, uv) in m.indices.iter().zip(m.tri_uvs()) {
@@ -23,8 +24,9 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
             let y0 = ((uv0[1].min(uv1[1]).min(uv2[1]) * a).floor().max(0.0)) as i64;
             let y1 = ((uv0[1].max(uv1[1]).max(uv2[1]) * a).ceil().min(a - 1.0)) as i64;
             let _ = &uvs;
+            tris += 1;
             let den = (uv1[1] - uv2[1]) * (uv0[0] - uv2[0]) + (uv2[0] - uv1[0]) * (uv0[1] - uv2[1]);
-            if den.abs() < 1e-12 { continue; }
+            if den.abs() < 1e-12 { denbad += 1; continue; }
             for y in y0..=y1 {
                 for x in x0..=x1 {
                     let (px, py) = ((x as f32 + 0.5) / a, (y as f32 + 0.5) / a);
@@ -44,6 +46,9 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
                 }
             }
         }
+    }
+    if denbad == tris && tris > 0 {
+        eprintln!("texels: every triangle has degenerate UVs — unwrap the mesh (sculta `| unwrap()`) before baking");
     }
     out
 }

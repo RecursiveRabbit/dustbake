@@ -87,12 +87,45 @@ pub fn load(path: &std::path::Path) -> Result<Vec<Mesh>> {
             }
         }
     }
+    for m in out.iter_mut() {
+        let degenerate = if m.uvs.is_empty() { true } else {
+            let (mut u0, mut u1, mut v0, mut v1) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+            for uv in &m.uvs { u0=u0.min(uv[0]); u1=u1.max(uv[0]); v0=v0.min(uv[1]); v1=v1.max(uv[1]); }
+            (u1-u0).abs() < 1e-4 || (v1-v0).abs() < 1e-4
+        };
+        if degenerate { box_uvs(m); }
+    }
     pack_uvs(&mut out);
     Ok(out)
 }
 
 /// sculta unwraps each part into its own 0..1 chart. Overlapping charts make the atlas a
 /// composite, so pack every part into its own slot of one shared atlas.
+/// Box-projection UVs for meshes that ship none: per TRIANGLE axis, vertices split so
+/// every face gets a projection that cannot collapse.
+fn box_uvs(m: &mut Mesh) {
+    let (mut mn, mut mx) = ([f32::INFINITY;3], [f32::NEG_INFINITY;3]);
+    for p in &m.positions { for k in 0..3 { mn[k]=mn[k].min(p[k]); mx[k]=mx[k].max(p[k]); } }
+    let ext = [(mx[0]-mn[0]).max(1e-6),(mx[1]-mn[1]).max(1e-6),(mx[2]-mn[2]).max(1e-6)];
+    let (mut pos, mut uvs, mut idx) = (Vec::new(), Vec::new(), Vec::new());
+    for t in &m.indices {
+        let (a,b,c) = (m.positions[t[0] as usize], m.positions[t[1] as usize], m.positions[t[2] as usize]);
+        let e1 = [b[0]-a[0], b[1]-a[1], b[2]-a[2]];
+        let e2 = [c[0]-a[0], c[1]-a[1], c[2]-a[2]];
+        let n = [e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0]];
+        let an = [n[0].abs(), n[1].abs(), n[2].abs()];
+        let (ax, ay) = if an[1] >= an[0] && an[1] >= an[2] { (0,2) } else if an[0] >= an[2] { (1,2) } else { (0,1) };
+        let base = pos.len() as u32;
+        for &p in &[a,b,c] {
+            pos.push(p);
+            uvs.push([ (p[ax]-mn[ax])/ext[ax], (p[ay]-mn[ay])/ext[ay] ]);
+        }
+        idx.push([base, base+1, base+2]);
+    }
+    m.positions = pos; m.uvs = uvs; m.indices = idx;
+    m.normals.clear();
+}
+
 fn pack_uvs(meshes: &mut [Mesh]) {
     let n = meshes.len();
     if n == 0 { return; }

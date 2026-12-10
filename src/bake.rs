@@ -47,6 +47,13 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
             }
         }
     }
+    if out.is_empty() && tris > 0 {
+        let m = &meshes[0];
+        let (mut u0, mut u1, mut v0, mut v1) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+        for uv in &m.uvs { u0=u0.min(uv[0]); u1=u1.max(uv[0]); v0=v0.min(uv[1]); v1=v1.max(uv[1]); }
+        eprintln!("DEBUG tris={} uvs={} uv bbox u {:.3}..{:.3} v {:.3}..{:.3} sample {:?}",
+                  tris, m.uvs.len(), u0, u1, v0, v1, &m.uvs[..m.uvs.len().min(3)]);
+    }
     if denbad == tris && tris > 0 {
         eprintln!("texels: every triangle has degenerate UVs — unwrap the mesh (sculta `| unwrap()`) before baking");
     }

@@ -93,3 +93,17 @@ Rules: no *glow / bright / shiny* unless the asset is meant to emit; after the b
 `<out>/texels_<sha1(mesh bytes + cameras + atlas)>.bin`: magic `DTEX`, u32 version, u32
 atlas, u64 count, then per texel `(u32 x, u32 y, f32 x3 p)`.
 **Accept:** second bake produces a byte-identical atlas and runs in < 0.2 s for < 500 k texels.
+
+## Stage: plan (no generation)
+
+`dustbake plan model.glb` answers "which cameras can see this object" from geometry alone:
+for a grid of candidates (az every 30°, el ∈ −60…+80) it renders a 128² z-buffer, tests every
+face for facing + occlusion, and greedily picks the fewest cameras that cover every face.
+
+Output is a camera list in the same `az/el` form `views` consumes, plus an explicit count of
+faces **no camera can see**. Those are concavities, not camera mistakes: the answer is to
+model them shut, accept the fill, or add an interior camera — never to spend a generation
+on a view that cannot help.
+
+Measured: box (44 faces) → 4 cameras, 0 unreachable. Chair (98 faces) → 6 cameras,
+6 unreachable (the armrest gaps).

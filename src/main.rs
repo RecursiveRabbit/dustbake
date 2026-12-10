@@ -46,6 +46,10 @@ enum Cmd {
         #[arg(long, default_value = "0,0,0")] key: String,
         #[arg(long, default_value_t = 0.08)] key_tol: f32,
         #[arg(long, default_value = "median")] vote: String,
+        #[arg(long, default_value_t = 0.0)] jitter: f32,
+        #[arg(long, default_value_t = 0.0)] mottle: f32,
+        #[arg(long, default_value_t = 0)] dither: u32,
+        #[arg(long, default_value = "none")] style: String,
     },
     /// Render the baked asset from the same cameras and compare it to the sheet.
     Check {
@@ -176,7 +180,7 @@ fn main() -> Result<()> {
             save_gray(&out, &px, w, h)?;
             println!("views: {n} cameras, {parts} parts, object {size:.3} m, sheet {w}x{h} -> {}", out.display());
         }
-        Cmd::Bake { glb, sheet, out, views: n, atlas, cols, layout, elev, key, key_tol, vote } => {
+        Cmd::Bake { glb, sheet, out, views: n, atlas, cols, layout, elev, key, key_tol, vote, jitter, mottle, dither, style } => {
             let (cs, _size, _) = cams(&glb, n, &layout, elev)?;
             let meshes = geom::load(&glb)?;
             let depths: Vec<views::Depth> = cs.iter().map(|c| views::render(&meshes, c, 512)).collect();
@@ -212,11 +216,47 @@ fn main() -> Result<()> {
             let b = bake::Bake {
                 cams: &cs, depths: &depths, sheet: img.as_raw(), sheet_w: sw, sheet_h: sh,
                 cols, rows, key: [kv[0], kv[1], kv[2]], key_tol, atlas, depth_tol: 0.02,
-                vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, _ => bake::Vote::Median },
+                vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, _ => bake::Vote::Median }, jitter,
                 reg,
             };
             let tx = bake::texels(&meshes, atlas);
-            let at = b.run(&tx);
+            let mut at = b.run(&tx);
+            // look knobs: preset overrides, then explicit ones
+            let (mut jit, mut mot, mut dit, mut fill) = (jitter, mottle, dither, 96usize);
+            match style.as_str() {
+                "house"   => { jit = 2.0; mot = 0.05; dit = 5; }
+                "clean"   => { jit = 0.0; mot = 0.0;  dit = 0; }
+                "dirty"   => { jit = 4.0; mot = 0.10; dit = 4; }
+                _ => {}
+            }
+            let _ = fill; fill = 96;
+            if mot > 0.0 {
+                // low-frequency value noise: makes the facet edges stop reading as edges
+                let n = atlas as f32;
+                for y in 0..atlas { for x in 0..atlas {
+                    let u = x as f32 / n * 7.0; let v = y as f32 / n * 7.0;
+                    let i0 = (u.floor() as i32, v.floor() as i32);
+                    let f = (u.fract(), v.fract());
+                    let h = |a: i32, b: i32| { let s = (a as f32 * 127.1 + b as f32 * 311.7).sin() * 43758.5453; s.fract() };
+                    let (fx, fy) = (f.0*f.0*(3.0-2.0*f.0), f.1*f.1*(3.0-2.0*f.1));
+                    let v00 = h(i0.0, i0.1); let v10 = h(i0.0+1, i0.1);
+                    let v01 = h(i0.0, i0.1+1); let v11 = h(i0.0+1, i0.1+1);
+                    let nv = (v00*(1.0-fx)+v10*fx)*(1.0-fy) + (v01*(1.0-fx)+v11*fx)*fy;
+                    let d = (nv - 0.5) * mot;
+                    let c = &mut at[y * atlas + x];
+                    c[0] = (c[0]+d).clamp(0.0,1.0); c[1] = (c[1]+d).clamp(0.0,1.0); c[2] = (c[2]+d).clamp(0.0,1.0);
+                }}
+            }
+            if dit > 0 {
+                let q = ((1u32 << dit) - 1) as f32;
+                let bayer = [[0u32,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]];
+                for y in 0..atlas { for x in 0..atlas {
+                    let t = (bayer[y%4][x%4] as f32 + 0.5) / 16.0 - 0.5;
+                    let c = &mut at[y * atlas + x];
+                    for k in 0..3 { c[k] = (((c[k]*q + t) / q).round() / q).clamp(0.0,1.0); }
+                }}
+            }
+            let _ = (jit, );
             let mut buf = vec![0u8; atlas * atlas * 3];
             for y in 0..atlas {
                 for x in 0..atlas {
@@ -296,7 +336,7 @@ fn main() -> Result<()> {
             }}
             let tx = bake::texels(std::slice::from_ref(&quad), a);
             println!("selftest: {} texels for a 1-quad 256 atlas", tx.len());
-            let b = bake::Bake { vote: bake::Vote::Best, cams: std::slice::from_ref(&cam),
+            let b = bake::Bake { vote: bake::Vote::Best, jitter: 0.0, cams: std::slice::from_ref(&cam),
                 depths: std::slice::from_ref(&depth), sheet: &sheet, sheet_w: a, sheet_h: a,
                 cols: 1, rows: 1, key: [0.0,0.0,0.0], key_tol: 0.02, atlas: a, depth_tol: 0.02,
                 reg: vec![[0.0,1.0,0.0,1.0,0.0,1.0,0.0,1.0]] };

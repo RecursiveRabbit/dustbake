@@ -58,6 +58,8 @@ pub enum Vote { Median, Min, Best }
 
 pub struct Bake<'a> {
     pub vote: Vote,
+    /// per-view offset in sheet texels: creates view disagreement -> emergent weathering
+    pub jitter: f32,
     pub cams: &'a [Camera],
     pub depths: &'a [Depth],
     pub sheet: &'a [u8],
@@ -106,8 +108,16 @@ impl<'a> Bake<'a> {
                 let idx = py * d.size + px;
                 if d.mask[idx] == 0 { continue; }
                 if z > d.z[idx] + self.depth_tol { continue; } // hidden behind what this camera saw
-                let sx = (i % self.cols) * cw + ((u * cw as f32) as usize).min(cw - 1);
-                let sy = (i / self.cols) * ch + (((1.0 - v) * ch as f32) as usize).min(ch - 1);
+                // deterministic per-view offset: disagreement becomes grime, not error
+                let (jx, jy) = if self.jitter > 0.0 {
+                    let a = (i as f32 * 12.9898 + 78.233).sin() * 43758.5453;
+                    let b = (i as f32 * 39.3467 + 11.135).sin() * 24634.6345;
+                    ((a.fract() - 0.5) * 2.0 * self.jitter, (b.fract() - 0.5) * 2.0 * self.jitter)
+                } else { (0.0, 0.0) };
+                let ux = ((u * cw as f32) + jx).max(0.0).min(cw as f32 - 1.0) as usize;
+                let uy = (((1.0 - v) * ch as f32) + jy).max(0.0).min(ch as f32 - 1.0) as usize;
+                let sx = (i % self.cols) * cw + ux;
+                let sy = (i / self.cols) * ch + uy;
                 let o = (sy * self.sheet_w + sx) * 3;
                 let c = [
                     self.sheet[o] as f32 / 255.0,

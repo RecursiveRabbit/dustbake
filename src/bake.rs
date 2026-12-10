@@ -1,0 +1,135 @@
+//! Texel table + multi-view projection with a depth test and a median vote.
+use crate::geom::Mesh;
+use crate::views::{Camera, Depth};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Texel {
+    pub x: u32,
+    pub y: u32,
+    pub p: [f32; 3],
+}
+
+/// Every texel centre inside a UV triangle, with its 3D point. Cache this per mesh.
+pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
+    let a = atlas as f32;
+    let mut out = Vec::new();
+    for m in meshes {
+        let uvs: Vec<[f32; 2]> = m.uvs.clone();
+        for (t, uv) in m.indices.iter().zip(m.tri_uvs()) {
+            let (p0, p1, p2) = (m.positions[t[0] as usize], m.positions[t[1] as usize], m.positions[t[2] as usize]);
+            let (uv0, uv1, uv2) = uv;
+            let x0 = ((uv0[0].min(uv1[0]).min(uv2[0]) * a).floor().max(0.0)) as i64;
+            let x1 = ((uv0[0].max(uv1[0]).max(uv2[0]) * a).ceil().min(a - 1.0)) as i64;
+            let y0 = ((uv0[1].min(uv1[1]).min(uv2[1]) * a).floor().max(0.0)) as i64;
+            let y1 = ((uv0[1].max(uv1[1]).max(uv2[1]) * a).ceil().min(a - 1.0)) as i64;
+            let _ = &uvs;
+            let den = (uv1[1] - uv2[1]) * (uv0[0] - uv2[0]) + (uv2[0] - uv1[0]) * (uv0[1] - uv2[1]);
+            if den.abs() < 1e-12 { continue; }
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let (px, py) = ((x as f32 + 0.5) / a, (y as f32 + 0.5) / a);
+                    let w0 = ((uv1[1] - uv2[1]) * (px - uv2[0]) + (uv2[0] - uv1[0]) * (py - uv2[1])) / den;
+                    let w1 = ((uv2[1] - uv0[1]) * (px - uv2[0]) + (uv0[0] - uv2[0]) * (py - uv2[1])) / den;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 { continue; }
+                    out.push(Texel {
+                        x: x as u32,
+                        y: y as u32,
+                        p: [
+                            w0 * p0[0] + w1 * p1[0] + w2 * p2[0],
+                            w0 * p0[1] + w1 * p1[1] + w2 * p2[1],
+                            w0 * p0[2] + w1 * p1[2] + w2 * p2[2],
+                        ],
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+pub struct Bake<'a> {
+    pub cams: &'a [Camera],
+    pub depths: &'a [Depth],
+    pub sheet: &'a [u8],
+    pub sheet_w: usize,
+    pub sheet_h: usize,
+    pub cols: usize,
+    pub rows: usize,
+    pub key: [f32; 3],
+    pub key_tol: f32,
+    pub atlas: usize,
+    pub depth_tol: f32,
+}
+
+fn median(mut v: Vec<[f32; 3]>) -> Option<[f32; 3]> {
+    if v.is_empty() { return None; }
+    v.sort_by(|a, b| (a[0] + a[1] + a[2]).partial_cmp(&(b[0] + b[1] + b[2])).unwrap());
+    Some(v[v.len() / 2])
+}
+
+impl<'a> Bake<'a> {
+    pub fn run(&self, texels: &[Texel]) -> Vec<[f32; 3]> {
+        let a = self.atlas;
+        let mut atlas = vec![[0.0f32; 3]; a * a];
+        let cw = self.sheet_w / self.cols;
+        let ch = self.sheet_h / self.rows;
+        for t in texels {
+            let mut votes: Vec<[f32; 3]> = Vec::with_capacity(self.cams.len());
+            for (i, cam) in self.cams.iter().enumerate() {
+                let (x, y, z) = cam.project(t.p);
+                let (u, v) = (0.5 + x / cam.scale, 0.5 + y / cam.scale);
+                if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { continue; }
+                let d = &self.depths[i];
+                let px = ((u * d.size as f32) as usize).min(d.size - 1);
+                let py = (((1.0 - v) * d.size as f32) as usize).min(d.size - 1);
+                let idx = py * d.size + px;
+                if d.mask[idx] == 0 { continue; }
+                if z > d.z[idx] + self.depth_tol { continue; } // hidden behind what this camera saw
+                let sx = (i % self.cols) * cw + ((u * cw as f32) as usize).min(cw - 1);
+                let sy = (i / self.cols) * ch + (((1.0 - v) * ch as f32) as usize).min(ch - 1);
+                let o = (sy * self.sheet_w + sx) * 3;
+                let c = [
+                    self.sheet[o] as f32 / 255.0,
+                    self.sheet[o + 1] as f32 / 255.0,
+                    self.sheet[o + 2] as f32 / 255.0,
+                ];
+                let kd = ((c[0] - self.key[0]).powi(2) + (c[1] - self.key[1]).powi(2) + (c[2] - self.key[2]).powi(2)).sqrt();
+                if kd < self.key_tol { continue; }
+                votes.push(c);
+            }
+            if let Some(m) = median(votes) {
+                atlas[t.y as usize * a + t.x as usize] = m;
+            }
+        }
+        self.fill(&mut atlas);
+        atlas
+    }
+
+    /// Dilate colour into texels no camera saw. Counted, never hidden.
+    fn fill(&self, atlas: &mut [[f32; 3]]) {
+        let a = (atlas.len() as f64).sqrt() as usize;
+        for _ in 0..96 {
+            let mut changed = false;
+            let src = atlas.to_vec();
+            for y in 0..a {
+                for x in 0..a {
+                    let i = y * a + x;
+                    if src[i] != [0.0; 3] { continue; }
+                    let mut acc = [0.0; 3];
+                    let mut n = 0.0;
+                    for dy in -1i32..=1 {
+                        for dx in -1i32..=1 {
+                            let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                            if nx < 0 || ny < 0 || nx >= a as i32 || ny >= a as i32 { continue; }
+                            let c = src[ny as usize * a + nx as usize];
+                            if c != [0.0; 3] { acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; n += 1.0; }
+                        }
+                    }
+                    if n > 0.0 { atlas[i] = [acc[0] / n, acc[1] / n, acc[2] / n]; changed = true; }
+                }
+            }
+            if !changed { break; }
+        }
+    }
+}

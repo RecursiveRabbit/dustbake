@@ -1,0 +1,90 @@
+//! GLB loading: every primitive becomes a triangle list with its own UVs.
+use anyhow::{Context, Result};
+use gltf::mesh::Mode;
+
+#[derive(Clone, Debug, Default)]
+pub struct Mesh {
+    pub name: String,
+    pub positions: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<[u32; 3]>,
+}
+
+impl Mesh {
+    pub fn triangles(&self) -> impl Iterator<Item = ([f32; 3], [f32; 3], [f32; 3])> + '_ {
+        self.indices.iter().map(move |t| {
+            (
+                self.positions[t[0] as usize],
+                self.positions[t[1] as usize],
+                self.positions[t[2] as usize],
+            )
+        })
+    }
+    pub fn tri_uvs(&self) -> impl Iterator<Item = ([f32; 2], [f32; 2], [f32; 2])> + '_ {
+        self.indices.iter().map(move |t| {
+            (
+                self.uvs[t[0] as usize],
+                self.uvs[t[1] as usize],
+                self.uvs[t[2] as usize],
+            )
+        })
+    }
+}
+
+fn xform(p: [f32; 3], m: &[[f32; 4]; 4]) -> [f32; 3] {
+    [
+        m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+        m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+        m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+    ]
+}
+
+pub fn load(path: &std::path::Path) -> Result<Vec<Mesh>> {
+    let (doc, buffers, _images) = gltf::import(path).with_context(|| format!("import {}", path.display()))?;
+    let mut out = Vec::new();
+    for node in doc.nodes() {
+        let m: [[f32; 4]; 4] = node.transform().matrix();
+        if let Some(mesh) = node.mesh() {
+            for prim in mesh.primitives() {
+                if prim.mode() != Mode::Triangles {
+                    continue;
+                }
+                let reader = prim.reader(|b| Some(&buffers[b.index()]));
+                let positions: Vec<[f32; 3]> = match reader.read_positions() {
+                    Some(p) => p.map(|p| xform(p, &m)).collect(),
+                    None => continue,
+                };
+                let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
+                    Some(t) => t.into_f32().collect(),
+                    None => vec![[0.0, 0.0]; positions.len()],
+                };
+                let mut indices: Vec<[u32; 3]> = match reader.read_indices() {
+                    Some(i) => i.into_u32().collect::<Vec<u32>>().chunks(3).map(|c| [c[0], c[1], c[2]]).collect(),
+                    None => (0..positions.len() as u32).collect::<Vec<u32>>().chunks(3).map(|c| [c[0], c[1], c[2]]).collect(),
+                };
+                indices.retain(|t| (t[0] as usize) < positions.len() && (t[1] as usize) < positions.len() && (t[2] as usize) < positions.len());
+                out.push(Mesh {
+                    name: mesh.name().unwrap_or("part").to_string(),
+                    positions,
+                    uvs,
+                    indices,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn bounds(meshes: &[Mesh]) -> ([f32; 3], [f32; 3]) {
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    for m in meshes {
+        for p in &m.positions {
+            for i in 0..3 {
+                mn[i] = mn[i].min(p[i]);
+                mx[i] = mx[i].max(p[i]);
+            }
+        }
+    }
+    (mn, mx)
+}

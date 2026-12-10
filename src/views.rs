@@ -1,0 +1,128 @@
+//! Orthographic depth views: golden-angle cameras, z-buffer raster of the mesh.
+use crate::geom::Mesh;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Camera {
+    pub pos: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub fwd: [f32; 3],
+    pub scale: f32, // metres across the frame
+}
+
+#[derive(Clone)]
+pub struct Depth {
+    pub size: usize,
+    pub z: Vec<f32>,
+    pub mask: Vec<u8>,
+}
+
+/// Even sphere coverage with no mirrored pairs: az steps by the golden angle.
+pub fn golden(n: usize, elev_lo: f32, elev_hi: f32) -> Vec<(f32, f32)> {
+    (0..n)
+        .map(|i| {
+            let z = 1.0 - 2.0 * (i as f32 + 0.5) / n as f32;
+            let el = (z.asin().to_degrees() + 90.0) / 180.0 * (elev_hi - elev_lo) + elev_lo;
+            (((i as f32 * 137.507) % 360.0), el)
+        })
+        .collect()
+}
+
+fn norm(v: [f32; 3]) -> [f32; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-9);
+    [v[0] / l, v[1] / l, v[2] / l]
+}
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+pub fn camera(az_deg: f32, el_deg: f32, center: [f32; 3], dist: f32, scale: f32) -> Camera {
+    let (a, e) = (az_deg.to_radians(), el_deg.to_radians());
+    let dir = [e.cos() * a.cos(), e.cos() * a.sin(), e.sin()];
+    let pos = [center[0] + dir[0] * dist, center[1] + dir[1] * dist, center[2] + dir[2] * dist];
+    let fwd = norm([-dir[0], -dir[1], -dir[2]]);
+    let world_up = if fwd[2].abs() > 0.99 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+    let right = norm(cross(fwd, world_up));
+    let up = cross(right, fwd);
+    Camera { pos, right, up, fwd, scale }
+}
+
+impl Camera {
+    pub fn project(&self, p: [f32; 3]) -> (f32, f32, f32) {
+        let d = [p[0] - self.pos[0], p[1] - self.pos[1], p[2] - self.pos[2]];
+        (dot(d, self.right), dot(d, self.up), dot(d, self.fwd))
+    }
+}
+
+/// Nearest-surface z per pixel, plus a coverage mask.
+pub fn render(meshes: &[Mesh], cam: &Camera, size: usize) -> Depth {
+    let mut z = vec![f32::INFINITY; size * size];
+    let mut mask = vec![0u8; size * size];
+    let s = size as f32;
+    let to_px = |x: f32, y: f32| -> (f32, f32) {
+        ((0.5 + x / cam.scale) * s, (0.5 - y / cam.scale) * s)
+    };
+    for m in meshes {
+        for (a, b, c) in m.triangles() {
+            let (ax, ay, az) = cam.project(a);
+            let (bx, by, bz) = cam.project(b);
+            let (cx, cy, cz) = cam.project(c);
+            let (ax, ay) = to_px(ax, ay);
+            let (bx, by) = to_px(bx, by);
+            let (cx, cy) = to_px(cx, cy);
+            let minx = ax.min(bx).min(cx).floor().max(0.0) as i32;
+            let maxx = ax.max(bx).max(cx).ceil().min(s - 1.0) as i32;
+            let miny = ay.min(by).min(cy).floor().max(0.0) as i32;
+            let maxy = ay.max(by).max(cy).ceil().min(s - 1.0) as i32;
+            let den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+            if den.abs() < 1e-9 { continue; }
+            for py in miny..=maxy {
+                for px in minx..=maxx {
+                    let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+                    let w0 = ((by - cy) * (fx - cx) + (cx - bx) * (fy - cy)) / den;
+                    let w1 = ((cy - ay) * (fx - cx) + (ax - cx) * (fy - cy)) / den;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 { continue; }
+                    let zi = w0 * az + w1 * bz + w2 * cz;
+                    let idx = py as usize * size + px as usize;
+                    if zi < z[idx] { z[idx] = zi; mask[idx] = 1; }
+                }
+            }
+        }
+    }
+    Depth { size, z, mask }
+}
+
+impl Depth {
+    /// near = 1.0, background = 0.0, normalised over the covered pixels only.
+    pub fn normalised(&self) -> Vec<f32> {
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for i in 0..self.z.len() {
+            if self.mask[i] == 1 {
+                lo = lo.min(self.z[i]);
+                hi = hi.max(self.z[i]);
+            }
+        }
+        if !lo.is_finite() || hi - lo < 1e-6 { return vec![0.0; self.z.len()]; }
+        (0..self.z.len())
+            .map(|i| if self.mask[i] == 1 { (hi - self.z[i]) / (hi - lo) } else { 0.0 })
+            .collect()
+    }
+}
+
+/// Tile views row-major into one sheet. (Labels are added by the caller.)
+pub fn sheet(views: &[Vec<f32>], size: usize, cols: usize) -> (Vec<u8>, usize, usize) {
+    let rows = (views.len() + cols - 1) / cols;
+    let (w, h) = (cols * size, rows * size);
+    let mut out = vec![0u8; w * h];
+    for (i, v) in views.iter().enumerate() {
+        let (ox, oy) = ((i % cols) * size, (i / cols) * size);
+        for y in 0..size {
+            for x in 0..size {
+                out[(oy + y) * w + ox + x] = (v[y * size + x].clamp(0.0, 1.0) * 255.0) as u8;
+            }
+        }
+    }
+    (out, w, h)
+}

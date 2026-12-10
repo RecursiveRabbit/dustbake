@@ -53,7 +53,11 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
     out
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Vote { Median, Min, Best }
+
 pub struct Bake<'a> {
+    pub vote: Vote,
     pub cams: &'a [Camera],
     pub depths: &'a [Depth],
     pub sheet: &'a [u8],
@@ -65,6 +69,8 @@ pub struct Bake<'a> {
     pub key_tol: f32,
     pub atlas: usize,
     pub depth_tol: f32,
+    /// per view: [du0,du1,dv0,dv1, gu0,gu1,gv0,gv1] (normalised), mapping depth frame -> generated frame
+    pub reg: Vec<[f32; 8]>,
 }
 
 fn median(mut v: Vec<[f32; 3]>) -> Option<[f32; 3]> {
@@ -83,7 +89,12 @@ impl<'a> Bake<'a> {
             let mut votes: Vec<[f32; 3]> = Vec::with_capacity(self.cams.len());
             for (i, cam) in self.cams.iter().enumerate() {
                 let (x, y, z) = cam.project(t.p);
-                let (u, v) = (0.5 + x / cam.scale, 0.5 + y / cam.scale);
+                let (mut u, mut v) = (0.5 + x / cam.scale, 0.5 + y / cam.scale);
+                let r = &self.reg[i];
+                if r[1] - r[0] > 1e-4 && r[3] - r[2] > 1e-4 {
+                    u = (u - r[0]) / (r[1] - r[0]) * (r[5] - r[4]) + r[4];
+                    v = (v - r[2]) / (r[3] - r[2]) * (r[7] - r[6]) + r[6];
+                }
                 if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { continue; }
                 let d = &self.depths[i];
                 let px = ((u * d.size as f32) as usize).min(d.size - 1);
@@ -103,7 +114,18 @@ impl<'a> Bake<'a> {
                 if kd < self.key_tol { continue; }
                 votes.push(c);
             }
-            if let Some(m) = median(votes) {
+            let chosen = match self.vote {
+                Vote::Median => median(votes.clone()),
+                Vote::Min => {
+                    if votes.is_empty() { None } else {
+                        let mut lo = votes[0];
+                        for v in &votes { lo[0] = lo[0].min(v[0]); lo[1] = lo[1].min(v[1]); lo[2] = lo[2].min(v[2]); }
+                        Some(lo)
+                    }
+                }
+                Vote::Best => votes.first().copied(),
+            };
+            if let Some(m) = chosen {
                 atlas[t.y as usize * a + t.x as usize] = m;
             }
         }

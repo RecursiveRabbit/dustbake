@@ -54,7 +54,7 @@ pub struct Plan {
 }
 
 /// Greedy set cover over a candidate grid: fewest cameras that see every face.
-pub fn greedy(meshes: &[Mesh], centre: [f32; 3], size: f32, max_cams: usize, min_sep: f32) -> (Vec<(f32, f32)>, usize) {
+pub fn greedy(meshes: &[Mesh], centre: [f32; 3], size: f32, max_cams: usize, min_sep: f32, forced: &[(f32, f32)]) -> (Vec<(f32, f32)>, usize) {
     let fs = faces(meshes);
     let mut cands = Vec::new();
     for az in (0..360).step_by(30) {
@@ -69,6 +69,13 @@ pub fn greedy(meshes: &[Mesh], centre: [f32; 3], size: f32, max_cams: usize, min
     let vis: Vec<Vec<bool>> = cams.iter().map(|c| visible(meshes, &fs, c, 128, 0.02 * size)).collect();
     let mut covered = vec![false; fs.len()];
     let mut chosen: Vec<usize> = Vec::new();
+    // caller-named cameras come first and cannot be argued with
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    for (az, el) in forced {
+        let c = views::camera(*az, *el, centre, size * 4.0, size * 1.08);
+        for (cv, s) in covered.iter_mut().zip(visible(meshes, &fs, &c, 128, 0.02 * size)) { *cv |= s; }
+        out.push((*az, *el));
+    }
     loop {
         let mut best = None;
         let mut best_gain = 0;
@@ -93,5 +100,6 @@ pub fn greedy(meshes: &[Mesh], centre: [f32; 3], size: f32, max_cams: usize, min
         }
     }
     let unreachable = covered.iter().filter(|c| !**c).count();
-    (chosen.iter().map(|&i| cands[i]).collect(), unreachable)
+    out.extend(chosen.iter().map(|&i| cands[i]));
+    (out, unreachable)
 }

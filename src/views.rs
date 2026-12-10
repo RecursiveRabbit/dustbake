@@ -28,6 +28,15 @@ pub fn golden(n: usize, elev_lo: f32, elev_hi: f32) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// 3x3 ring: centre looks straight down, eight cameras above the plane only.
+pub fn ring(elev: f32) -> Vec<(f32, f32)> {
+    vec![
+        (315.0, elev), (0.0, elev), (45.0, elev),
+        (270.0, elev), (0.0, 89.9), (90.0, elev),
+        (225.0, elev), (180.0, elev), (135.0, elev),
+    ]
+}
+
 fn norm(v: [f32; 3]) -> [f32; 3] {
     let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-9);
     [v[0] / l, v[1] / l, v[2] / l]
@@ -39,10 +48,11 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2
 
 pub fn camera(az_deg: f32, el_deg: f32, center: [f32; 3], dist: f32, scale: f32) -> Camera {
     let (a, e) = (az_deg.to_radians(), el_deg.to_radians());
-    let dir = [e.cos() * a.cos(), e.cos() * a.sin(), e.sin()];
+    // glTF is Y-up: elevation runs in Y, azimuth in the XZ plane
+    let dir = [e.cos() * a.cos(), e.sin(), e.cos() * a.sin()];
     let pos = [center[0] + dir[0] * dist, center[1] + dir[1] * dist, center[2] + dir[2] * dist];
     let fwd = norm([-dir[0], -dir[1], -dir[2]]);
-    let world_up = if fwd[2].abs() > 0.99 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] };
+    let world_up = if fwd[1].abs() > 0.99 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
     let right = norm(cross(fwd, world_up));
     let up = cross(right, fwd);
     Camera { pos, right, up, fwd, scale }
@@ -125,4 +135,54 @@ pub fn sheet(views: &[Vec<f32>], size: usize, cols: usize) -> (Vec<u8>, usize, u
         }
     }
     (out, w, h)
+}
+
+/// Colour raster of the textured mesh from one camera, sampling an RGB atlas.
+pub fn render_colour(meshes: &[Mesh], cam: &Camera, size: usize, atlas: &[u8], an: usize) -> (Vec<u8>, Vec<u8>) {
+    let mut z = vec![f32::INFINITY; size * size];
+    let mut mask = vec![0u8; size * size];
+    let mut rgb = vec![0u8; size * size * 3];
+    let s = size as f32;
+    let to_px = |x: f32, y: f32| -> (f32, f32) { ((0.5 + x / cam.scale) * s, (0.5 - y / cam.scale) * s) };
+    for m in meshes {
+        let uvs = m.tri_uvs();
+        for (tri, uv) in m.triangles().zip(uvs) {
+            let (a, b, c) = tri;
+            let (ax, ay, az) = cam.project(a);
+            let (bx, by, bz) = cam.project(b);
+            let (cx, cy, cz) = cam.project(c);
+            let (ax, ay) = to_px(ax, ay);
+            let (bx, by) = to_px(bx, by);
+            let (cx, cy) = to_px(cx, cy);
+            let (uv0, uv1, uv2) = uv;
+            let minx = ax.min(bx).min(cx).floor().max(0.0) as i32;
+            let maxx = ax.max(bx).max(cx).ceil().min(s - 1.0) as i32;
+            let miny = ay.min(by).min(cy).floor().max(0.0) as i32;
+            let maxy = ay.max(by).max(cy).ceil().min(s - 1.0) as i32;
+            let den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+            if den.abs() < 1e-9 { continue; }
+            for py in miny..=maxy {
+                for px in minx..=maxx {
+                    let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+                    let w0 = ((by - cy) * (fx - cx) + (cx - bx) * (fy - cy)) / den;
+                    let w1 = ((cy - ay) * (fx - cx) + (ax - cx) * (fy - cy)) / den;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 { continue; }
+                    let zi = w0 * az + w1 * bz + w2 * cz;
+                    let idx = py as usize * size + px as usize;
+                    if zi < z[idx] {
+                        z[idx] = zi; mask[idx] = 1;
+                        let u = w0 * uv0[0] + w1 * uv1[0] + w2 * uv2[0];
+                        let v = w0 * uv0[1] + w1 * uv1[1] + w2 * uv2[1];
+                        let tx = ((u.clamp(0.0, 0.999) * an as f32) as usize).min(an - 1);
+                        let ty = (((1.0 - v.clamp(0.0, 0.999)) * an as f32) as usize).min(an - 1);
+                        let o = (ty * an + tx) * 3;
+                        let d = idx * 3;
+                        rgb[d] = atlas[o]; rgb[d + 1] = atlas[o + 1]; rgb[d + 2] = atlas[o + 2];
+                    }
+                }
+            }
+        }
+    }
+    (rgb, mask)
 }

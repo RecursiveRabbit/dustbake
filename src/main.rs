@@ -4,6 +4,10 @@ mod http;
 mod export;
 mod geom;
 mod views;
+mod normals;
+mod plan;
+mod label;
+mod check;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -25,6 +29,9 @@ enum Cmd {
         #[arg(long, default_value_t = 8)] views: usize,
         #[arg(long, default_value_t = 512)] tile: usize,
         #[arg(long, default_value_t = 4)] cols: usize,
+        #[arg(long, default_value = "ring")] layout: String,
+        #[arg(long, default_value_t = 35.0)] elev: f32,
+        #[arg(long, default_value_t = true)] labels: bool,
     },
     /// Project a generated sheet back onto the UV atlas.
     Bake {
@@ -34,9 +41,44 @@ enum Cmd {
         #[arg(long, default_value_t = 8)] views: usize,
         #[arg(long, default_value_t = 1024)] atlas: usize,
         #[arg(long, default_value_t = 4)] cols: usize,
+        #[arg(long, default_value = "ring")] layout: String,
+        #[arg(long, default_value_t = 35.0)] elev: f32,
         #[arg(long, default_value = "0,0,0")] key: String,
         #[arg(long, default_value_t = 0.08)] key_tol: f32,
+        #[arg(long, default_value = "median")] vote: String,
     },
+    /// Render the baked asset from the same cameras and compare it to the sheet.
+    Check {
+        glb: PathBuf,
+        atlas: PathBuf,
+        sheet: PathBuf,
+        out: PathBuf,
+        #[arg(long, default_value_t = 8)] views: usize,
+        #[arg(long, default_value_t = 4)] cols: usize,
+        #[arg(long, default_value = "ring")] layout: String,
+        #[arg(long, default_value_t = 35.0)] elev: f32,
+        #[arg(long, default_value = "0,0,0")] key: String,
+        #[arg(long, default_value_t = 0.08)] key_tol: f32,
+        #[arg(long, default_value_t = 512)] tile: usize,
+    },
+    /// Render camera-space normal maps (MOSS normal control maps).
+    Normals {
+        glb: PathBuf,
+        out: PathBuf,
+        #[arg(long, default_value_t = 8)] views: usize,
+        #[arg(long, default_value_t = 512)] tile: usize,
+        #[arg(long, default_value_t = 4)] cols: usize,
+    },
+    /// Choose the fewest cameras that see every face, without generating anything.
+    Plan {
+        glb: PathBuf,
+        #[arg(long, default_value_t = 8)] max_cams: usize,
+        #[arg(long, default_value_t = 25.0)] min_sep: f32,
+        /// Force a camera, e.g. --view 0/0 (front) --view 180/0 (back)
+        #[arg(long = "view")] views_forced: Vec<String>,
+    },
+    /// Four-assertion unit test of the UV -> sheet mapping (no GLB, no model).
+    Selftest,
     /// Full pipeline: sculta source -> glb -> views -> (MOSS) -> bake.
     Run {
         sculta: PathBuf,
@@ -49,12 +91,17 @@ enum Cmd {
     },
 }
 
-fn cams(glb: &PathBuf, n: usize) -> Result<(Vec<views::Camera>, f32, usize)> {
+fn cams(glb: &PathBuf, n: usize, layout: &str, elev: f32) -> Result<(Vec<views::Camera>, f32, usize)> {
     let meshes = geom::load(glb)?;
     let (mn, mx) = geom::bounds(&meshes);
     let center = [(mn[0] + mx[0]) / 2.0, (mn[1] + mx[1]) / 2.0, (mn[2] + mx[2]) / 2.0];
     let size = (mx[0] - mn[0]).max(mx[1] - mn[1]).max(mx[2] - mn[2]);
-    let list = views::golden(n, -70.0, 70.0);
+    let list = match layout {
+        "ring" => views::ring(elev),
+        "top" => vec![(0.0f32, 89.9f32)],
+        "front" => vec![(0.0f32, 10.0f32)],
+        _ => views::golden(n, 0.0, elev.max(1.0)),
+    };
     let cs = list
         .iter()
         .map(|(az, el)| views::camera(*az, *el, center, size * 4.0, size * 1.08))
@@ -68,28 +115,105 @@ fn save_gray(path: &PathBuf, px: &[u8], w: usize, h: usize) -> Result<()> {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Views { glb, out, views: n, tile, cols } => {
-            let (cs, size, parts) = cams(&glb, n)?;
+        Cmd::Normals { glb, out, views: n, tile, cols } => {
+            let meshes = geom::load(&glb)?;
+            let (mn, mx) = geom::bounds(&meshes);
+            let centre = [(mn[0]+mx[0])/2.0, (mn[1]+mx[1])/2.0, (mn[2]+mx[2])/2.0];
+            let size = (mx[0]-mn[0]).max(mx[1]-mn[1]).max(mx[2]-mn[2]);
+            let list = views::golden(n, -70.0, 70.0);
+            let rows = (n + cols - 1) / cols;
+            let (w, h) = (cols * tile, rows * tile);
+            let mut sheet = vec![0u8; w * h * 3];
+            for (i, (az, el)) in list.iter().enumerate() {
+                let cam = views::camera(*az, *el, centre, size * 4.0, size * 1.08);
+                let t = normals::render(&meshes, &cam, tile);
+                let (ox, oy) = ((i % cols) * tile, (i / cols) * tile);
+                for y in 0..tile {
+                    let src = y * tile * 3;
+                    let dst = ((oy + y) * w + ox) * 3;
+                    sheet[dst..dst + tile * 3].copy_from_slice(&t[src..src + tile * 3]);
+                }
+            }
+            image::save_buffer(&out, &sheet, w as u32, h as u32, image::ColorType::Rgb8)?;
+            println!("normals: {n} views, {w}x{h} -> {}", out.display());
+        }
+        Cmd::Plan { glb, max_cams, min_sep, views_forced } => {
+            let meshes = geom::load(&glb)?;
+            let (mn, mx) = geom::bounds(&meshes);
+            let centre = [(mn[0]+mx[0])/2.0, (mn[1]+mx[1])/2.0, (mn[2]+mx[2])/2.0];
+            let size = (mx[0]-mn[0]).max(mx[1]-mn[1]).max(mx[2]-mn[2]);
+            let forced: Vec<(f32, f32)> = views_forced.iter().filter_map(|v| {
+                let mut it = v.split('/');
+                Some((it.next()?.trim().parse().ok()?, it.next()?.trim().parse().ok()?))
+            }).collect();
+            let (cams, unreachable) = plan::greedy(&meshes, centre, size, max_cams, min_sep, &forced);
+            println!("plan: {} cameras, {} faces unreachable: {:?}", cams.len(), unreachable,
+                     cams.iter().map(|(a,e)| format!("{a:.0}/{e:+.0}")).collect::<Vec<_>>());
+        }
+        Cmd::Views { glb, out, views: n, tile, cols, layout, elev, labels } => {
+            let (cs, size, parts) = cams(&glb, n, &layout, elev)?;
             let meshes = geom::load(&glb)?;
             let mut planes = Vec::new();
             for c in &cs {
                 planes.push(views::render(&meshes, c, tile).normalised());
             }
-            let (px, w, h) = views::sheet(&planes, tile, cols);
+            let (mut px, w, h) = views::sheet(&planes, tile, cols);
+            if labels {
+                let sc = (tile / 170).max(1);
+                let angles = match layout.as_str() {
+                    "ring" => views::ring(elev),
+                    "top" => vec![(0.0f32, 89.9f32)],
+                    "front" => vec![(0.0f32, 10.0f32)],
+                    _ => views::golden(n, 0.0, elev.max(1.0)),
+                };
+                for (i, (az, el)) in angles.iter().enumerate() {
+                    let txt = if *el >= 89.0 { "TOP-DOWN".to_string() } else { format!("AZ {:.0} EL {:+.0}", az, el) };
+                    let x = (i % cols) * tile + 8 * sc;
+                    let y = (i / cols) * tile + 6 * sc;
+                    label::draw_text(&mut px, w, h, x, y, sc, &txt);
+                }
+            }
             save_gray(&out, &px, w, h)?;
             println!("views: {n} cameras, {parts} parts, object {size:.3} m, sheet {w}x{h} -> {}", out.display());
         }
-        Cmd::Bake { glb, sheet, out, views: n, atlas, cols, key, key_tol } => {
-            let (cs, _size, _) = cams(&glb, n)?;
+        Cmd::Bake { glb, sheet, out, views: n, atlas, cols, layout, elev, key, key_tol, vote } => {
+            let (cs, _size, _) = cams(&glb, n, &layout, elev)?;
             let meshes = geom::load(&glb)?;
             let depths: Vec<views::Depth> = cs.iter().map(|c| views::render(&meshes, c, 512)).collect();
             let img = image::open(&sheet)?.to_rgb8();
             let (sw, sh) = (img.width() as usize, img.height() as usize);
-            let rows = (n + cols - 1) / cols;
+            let rows = (cs.len() + cols - 1) / cols;
             let kv: Vec<f32> = key.split(',').map(|s| s.trim().parse().unwrap_or(0.0)).collect();
+            // registration: depth frame bbox -> generated frame bbox, per view
+            let cw = sw / cols; let chh = sh / rows;
+            let mut reg = Vec::new();
+            for i in 0..cs.len() {
+                let d = &depths[i];
+                let (mut dx0, mut dx1, mut dy0, mut dy1) = (1f32, 0f32, 1f32, 0f32);
+                for py in 0..d.size { for px in 0..d.size {
+                    if d.mask[py * d.size + px] == 1 {
+                        let u = px as f32 / d.size as f32; let v = 1.0 - py as f32 / d.size as f32;
+                        dx0 = dx0.min(u); dx1 = dx1.max(u); dy0 = dy0.min(v); dy1 = dy1.max(v);
+                    }
+                }}
+                let (mut gx0, mut gx1, mut gy0, mut gy1) = (1f32, 0f32, 1f32, 0f32);
+                for y in (chh/8)..chh { for x in 0..cw {
+                    let sx = (i % cols) * cw + x; let sy = (i / cols) * chh + y;
+                    let o = (sy * sw + sx) * 3;
+                    let c = [img.as_raw()[o] as f32/255.0, img.as_raw()[o+1] as f32/255.0, img.as_raw()[o+2] as f32/255.0];
+                    let kd = ((c[0]-kv[0]).powi(2) + (c[1]-kv[1]).powi(2) + (c[2]-kv[2]).powi(2)).sqrt();
+                    if kd > key_tol {
+                        let u = x as f32 / cw as f32; let v = 1.0 - y as f32 / chh as f32;
+                        gx0 = gx0.min(u); gx1 = gx1.max(u); gy0 = gy0.min(v); gy1 = gy1.max(v);
+                    }
+                }}
+                reg.push([dx0, dx1, dy0, dy1, gx0, gx1, gy0, gy1]);
+            }
             let b = bake::Bake {
                 cams: &cs, depths: &depths, sheet: img.as_raw(), sheet_w: sw, sheet_h: sh,
                 cols, rows, key: [kv[0], kv[1], kv[2]], key_tol, atlas, depth_tol: 0.02,
+                vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, _ => bake::Vote::Median },
+                reg,
             };
             let tx = bake::texels(&meshes, atlas);
             let at = b.run(&tx);
@@ -106,6 +230,91 @@ fn main() -> Result<()> {
             image::save_buffer(&out, &buf, atlas as u32, atlas as u32, image::ColorType::Rgb8)?;
             let covered = tx.iter().count();
             println!("bake: {} texels, atlas {atlas}^2 -> {}", covered, out.display());
+        }
+        Cmd::Check { glb, atlas, sheet, out, views: n, cols, layout, elev, key, key_tol, tile } => {
+            let (cs, _size, _) = cams(&glb, n, &layout, elev)?;
+            let meshes = geom::load(&glb)?;
+            let at = image::open(&atlas)?.to_rgb8();
+            let an = at.width() as usize;
+            let sh = image::open(&sheet)?.to_rgb8();
+            let (sw, shh) = (sh.width() as usize, sh.height() as usize);
+            let kv: Vec<f32> = key.split(',').map(|s| s.trim().parse().unwrap_or(0.0)).collect();
+            let cw = sw / cols; let chh = shh / ((cs.len() + cols - 1) / cols);
+            let mut reg = Vec::new();
+            for i in 0..cs.len() {
+                let d = views::render(&meshes, &cs[i], tile);
+                let (mut dx0, mut dx1, mut dy0, mut dy1) = (1f32, 0f32, 1f32, 0f32);
+                for py in 0..d.size { for px in 0..d.size {
+                    if d.mask[py * d.size + px] == 1 {
+                        let u = px as f32 / d.size as f32; let v = 1.0 - py as f32 / d.size as f32;
+                        dx0 = dx0.min(u); dx1 = dx1.max(u); dy0 = dy0.min(v); dy1 = dy1.max(v);
+                    }
+                }}
+                let (mut gx0, mut gx1, mut gy0, mut gy1) = (1f32, 0f32, 1f32, 0f32);
+                for y in (chh/8)..chh { for x in 0..cw {
+                    let sx = (i % cols) * cw + x; let sy = (i / cols) * chh + y;
+                    let o = (sy * sw + sx) * 3;
+                    let c = [sh.as_raw()[o] as f32/255.0, sh.as_raw()[o+1] as f32/255.0, sh.as_raw()[o+2] as f32/255.0];
+                    let kd = ((c[0]-kv[0]).powi(2)+(c[1]-kv[1]).powi(2)+(c[2]-kv[2]).powi(2)).sqrt();
+                    if kd > key_tol {
+                        let u = x as f32 / cw as f32; let v = 1.0 - y as f32 / chh as f32;
+                        gx0 = gx0.min(u); gx1 = gx1.max(u); gy0 = gy0.min(v); gy1 = gy1.max(v);
+                    }
+                }}
+                reg.push([dx0, dx1, dy0, dy1, gx0, gx1, gy0, gy1]);
+            }
+            let (rep, cmp) = check::run(&meshes, &cs, at.as_raw(), an, sh.as_raw(), sw, shh, cols,
+                                        [kv[0], kv[1], kv[2]], key_tol, tile, &reg)?;
+            std::fs::write(&out, serde_json::to_string_pretty(&rep)?)?;
+            cmp.save(out.with_extension("compare.png"))?;
+            println!("check: {} views, min iou {:.3}, min corr {:.3}, ok {} -> {}",
+                     rep.views.len(), rep.min_iou, rep.min_corr, rep.ok, out.display());
+            for v in &rep.views {
+                println!("  view {}: iou {:.3} corr {:.3} diff {:.3} covered {:.3}",
+                         v.view, v.iou, v.corr, v.mean_abs_diff, v.covered);
+            }
+            if !rep.ok { std::process::exit(2); }
+        }
+        Cmd::Selftest => {
+            // one quad, UVs 0..1, four coloured quadrants in the sheet
+            let quad = geom::Mesh {
+                name: "quad".into(),
+                positions: vec![[-0.5,0.0,-0.5],[0.5,0.0,-0.5],[0.5,0.0,0.5],[-0.5,0.0,0.5]],
+                uvs: vec![[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,1.0]],
+                normals: vec![[0.0,1.0,0.0];4],
+                indices: vec![[0,1,2],[0,2,3]],
+            };
+            let cam = views::camera(0.0, 89.9, [0.0,0.0,0.0], 10.0, 1.0);
+            let depth = views::render(std::slice::from_ref(&quad), &cam, 256);
+            let a = 256usize;
+            let mut sheet = vec![0u8; a*a*3];
+            for y in 0..a { for x in 0..a {
+                let c: [u8;3] = match (x < a/2, y < a/2) {
+                    (true,true) => [255,0,0], (false,true) => [0,255,0],
+                    (true,false) => [0,0,255], (false,false) => [255,255,0] };
+                let o=(y*a+x)*3; sheet[o]=c[0]; sheet[o+1]=c[1]; sheet[o+2]=c[2];
+            }}
+            let tx = bake::texels(std::slice::from_ref(&quad), a);
+            println!("selftest: {} texels for a 1-quad 256 atlas", tx.len());
+            let b = bake::Bake { vote: bake::Vote::Best, cams: std::slice::from_ref(&cam),
+                depths: std::slice::from_ref(&depth), sheet: &sheet, sheet_w: a, sheet_h: a,
+                cols: 1, rows: 1, key: [0.0,0.0,0.0], key_tol: 0.02, atlas: a, depth_tol: 0.02,
+                reg: vec![[0.0,1.0,0.0,1.0,0.0,1.0,0.0,1.0]] };
+            let at = b.run(&tx);
+            let get = |u: f32, v: f32| -> [f32;3] {
+                let x = (u*(a as f32-1.0)) as usize; let y = ((1.0-v)*(a as f32-1.0)) as usize;
+                at[y*a+x]
+            };
+            let cases = [((0.25,0.75),[1.0,0.0,0.0],"red TL"), ((0.75,0.75),[0.0,1.0,0.0],"green TR"),
+                         ((0.25,0.25),[0.0,0.0,1.0],"blue BL"), ((0.75,0.25),[1.0,1.0,0.0],"yellow BR")];
+            let mut fails = 0;
+            for ((u,v),exp,label) in cases {
+                let got = get(u,v);
+                let ok = (got[0]-exp[0]).abs()<0.2 && (got[1]-exp[1]).abs()<0.2 && (got[2]-exp[2]).abs()<0.2;
+                println!("  {label}: uv({u},{v}) got {:?} want {:?} {}", got.map(|x| (x*255.0) as i32), exp.map(|x| (x*255.0) as i32), if ok {"OK"} else {"FAIL"});
+                if !ok { fails += 1; }
+            }
+            if fails > 0 { std::process::exit(2); }
         }
         Cmd::Run { sculta, desc, out, views: n, atlas, graph, comfy } => {
             std::fs::create_dir_all(&out)?;

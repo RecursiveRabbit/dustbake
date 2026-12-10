@@ -253,7 +253,7 @@ fn main() -> Result<()> {
                 for y in 0..atlas { for x in 0..atlas {
                     let t = (bayer[y%4][x%4] as f32 + 0.5) / 16.0 - 0.5;
                     let c = &mut at[y * atlas + x];
-                    for k in 0..3 { c[k] = (((c[k]*q + t) / q).round() / q).clamp(0.0,1.0); }
+                    for k in 0..3 { c[k] = ((c[k]*q + t).round() / q).clamp(0.0,1.0); }
                 }}
             }
             let _ = (jit, );

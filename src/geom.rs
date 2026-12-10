@@ -69,7 +69,7 @@ pub fn load(path: &std::path::Path) -> Result<Vec<Mesh>> {
                 };
                 // glTF UV origin is top-left; our rasteriser and Blender are bottom-left.
                 let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
-                    Some(t) => t.into_f32().map(|uv| [uv[0], 1.0 - uv[1]]).collect(),
+                    Some(t) => t.into_f32().collect(),
                     None => vec![[0.0, 0.0]; positions.len()],
                 };
                 let mut indices: Vec<[u32; 3]> = match reader.read_indices() {

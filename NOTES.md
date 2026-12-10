@@ -22,3 +22,17 @@ Sculta source + one sentence -> depth views -> MOSS -> baked atlas -> GLB.
 Gradients and mean values survive a broken warp. Only per-pixel unique colour exposes it.
 The four-assertion unit test (`dustbake selftest`) is the right first test; its current
 expectations assume UV u maps to sheet x, which the top-down camera mirrors.
+
+## 2026-12-10 (second pass, after a code review)
+Fixed and measured:
+- `check.rs`: union counted intersection pixels twice, so a perfect match scored 0.5 and the
+  0.90 gate was unreachable. IoU on the noise test went 0.468 -> **0.881**.
+- `bake.rs`: painted state is now a mask, not "colour == black" (black materials survive).
+- `bake.rs`: depth test uses the depth-frame uv; registration only remaps the sheet lookup.
+
+Still open: correspondence. On a random-colour sheet the render correlates 0.17 with the
+sheet while IoU is 0.88 — the shape lands, the colours inside it do not. Circle-shaped tests
+cannot see a mirror, which is why IoU stayed healthy while correlation died.
+
+Next suspects, in order: the UV<->vertex pairing in `texels()`, then the sampler's v
+convention (load flip and render flip currently cancel, which hides which one is wrong).

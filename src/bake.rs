@@ -83,22 +83,26 @@ impl<'a> Bake<'a> {
     pub fn run(&self, texels: &[Texel]) -> Vec<[f32; 3]> {
         let a = self.atlas;
         let mut atlas = vec![[0.0f32; 3]; a * a];
+        let mut painted = vec![0u8; a * a];
         let cw = self.sheet_w / self.cols;
         let ch = self.sheet_h / self.rows;
         for t in texels {
             let mut votes: Vec<[f32; 3]> = Vec::with_capacity(self.cams.len());
             for (i, cam) in self.cams.iter().enumerate() {
                 let (x, y, z) = cam.project(t.p);
-                let (mut u, mut v) = (0.5 + x / cam.scale, 0.5 + y / cam.scale);
+                // depth frame (what the depth buffer was rendered in)
+                let (ud, vd) = (0.5 + x / cam.scale, 0.5 + y / cam.scale);
+                // generated frame (where MOSS drew it)
+                let mut u = ud; let mut v = vd;
                 let r = &self.reg[i];
                 if r[1] - r[0] > 1e-4 && r[3] - r[2] > 1e-4 {
-                    u = (u - r[0]) / (r[1] - r[0]) * (r[5] - r[4]) + r[4];
-                    v = (v - r[2]) / (r[3] - r[2]) * (r[7] - r[6]) + r[6];
+                    u = (ud - r[0]) / (r[1] - r[0]) * (r[5] - r[4]) + r[4];
+                    v = (vd - r[2]) / (r[3] - r[2]) * (r[7] - r[6]) + r[6];
                 }
                 if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { continue; }
                 let d = &self.depths[i];
-                let px = ((u * d.size as f32) as usize).min(d.size - 1);
-                let py = (((1.0 - v) * d.size as f32) as usize).min(d.size - 1);
+                let px = ((ud * d.size as f32) as usize).min(d.size - 1);
+                let py = (((1.0 - vd) * d.size as f32) as usize).min(d.size - 1);
                 let idx = py * d.size + px;
                 if d.mask[idx] == 0 { continue; }
                 if z > d.z[idx] + self.depth_tol { continue; } // hidden behind what this camera saw
@@ -126,15 +130,16 @@ impl<'a> Bake<'a> {
                 Vote::Best => votes.first().copied(),
             };
             if let Some(m) = chosen {
-                atlas[t.y as usize * a + t.x as usize] = m;
+                let i = t.y as usize * a + t.x as usize;
+                atlas[i] = m; painted[i] = 1;
             }
         }
-        self.fill(&mut atlas);
+        self.fill(&mut atlas, &mut painted);
         atlas
     }
 
     /// Dilate colour into texels no camera saw. Counted, never hidden.
-    fn fill(&self, atlas: &mut [[f32; 3]]) {
+    fn fill(&self, atlas: &mut [[f32; 3]], painted: &mut [u8]) {
         let a = (atlas.len() as f64).sqrt() as usize;
         for _ in 0..96 {
             let mut changed = false;
@@ -142,7 +147,7 @@ impl<'a> Bake<'a> {
             for y in 0..a {
                 for x in 0..a {
                     let i = y * a + x;
-                    if src[i] != [0.0; 3] { continue; }
+                    if painted[i] == 1 { continue; }
                     let mut acc = [0.0; 3];
                     let mut n = 0.0;
                     for dy in -1i32..=1 {
@@ -150,10 +155,10 @@ impl<'a> Bake<'a> {
                             let (nx, ny) = (x as i32 + dx, y as i32 + dy);
                             if nx < 0 || ny < 0 || nx >= a as i32 || ny >= a as i32 { continue; }
                             let c = src[ny as usize * a + nx as usize];
-                            if c != [0.0; 3] { acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; n += 1.0; }
+                            if painted[ny as usize * a + nx as usize] == 1 { acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; n += 1.0; }
                         }
                     }
-                    if n > 0.0 { atlas[i] = [acc[0] / n, acc[1] / n, acc[2] / n]; changed = true; }
+                    if n > 0.0 { atlas[i] = [acc[0] / n, acc[1] / n, acc[2] / n]; painted[i] = 1; changed = true; }
                 }
             }
             if !changed { break; }

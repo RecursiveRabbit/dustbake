@@ -57,8 +57,8 @@ pub fn run(
                 let ry = (((1.0 - vd) * tile as f32) as usize).min(tile - 1);
                 let ri = (ry * tile + rx) * 3;
                 let rm = mask[ry * tile + rx] == 1 && ud >= 0.0 && ud <= 1.0 && vd >= 0.0 && vd <= 1.0;
-                if obj { uni += 1; }
-                if rm { uni += 1; cov += 1; }
+                if obj || rm { uni += 1; }
+                if rm { cov += 1; }
                 if obj && rm { inter += 1; }
                 if obj && rm {
                     let l1 = (sc[0] + sc[1] + sc[2]) / 3.0;

@@ -1,0 +1,31 @@
+{
+  "name": "dial",
+  "object": "assets/parts/sculta_dial.glb",
+  "views": 9,
+  "tile": 512,
+  "atlas": 512,
+  "elev_range": [
+    -70,
+    70
+  ],
+  "key_rgb": [
+    0,
+    0,
+    0
+  ],
+  "key_tol": 0.08,
+  "source": "renders/dial_lark/dial_moss.png",
+  "grid": [
+    3,
+    3
+  ],
+  "out_dir": "renders/dial_lark",
+  "fit": 1.12,
+  "spin_frames": 48,
+  "render_atlas": "",
+  "render_out": "",
+  "render_res": [
+    600,
+    600
+  ]
+}

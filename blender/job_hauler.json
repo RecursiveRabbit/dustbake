@@ -1,0 +1,31 @@
+{
+  "name": "hauler",
+  "object": "assets/kenney_space/space/craft_cargoA.glb",
+  "views": 16,
+  "tile": 512,
+  "atlas": 1024,
+  "elev_range": [
+    -70,
+    70
+  ],
+  "key_rgb": [
+    0,
+    0,
+    0
+  ],
+  "key_tol": 0.02,
+  "source": "renders/hauler/evans_macbook_2.png",
+  "grid": [
+    4,
+    4
+  ],
+  "out_dir": "renders/hauler",
+  "fit": 1.08,
+  "spin_frames": 48,
+  "render_atlas": "renders/hauler/hauler_atlas_v2.png",
+  "render_out": "renders/button/r_brass.png",
+  "render_res": [
+    600,
+    600
+  ]
+}

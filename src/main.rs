@@ -104,7 +104,9 @@ fn cams(glb: &PathBuf, n: usize, layout: &str, elev: f32) -> Result<(Vec<views::
         "ring" => views::ring(elev),
         "top" => vec![(0.0f32, 89.9f32)],
         "front" => vec![(0.0f32, 10.0f32)],
-        _ => views::golden(n, 0.0, elev.max(1.0)),
+        // must match the generator used by `views`, or every sample lands on the
+        // wrong part of its panel: the sheet spans elevations -70..+70
+        _ => views::golden(n, -70.0, 70.0),
     };
     let cs = list
         .iter()

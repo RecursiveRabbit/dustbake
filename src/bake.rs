@@ -29,13 +29,21 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
             tris += 1;
             let den = (uv1[1] - uv2[1]) * (uv0[0] - uv2[0]) + (uv2[0] - uv1[0]) * (uv0[1] - uv2[1]);
             if den.abs() < 1e-12 { denbad += 1; continue; }
+            let eps = 0.5 / a;
+            let e12 = ((uv1[0]-uv2[0]).powi(2) + (uv1[1]-uv2[1]).powi(2)).sqrt();
+            let e20 = ((uv2[0]-uv0[0]).powi(2) + (uv2[1]-uv0[1]).powi(2)).sqrt();
+            let e01 = ((uv0[0]-uv1[0]).powi(2) + (uv0[1]-uv1[1]).powi(2)).sqrt();
+            let (t0, t1, t2) = (-(eps*e12)/den.abs(), -(eps*e20)/den.abs(), -(eps*e01)/den.abs());
             for y in y0..=y1 {
                 for x in x0..=x1 {
                     let (px, py) = ((x as f32 + 0.5) / a, (y as f32 + 0.5) / a);
                     let w0 = ((uv1[1] - uv2[1]) * (px - uv2[0]) + (uv2[0] - uv1[0]) * (py - uv2[1])) / den;
                     let w1 = ((uv2[1] - uv0[1]) * (px - uv2[0]) + (uv0[0] - uv2[0]) * (py - uv2[1])) / den;
                     let w2 = 1.0 - w0 - w1;
-                    if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 { continue; }
+                    // Blender's scale-aware half-texel tolerance: lets a texel on an
+                    // edge be claimed by both adjacent triangles, which is how its
+                    // seams receive votes from both sides.
+                    if w0 < t0 || w1 < t1 || w2 < t2 { continue; }
                     let (e1, e2) = ([p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2]],
                                     [p2[0]-p0[0], p2[1]-p0[1], p2[2]-p0[2]]);
                     let cr = [e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0]];
@@ -143,8 +151,9 @@ impl<'a> Bake<'a> {
                 let (ud, vd) = (0.5 + x / cam.scale, 0.5 + y / cam.scale);
                 // generated frame (where MOSS drew it)
                 let mut u = ud; let mut v = vd;
+                let noreg = std::env::var("DUSTBAKE_NOREG").ok().as_deref() == Some("1");
                 let r = &self.reg[i];
-                if r[1] - r[0] > 1e-4 && r[3] - r[2] > 1e-4 {
+                if !noreg && r[1] - r[0] > 1e-4 && r[3] - r[2] > 1e-4 {
                     u = (ud - r[0]) / (r[1] - r[0]) * (r[5] - r[4]) + r[4];
                     v = (vd - r[2]) / (r[3] - r[2]) * (r[7] - r[6]) + r[6];
                 }
@@ -161,8 +170,12 @@ impl<'a> Bake<'a> {
                     let b = (i as f32 * 39.3467 + 11.135).sin() * 24634.6345;
                     ((a.fract() - 0.5) * 2.0 * self.jitter, (b.fract() - 0.5) * 2.0 * self.jitter)
                 } else { (0.0, 0.0) };
-                let ux = ((u * cw as f32) + jx).max(0.0).min(cw as f32 - 1.0) as usize;
-                let uy = (((1.0 - v) * ch as f32) + jy).max(0.0).min(ch as f32 - 1.0) as usize;
+                let flipu = std::env::var("DUSTBAKE_SHEETFLIPU").ok().as_deref() == Some("1");
+                let ux0 = if flipu { 1.0 - u } else { u };
+                let ux = ((ux0 * cw as f32) + jx).max(0.0).min(cw as f32 - 1.0) as usize;
+                let flipv = std::env::var("DUSTBAKE_SHEETFLIP").ok().as_deref() == Some("1");
+                let vy = if flipv { v } else { 1.0 - v };
+                let uy = (((vy * ch as f32) + jy).max(0.0).min(ch as f32 - 1.0)) as usize;
                 let sx = (i % self.cols) * cw + ux;
                 let sy = (i / self.cols) * ch + uy;
                 let nomask = std::env::var("DUSTBAKE_NOMASKR").ok().as_deref() == Some("1");

@@ -188,6 +188,9 @@ fn main() -> Result<()> {
             let (sw, sh) = (img.width() as usize, img.height() as usize);
             let rows = (cs.len() + cols - 1) / cols;
             let kv: Vec<f32> = key.split(',').map(|s| s.trim().parse().unwrap_or(0.0)).collect();
+            let mask = bake::auto_mask(img.as_raw(), sw, sh, cols, rows, 0.12, 2);
+            println!("auto-key: {:.1}% of the sheet is background (flood-filled, eroded 2px)",
+                     100.0 * mask.iter().filter(|v| **v == 0).count() as f32 / mask.len() as f32);
             // registration: depth frame bbox -> generated frame bbox, per view
             let cw = sw / cols; let chh = sh / rows;
             let mut reg = Vec::new();
@@ -203,28 +206,47 @@ fn main() -> Result<()> {
                 let (mut gx0, mut gx1, mut gy0, mut gy1) = (1f32, 0f32, 1f32, 0f32);
                 for y in (chh/8)..chh { for x in 0..cw {
                     let sx = (i % cols) * cw + x; let sy = (i / cols) * chh + y;
-                    let o = (sy * sw + sx) * 3;
-                    let c = [img.as_raw()[o] as f32/255.0, img.as_raw()[o+1] as f32/255.0, img.as_raw()[o+2] as f32/255.0];
-                    let kd = ((c[0]-kv[0]).powi(2) + (c[1]-kv[1]).powi(2) + (c[2]-kv[2]).powi(2)).sqrt();
-                    if kd > key_tol {
+                    if mask[sy * sw + sx] == 1 {
                         let u = x as f32 / cw as f32; let v = 1.0 - y as f32 / chh as f32;
                         gx0 = gx0.min(u); gx1 = gx1.max(u); gy0 = gy0.min(v); gy1 = gy1.max(v);
                     }
                 }}
                 reg.push([dx0, dx1, dy0, dy1, gx0, gx1, gy0, gy1]);
             }
-            let mask = bake::auto_mask(img.as_raw(), sw, sh, cols, rows, 0.12, 2);
-            println!("auto-key: {:.1}% of the sheet is background (flood-filled, eroded 2px)",
-                     100.0 * mask.iter().filter(|v| **v == 0).count() as f32 / mask.len() as f32);
             let b = bake::Bake {
                 mask: Some(&mask),
                 cams: &cs, depths: &depths, sheet: img.as_raw(), sheet_w: sw, sheet_h: sh,
-                cols, rows, key: [kv[0], kv[1], kv[2]], key_tol, atlas, depth_tol: 0.02,
+                cols, rows, key: [kv[0], kv[1], kv[2]], key_tol, atlas,
+                depth_tol: std::env::var("DUSTBAKE_DEPTH_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.02),
                 vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, _ => bake::Vote::Median }, jitter,
                 reg,
             };
             let tx = bake::texels(&meshes, atlas);
-            let mut at = b.run(&tx);
+            let report = b.run_report(&tx);
+            let mut at = report.atlas;
+            {
+                let a = atlas;
+                let mut cov = vec![0u8; a * a * 3];
+                let mut cnt = vec![0u8; a * a * 3];
+                let mx = *report.counts.iter().max().unwrap_or(&1) as f32;
+                for y in 0..a { for x in 0..a {
+                    let i = y * a + x;
+                    let o = ((a - 1 - y) * a + x) * 3;             // flip for image rows
+                    let j = (y * a + x) * 3;                        // counts written unflipped for stats
+                    let direct = report.direct[i] == 1;
+                    cov[j] = if direct { 255 } else if at[i].iter().sum::<f32>() > 0.0 { 90 } else { 0 };
+                    cov[j + 1] = if direct { 255 } else { 0 };
+                    cnt[o] = (report.counts[i] as f32 / mx * 255.0) as u8;
+                    cnt[o + 1] = cnt[o]; cnt[o + 2] = cnt[o];
+                }}
+                let _ = image::save_buffer(out.with_file_name(format!("{}_coverage.png", out.file_stem().unwrap().to_string_lossy())), &cov, a as u32, a as u32, image::ColorType::Rgb8);
+                let _ = image::save_buffer(out.with_file_name(format!("{}_counts.png", out.file_stem().unwrap().to_string_lossy())), &cnt, a as u32, a as u32, image::ColorType::Rgb8);
+                let nd = report.direct.iter().filter(|v| **v == 1).count();
+                let mut hist = [0usize; 17];
+                for &c in &report.counts { if c > 0 { hist[(c.min(16)) as usize] += 1; } }
+                println!("coverage: {} direct texels ({:.1}%), max {} votes; histogram {:?}",
+                         nd, 100.0 * nd as f32 / (a * a) as f32, mx as u32, &hist[1..9]);
+            }
             // despill, matching the Blender oracle: knock green back to the max of r/b
             for c in at.iter_mut() {
                 let rb = c[0].max(c[2]);

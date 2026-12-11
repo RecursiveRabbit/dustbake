@@ -63,6 +63,14 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Vote { Median, Min, Best }
 
+pub struct BakeReport {
+    pub atlas: Vec<[f32; 3]>,
+    /// 1 where at least one camera contributed a sample (before filling)
+    pub direct: Vec<u8>,
+    /// number of cameras that voted for each texel
+    pub counts: Vec<u32>,
+}
+
 pub struct Bake<'a> {
     /// 1 = usable sample; from `auto_mask` (flood fill from panel borders, eroded)
     pub mask: Option<&'a [u8]>,
@@ -97,7 +105,12 @@ fn median(mut v: Vec<[f32; 3]>) -> Option<[f32; 3]> {
 }
 
 impl<'a> Bake<'a> {
-    pub fn run(&self, texels: &[Texel]) -> Vec<[f32; 3]> {
+    pub fn run(&self, texels: &[Texel]) -> Vec<[f32; 3]> { self.run_report(texels).atlas }
+
+    pub fn run_report(&self, texels: &[Texel]) -> BakeReport {
+        let mut direct = vec![0u8; self.atlas * self.atlas];
+        let mut counts = vec![0u32; self.atlas * self.atlas];
+        let (mut r_proj, mut r_mask, mut r_depth, mut r_key) = (0usize, 0usize, 0usize, 0usize);
         let a = self.atlas;
         let mut atlas = vec![[0.0f32; 3]; a * a];
         let mut painted = vec![0u8; a * a];
@@ -116,13 +129,13 @@ impl<'a> Bake<'a> {
                     u = (ud - r[0]) / (r[1] - r[0]) * (r[5] - r[4]) + r[4];
                     v = (vd - r[2]) / (r[3] - r[2]) * (r[7] - r[6]) + r[6];
                 }
-                if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { continue; }
+                if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { r_proj += 1; continue; }
                 let d = &self.depths[i];
                 let px = ((ud * d.size as f32) as usize).min(d.size - 1);
                 let py = (((1.0 - vd) * d.size as f32) as usize).min(d.size - 1);
                 let idx = py * d.size + px;
-                if d.mask[idx] == 0 { continue; }
-                if z > d.z[idx] + self.depth_tol { continue; } // hidden behind what this camera saw
+                if d.mask[idx] == 0 { r_mask += 1; continue; }
+                if z > d.z[idx] + self.depth_tol { r_depth += 1; continue; } // hidden behind what this camera saw
                 // deterministic per-view offset: disagreement becomes grime, not error
                 let (jx, jy) = if self.jitter > 0.0 {
                     let a = (i as f32 * 12.9898 + 78.233).sin() * 43758.5453;
@@ -143,7 +156,7 @@ impl<'a> Bake<'a> {
                     self.sheet[o + 2] as f32 / 255.0,
                 ];
                 let kd = ((c[0] - self.key[0]).powi(2) + (c[1] - self.key[1]).powi(2) + (c[2] - self.key[2]).powi(2)).sqrt();
-                if kd < self.key_tol { continue; }
+                if kd < self.key_tol { r_key += 1; continue; }
                 votes.push(c);
             }
             let chosen = match self.vote {
@@ -159,11 +172,16 @@ impl<'a> Bake<'a> {
             };
             if let Some(m) = chosen {
                 let i = t.y as usize * a + t.x as usize;
-                atlas[i] = m; painted[i] = 1;
+                atlas[i] = m; painted[i] = 1; direct[i] = 1; counts[i] = votes.len() as u32;
             }
         }
         self.fill(&mut atlas, &mut painted);
-        atlas
+        let tot = r_proj + r_mask + r_depth + r_key;
+        if tot > 0 {
+            eprintln!("rejects: proj {} mask {} depth {} key {} (of {} tests)",
+                      r_proj, r_mask, r_depth, r_key, tot);
+        }
+        BakeReport { atlas, direct, counts }
     }
 
     /// Dilate colour into texels no camera saw. Counted, never hidden.

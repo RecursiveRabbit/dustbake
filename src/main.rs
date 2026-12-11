@@ -169,6 +169,13 @@ fn main() -> Result<()> {
         }
         Cmd::Views { glb, out, views: n, tile, cols, layout, elev, labels } => {
             let (cs, size, parts) = cams(&glb, n, &layout, elev)?;
+            if let Ok(p) = std::env::var("DUSTBAKE_CAMS") {
+                let rows: Vec<String> = cs.iter().map(|c| format!(
+                    "{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6}}}",
+                    c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2],
+                    c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], c.scale)).collect();
+                let _ = std::fs::write(p, format!("[{}]", rows.join(",")));
+            }
             let meshes = geom::load(&glb)?;
             let mut planes = Vec::new();
             for c in &cs {

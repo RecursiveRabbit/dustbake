@@ -64,6 +64,7 @@ saves `.kra`. Layers must be **full images** (no alpha masks) or erasing reveals
 | marker cube | UV orientation and face identity | stripes read 1..6, corner marker in the same place |
 | QR cube | information survival end to end | 6/6 payloads decode on the correct faces |
 | `DUSTBAKE_CAMS` dump + clay render | camera/list agreement | normalised silhouette IoU ≈ 1 against the depth sheet |
+| marker through MOSS | how faithful the generative step is | pose: per-panel silhouette IoU ≈ 0.94; content: patterns are redrawn, so a QR decodes 0/6 by construction |
 
 The marker and QR cubes are the regression tests. Both are independent of any
 aesthetic judgement, and both fail loudly.

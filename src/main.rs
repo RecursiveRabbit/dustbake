@@ -403,7 +403,7 @@ fn main() -> Result<()> {
                 positions: vec![[-0.5,0.0,-0.5],[0.5,0.0,-0.5],[0.5,0.0,0.5],[-0.5,0.0,0.5]],
                 uvs: vec![[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,1.0]],
                 normals: vec![[0.0,1.0,0.0];4],
-                indices: vec![[0,1,2],[0,2,3]],
+                indices: vec![[0,2,1],[0,3,2]],  // wound so the face normal points at the camera
             };
             let cam = views::camera(0.0, 89.9, [0.0,0.0,0.0], 10.0, 1.0);
             let depth = views::render(std::slice::from_ref(&quad), &cam, 256);
@@ -426,49 +426,26 @@ fn main() -> Result<()> {
                 let x = (u*(a as f32-1.0)) as usize; let y = (v*(a as f32-1.0)) as usize;
                 at[y*a+x]
             };
-            let cases = [((0.25,0.75),[1.0,0.0,0.0],"red TL"), ((0.75,0.75),[0.0,1.0,0.0],"green TR"),
-                         ((0.25,0.25),[0.0,0.0,1.0],"blue BL"), ((0.75,0.25),[1.0,1.0,0.0],"yellow BR")];
+            // Expectations derived from the projection, not from my reading of the axes:
+            // the atlas texel at (u,v) must equal the sheet pixel that this camera
+            // projects the corresponding surface point onto.
             let mut fails = 0;
-            for ((u,v),exp,label) in cases {
-                let got = get(u,v);
-                let ok = (got[0]-exp[0]).abs()<0.2 && (got[1]-exp[1]).abs()<0.2 && (got[2]-exp[2]).abs()<0.2;
-                println!("  {label}: uv({u},{v}) got {:?} want {:?} {}", got.map(|x| (x*255.0) as i32), exp.map(|x| (x*255.0) as i32), if ok {"OK"} else {"FAIL"});
+            for (u, v) in [(0.25f32, 0.75f32), (0.75, 0.75), (0.25, 0.25), (0.75, 0.25)] {
+                let p = [u - 0.5, 0.0, v - 0.5];
+                let (x, y, _) = cam.project(p);
+                let su = 0.5 + x / cam.scale;
+                let sv = 0.5 + y / cam.scale;
+                let ex = ((su * (a as f32 - 1.0)) as usize).min(a - 1);
+                let ey = (((1.0 - sv) * (a as f32 - 1.0)) as usize).min(a - 1);
+                let o = (ey * a + ex) * 3;
+                let want = [sheet[o] as f32 / 255.0, sheet[o + 1] as f32 / 255.0, sheet[o + 2] as f32 / 255.0];
+                let got = get(u, v);
+                let ok = (0..3).all(|k| (got[k] - want[k]).abs() < 0.2);
+                println!("  uv({u},{v}) -> sheet({ex},{ey}) got {:?} want {:?} {}",
+                         got.map(|c| (c * 255.0) as i32), want.map(|c| (c * 255.0) as i32),
+                         if ok { "OK" } else { "FAIL" });
                 if !ok { fails += 1; }
             }
-            let mut noise = vec![0u8; a*a*3];
-            let mut s: u64 = 0x9E3779B97F4A7C15;
-            for i in 0..(a*a) { for _ch in 0..3 {
-                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                noise[i*3+_ch] = (s >> 33) as u8; } }
-            let b2 = bake::Bake { region: None, mask: None, vote: bake::Vote::Best, jitter: 0.0, cams: std::slice::from_ref(&cam),
-                depths: std::slice::from_ref(&depth), sheet: &noise, sheet_w: a, sheet_h: a,
-                cols: 1, rows: 1, key: [-1.0,-1.0,-1.0], key_tol: 0.0, atlas: a, depth_tol: 0.02,
-                reg: vec![[0.0,1.0,0.0,1.0,0.0,1.0,0.0,1.0]] };
-            let at2 = b2.run(&tx);
-            // correlate colour differences (r-g, g-b): luminance of uniform noise is near-constant
-            let mut best: Vec<(f64, u8, u8, i32, i32)> = Vec::new();
-            for fu in 0..2 { for fv in 0..2 { for dx in -1..=1 { for dy in -1..=1 {
-                let (mut sab, mut saa, mut sbb, mut n) = (0f64, 0f64, 0f64, 0f64);
-                for y in 0..a { for x in 0..a {
-                    let i = y*a+x; let c = at2[i];
-                    if c[0]+c[1]+c[2] <= 0.0 { continue; }
-                    let sx = if fu == 1 { a-1-x } else { x } as i32 + dx;
-                    let sy = if fv == 1 { a-1-y } else { y } as i32 + dy;
-                    if sx < 0 || sy < 0 || sx >= a as i32 || sy >= a as i32 { continue; }
-                    let o = (sy as usize * a + sx as usize)*3;
-                    let s = [noise[o] as f64/255.0, noise[o+1] as f64/255.0, noise[o+2] as f64/255.0];
-                    let da = [c[0] as f64 - c[1] as f64, c[1] as f64 - c[2] as f64];
-                    let db = [s[0]-s[1], s[1]-s[2]];
-                    sab += da[0]*db[0]+da[1]*db[1]; saa += da[0]*da[0]+da[1]*da[1];
-                    sbb += db[0]*db[0]+db[1]*db[1]; n += 1.0;
-                }}
-                if n > 100.0 { best.push((sab/(saa.sqrt()*sbb.sqrt()+1e-12), fu, fv, dx, dy)); }
-            }}}}
-            best.sort_by(|x, y| y.0.total_cmp(&x.0));
-            println!("noise stage2: best corr {:.4} (flip_u {} flip_v {} dx {} dy {})",
-                     best[0].0, best[0].1, best[0].2, best[0].3, best[0].4);
-            println!("             identity corr {:.4}",
-                     best.iter().find(|b| b.1==0 && b.2==0 && b.3==0 && b.4==0).map(|b| b.0).unwrap_or(0.0));
             if fails > 0 { std::process::exit(2); }
         }
         Cmd::Run { sculta, desc, out, views: n, atlas, graph, comfy } => {

@@ -7,6 +7,8 @@ pub struct Texel {
     pub x: u32,
     pub y: u32,
     pub p: [f32; 3],
+    /// face normal at this texel, for back-facing rejection
+    pub n: [f32; 3],
 }
 
 /// Every texel centre inside a UV triangle, with its 3D point. Cache this per mesh.
@@ -34,9 +36,14 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
                     let w1 = ((uv2[1] - uv0[1]) * (px - uv2[0]) + (uv0[0] - uv2[0]) * (py - uv2[1])) / den;
                     let w2 = 1.0 - w0 - w1;
                     if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 { continue; }
+                    let (e1, e2) = ([p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2]],
+                                    [p2[0]-p0[0], p2[1]-p0[1], p2[2]-p0[2]]);
+                    let cr = [e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0]];
+                    let ln = (cr[0]*cr[0]+cr[1]*cr[1]+cr[2]*cr[2]).sqrt().max(1e-12);
                     out.push(Texel {
                         x: x as u32,
                         y: y as u32,
+                        n: [cr[0]/ln, cr[1]/ln, cr[2]/ln],
                         p: [
                             w0 * p0[0] + w1 * p1[0] + w2 * p2[0],
                             w0 * p0[1] + w1 * p1[1] + w2 * p2[1],
@@ -110,7 +117,8 @@ impl<'a> Bake<'a> {
     pub fn run_report(&self, texels: &[Texel]) -> BakeReport {
         let mut direct = vec![0u8; self.atlas * self.atlas];
         let mut counts = vec![0u32; self.atlas * self.atlas];
-        let (mut r_proj, mut r_mask, mut r_depth, mut r_key) = (0usize, 0usize, 0usize, 0usize);
+        let (mut r_proj, mut r_mask, mut r_depth, mut r_key, mut r_back, mut r_auto) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        let (mut n_att, mut n_acc) = (0usize, 0usize);
         let a = self.atlas;
         let mut atlas = vec![[0.0f32; 3]; a * a];
         let mut painted = vec![0u8; a * a];
@@ -119,6 +127,10 @@ impl<'a> Bake<'a> {
         for t in texels {
             let mut votes: Vec<[f32; 3]> = Vec::with_capacity(self.cams.len());
             for (i, cam) in self.cams.iter().enumerate() {
+                n_att += 1;
+                if t.n[0] * cam.fwd[0] + t.n[1] * cam.fwd[1] + t.n[2] * cam.fwd[2] > 0.0 {
+                    r_back += 1; continue;
+                }
                 let (x, y, z) = cam.project(t.p);
                 // depth frame (what the depth buffer was rendered in)
                 let (ud, vd) = (0.5 + x / cam.scale, 0.5 + y / cam.scale);
@@ -147,7 +159,7 @@ impl<'a> Bake<'a> {
                 let sx = (i % self.cols) * cw + ux;
                 let sy = (i / self.cols) * ch + uy;
                 if let Some(m) = self.mask {
-                    if m[sy * self.sheet_w + sx] == 0 { continue; }
+                    if m[sy * self.sheet_w + sx] == 0 { r_auto += 1; continue; }
                 }
                 let o = (sy * self.sheet_w + sx) * 3;
                 let c = [
@@ -155,9 +167,14 @@ impl<'a> Bake<'a> {
                     self.sheet[o + 1] as f32 / 255.0,
                     self.sheet[o + 2] as f32 / 255.0,
                 ];
-                let kd = ((c[0] - self.key[0]).powi(2) + (c[1] - self.key[1]).powi(2) + (c[2] - self.key[2]).powi(2)).sqrt();
-                if kd < self.key_tol { r_key += 1; continue; }
-                votes.push(c);
+                // The chromatic key is legacy: when a mask is present it is the only
+                // foreground predicate. Two independent accept tests disagree, and the
+                // black key aliases legitimate dark surfaces.
+                if self.mask.is_none() {
+                    let kd = ((c[0] - self.key[0]).powi(2) + (c[1] - self.key[1]).powi(2) + (c[2] - self.key[2]).powi(2)).sqrt();
+                    if kd < self.key_tol { r_key += 1; continue; }
+                }
+                votes.push(c); n_acc += 1;
             }
             let chosen = match self.vote {
                 Vote::Median => median(votes.clone()),
@@ -176,11 +193,9 @@ impl<'a> Bake<'a> {
             }
         }
         self.fill(&mut atlas, &mut painted);
-        let tot = r_proj + r_mask + r_depth + r_key;
-        if tot > 0 {
-            eprintln!("rejects: proj {} mask {} depth {} key {} (of {} tests)",
-                      r_proj, r_mask, r_depth, r_key, tot);
-        }
+        let sum = r_proj + r_mask + r_back + r_depth + r_key + r_auto;
+        eprintln!("attempts {} = accept {} + proj {} + mask {} + back {} + depth {} + key {} + automask {}  conserved {}",
+                  n_att, n_acc, r_proj, r_mask, r_back, r_depth, r_key, r_auto, n_att == n_acc + sum);
         BakeReport { atlas, direct, counts }
     }
 

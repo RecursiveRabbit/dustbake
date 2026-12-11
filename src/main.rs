@@ -216,7 +216,8 @@ fn main() -> Result<()> {
             let b = bake::Bake {
                 mask: Some(&mask),
                 cams: &cs, depths: &depths, sheet: img.as_raw(), sheet_w: sw, sheet_h: sh,
-                cols, rows, key: [kv[0], kv[1], kv[2]], key_tol, atlas,
+                cols, rows, key: [kv[0], kv[1], kv[2]],
+                key_tol: std::env::var("DUSTBAKE_KEY_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(key_tol), atlas,
                 depth_tol: std::env::var("DUSTBAKE_DEPTH_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.02),
                 vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, _ => bake::Vote::Median }, jitter,
                 reg,
@@ -231,8 +232,8 @@ fn main() -> Result<()> {
                 let mx = *report.counts.iter().max().unwrap_or(&1) as f32;
                 for y in 0..a { for x in 0..a {
                     let i = y * a + x;
-                    let o = ((a - 1 - y) * a + x) * 3;             // flip for image rows
-                    let j = (y * a + x) * 3;                        // counts written unflipped for stats
+                    let o = ((a - 1 - y) * a + x) * 3;             // one frame for both diagnostics
+                    let j = o;
                     let direct = report.direct[i] == 1;
                     cov[j] = if direct { 255 } else if at[i].iter().sum::<f32>() > 0.0 { 90 } else { 0 };
                     cov[j + 1] = if direct { 255 } else { 0 };

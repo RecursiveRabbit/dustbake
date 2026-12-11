@@ -95,7 +95,9 @@ pub fn load(path: &std::path::Path) -> Result<Vec<Mesh>> {
         };
         if degenerate { box_uvs(m); }
     }
-    pack_uvs(&mut out);
+    // Packing rewrites UVs, which puts the atlas in a space no renderer knows.
+    // Off by default; opt in only when exporting a GLB with the packed UVs.
+    if std::env::var("DUSTBAKE_PACK").ok().as_deref() == Some("1") { pack_uvs(&mut out); }
     Ok(out)
 }
 

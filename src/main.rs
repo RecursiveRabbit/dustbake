@@ -106,7 +106,9 @@ fn cams(glb: &PathBuf, n: usize, layout: &str, elev: f32) -> Result<(Vec<views::
         "front" => vec![(0.0f32, 10.0f32)],
         // must match the generator used by `views`, or every sample lands on the
         // wrong part of its panel: the sheet spans elevations -70..+70
-        _ => views::golden(n, -70.0, 70.0),
+        _ => if std::env::var("DUSTBAKE_OLDELEV").ok().as_deref() == Some("1") {
+            views::golden(n, 0.0, elev.max(1.0))
+        } else { views::golden(n, -70.0, 70.0) },
     };
     let cs = list
         .iter()
@@ -317,7 +319,9 @@ fn main() -> Result<()> {
             let mut buf = vec![0u8; atlas * atlas * 3];
             for y in 0..atlas {
                 for x in 0..atlas {
-                    let c = at[y * atlas + x]; // rows written in UV order; the PNG writer flips nothing
+                    let c = if std::env::var("DUSTBAKE_FLIPEXPORT").ok().as_deref() == Some("1") {
+                        at[(atlas - 1 - y) * atlas + x]   // the original, wrong behaviour
+                    } else { at[y * atlas + x] };
                     let o = (y * atlas + x) * 3;
                     buf[o] = (c[0].clamp(0.0, 1.0) * 255.0) as u8;
                     buf[o + 1] = (c[1].clamp(0.0, 1.0) * 255.0) as u8;

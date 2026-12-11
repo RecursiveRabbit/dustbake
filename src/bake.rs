@@ -133,12 +133,15 @@ impl<'a> Bake<'a> {
         let mut counts = vec![0u32; self.atlas * self.atlas];
         let (mut r_proj, mut r_mask, mut r_depth, mut r_key, mut r_back, mut r_auto) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
         let (mut n_att, mut n_acc) = (0usize, 0usize);
+        let dump = std::env::var("DUSTBAKE_SAMPLES").ok();
+        let mut recs: Vec<String> = Vec::new();
+        let stride: usize = std::env::var("DUSTBAKE_SAMPLE_STRIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(997);
         let a = self.atlas;
         let mut atlas = vec![[0.0f32; 3]; a * a];
         let mut painted = vec![0u8; a * a];
         let cw = self.sheet_w / self.cols;
         let ch = self.sheet_h / self.rows;
-        for t in texels {
+        for (ti, t) in texels.iter().enumerate() {
             let mut votes: Vec<[f32; 3]> = Vec::with_capacity(self.cams.len());
             for (i, cam) in self.cams.iter().enumerate() {
                 n_att += 1;
@@ -183,6 +186,12 @@ impl<'a> Bake<'a> {
                     if !nomask && m[sy * self.sheet_w + sx] == 0 { r_auto += 1; continue; }
                 }
                 let o = (sy * self.sheet_w + sx) * 3;
+                if dump.is_some() && ti % stride == 0 {
+                    recs.push(format!("{},{},{:.5},{:.5},{:.5},{},{:.5},{:.5},{:.5},{:.5},{:.4},{},{},{},{}",
+                        t.x, t.y, t.p[0], t.p[1], t.p[2], i,
+                        u, v, ud, vd, z,
+                        sheet[o], sheet[o+1], sheet[o+2], 1));
+                }
                 let c = [
                     sheet[o] as f32 / 255.0,
                     sheet[o + 1] as f32 / 255.0,
@@ -214,6 +223,11 @@ impl<'a> Bake<'a> {
             }
         }
         self.fill(&mut atlas, &mut painted);
+        if let Some(path) = dump {
+            let mut out = String::from("tx,ty,px,py,pz,cam,u,v,ud,vd,z,sr,sg,sb,stage\n");
+            for r in &recs { out.push_str(r); out.push_str(",accept\n"); }
+            let _ = std::fs::write(path, out);
+        }
         let sum = r_proj + r_mask + r_back + r_depth + r_key + r_auto;
         eprintln!("attempts {} = accept {} + proj {} + mask {} + back {} + depth {} + key {} + automask {}  conserved {}",
                   n_att, n_acc, r_proj, r_mask, r_back, r_depth, r_key, r_auto, n_att == n_acc + sum);

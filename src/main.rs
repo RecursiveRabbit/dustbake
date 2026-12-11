@@ -183,8 +183,26 @@ fn main() -> Result<()> {
             println!("views: {n} cameras, {parts} parts, object {size:.3} m, sheet {w}x{h} -> {}", out.display());
         }
         Cmd::Bake { glb, sheet, out, views: n, atlas, cols, layout, elev, key, key_tol, vote, jitter, mottle, dither, style } => {
-            let (cs, _size, _) = cams(&glb, n, &layout, elev)?;
             let meshes = geom::load(&glb)?;
+            let cs: Vec<views::Camera> = match std::env::var("DUSTBAKE_MANIFEST") {
+                Ok(p) => {
+                    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p)?)?;
+                    let num = |o: &serde_json::Value| o.as_f64().unwrap_or(0.0) as f32;
+                    let v3 = |o: &serde_json::Value| { let a = o.as_array().unwrap(); [num(&a[0]), num(&a[1]), num(&a[2])] };
+                    v.as_array().unwrap().iter().map(|e| views::Camera {
+                        pos: v3(&e["position"]), right: v3(&e["right"]), up: v3(&e["up"]),
+                        fwd: v3(&e["forward"]), scale: num(&e["ortho_scale"]),
+                    }).collect()
+                }
+                Err(_) => cams(&glb, n, &layout, elev)?.0,
+            };
+            if let Ok(p) = std::env::var("DUSTBAKE_CAMS") {
+                let rows: Vec<String> = cs.iter().map(|c| format!(
+                    "{{\"pos\":[{:.5},{:.5},{:.5}],\"right\":[{:.5},{:.5},{:.5}],\"up\":[{:.5},{:.5},{:.5}],\"fwd\":[{:.5},{:.5},{:.5}],\"scale\":{:.5}}}",
+                    c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2],
+                    c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], c.scale)).collect();
+                let _ = std::fs::write(p, format!("[{}]", rows.join(",")));
+            }
             let depths: Vec<views::Depth> = cs.iter().map(|c| views::render(&meshes, c, 512)).collect();
             let img = image::open(&sheet)?.to_rgb8();
             let (sw, sh) = (img.width() as usize, img.height() as usize);
@@ -214,6 +232,11 @@ fn main() -> Result<()> {
                     }
                 }}
                 reg.push([dx0, dx1, dy0, dy1, gx0, gx1, gy0, gy1]);
+            }
+            if std::env::var("DUSTBAKE_MANIFEST").is_ok() {
+                // calibrated frames: the sheet's own cameras are exact, so the
+                // depth frame and the generated frame coincide
+                for r in reg.iter_mut() { *r = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]; }
             }
             let b = bake::Bake {
                 mask: Some(&mask),

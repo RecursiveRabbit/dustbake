@@ -115,6 +115,12 @@ impl<'a> Bake<'a> {
     pub fn run(&self, texels: &[Texel]) -> Vec<[f32; 3]> { self.run_report(texels).atlas }
 
     pub fn run_report(&self, texels: &[Texel]) -> BakeReport {
+        let norm = std::env::var("DUSTBAKE_NORM").ok().as_deref() == Some("1");
+        let scaled: Vec<u8>;
+        let sheet: &[u8] = if norm {
+            scaled = normalise_panels(self.sheet, self.sheet_w, self.sheet_h, self.cols, self.rows, self.key, self.key_tol);
+            &scaled
+        } else { self.sheet };
         let mut direct = vec![0u8; self.atlas * self.atlas];
         let mut counts = vec![0u32; self.atlas * self.atlas];
         let (mut r_proj, mut r_mask, mut r_depth, mut r_key, mut r_back, mut r_auto) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
@@ -128,7 +134,8 @@ impl<'a> Bake<'a> {
             let mut votes: Vec<[f32; 3]> = Vec::with_capacity(self.cams.len());
             for (i, cam) in self.cams.iter().enumerate() {
                 n_att += 1;
-                if t.n[0] * cam.fwd[0] + t.n[1] * cam.fwd[1] + t.n[2] * cam.fwd[2] > 0.0 {
+                let noback = std::env::var("DUSTBAKE_NOBACK").ok().as_deref() == Some("1");
+                if !noback && t.n[0] * cam.fwd[0] + t.n[1] * cam.fwd[1] + t.n[2] * cam.fwd[2] > 0.0 {
                     r_back += 1; continue;
                 }
                 let (x, y, z) = cam.project(t.p);
@@ -158,14 +165,15 @@ impl<'a> Bake<'a> {
                 let uy = (((1.0 - v) * ch as f32) + jy).max(0.0).min(ch as f32 - 1.0) as usize;
                 let sx = (i % self.cols) * cw + ux;
                 let sy = (i / self.cols) * ch + uy;
+                let nomask = std::env::var("DUSTBAKE_NOMASKR").ok().as_deref() == Some("1");
                 if let Some(m) = self.mask {
-                    if m[sy * self.sheet_w + sx] == 0 { r_auto += 1; continue; }
+                    if !nomask && m[sy * self.sheet_w + sx] == 0 { r_auto += 1; continue; }
                 }
                 let o = (sy * self.sheet_w + sx) * 3;
                 let c = [
-                    self.sheet[o] as f32 / 255.0,
-                    self.sheet[o + 1] as f32 / 255.0,
-                    self.sheet[o + 2] as f32 / 255.0,
+                    sheet[o] as f32 / 255.0,
+                    sheet[o + 1] as f32 / 255.0,
+                    sheet[o + 2] as f32 / 255.0,
                 ];
                 // The chromatic key is legacy: when a mask is present it is the only
                 // foreground predicate. Two independent accept tests disagree, and the
@@ -297,4 +305,50 @@ pub fn auto_mask(sheet: &[u8], w: usize, h: usize, cols: usize, rows: usize, tol
         }}
     }
     fg
+}
+
+/// Panel exposure normalisation, matching the Blender oracle exactly:
+/// select pixels by chromatic distance from `key`, take the mean over all three
+/// channels, average the panel means unweighted, scale each panel to the target,
+/// clip. The mask is computed before scaling and never recomputed.
+pub fn normalise_panels(sheet: &[u8], w: usize, h: usize, cols: usize, rows: usize,
+                        key: [f32; 3], tol: f32) -> Vec<u8> {
+    let (cw, ch) = (w / cols, h / rows);
+    let mut out = sheet.to_vec();
+    let mut means = vec![0f64; cols * rows];
+    for r in 0..rows {
+        for c in 0..cols {
+            let (mut sum, mut n) = (0f64, 0f64);
+            for y in r * ch..(r + 1) * ch {
+                for x in c * cw..(c + 1) * cw {
+                    let o = (y * w + x) * 3;
+                    let p = [sheet[o] as f32 / 255.0, sheet[o + 1] as f32 / 255.0, sheet[o + 2] as f32 / 255.0];
+                    let d = ((p[0] - key[0]).powi(2) + (p[1] - key[1]).powi(2) + (p[2] - key[2]).powi(2)).sqrt();
+                    if d > tol { sum += (p[0] + p[1] + p[2]) as f64 / 3.0; n += 1.0; }
+                }
+            }
+            means[r * cols + c] = if n > 0.0 { sum / n } else { 0.0 };
+        }
+    }
+    let valid: Vec<f64> = means.iter().copied().filter(|m| *m > 0.0).collect();
+    if valid.is_empty() { return out; }
+    let target = valid.iter().sum::<f64>() / valid.len() as f64;
+    eprintln!("norm: panel means {:?}", means.iter().map(|m| (m * 1000.0).round() / 1000.0).collect::<Vec<f64>>());
+    eprintln!("norm: target {:.4} gains {:?}", target, means.iter().map(|m| if *m > 0.0 { ((target / m) * 1000.0).round() / 1000.0 } else { 0.0 }).collect::<Vec<f64>>());
+    for r in 0..rows {
+        for c in 0..cols {
+            let m = means[r * cols + c];
+            if m <= 0.0 { continue; }
+            let gain = (target / m) as f32;
+            for y in r * ch..(r + 1) * ch {
+                for x in c * cw..(c + 1) * cw {
+                    let o = (y * w + x) * 3;
+                    for k in 0..3 {
+                        out[o + k] = ((sheet[o + k] as f32 / 255.0 * gain).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    }
+                }
+            }
+        }
+    }
+    out
 }

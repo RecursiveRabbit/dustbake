@@ -1,0 +1,104 @@
+# Dustbake — the pipeline, formalised
+
+Status: 2026-12-11. Verified end to end on sculta models and MOSS sheets.
+
+## What it does
+
+    model  ──▶ 16 labelled depth views + cams.json ──▶ MOSS (ComfyUI) ──▶ bake ──▶ atlas
+
+One command:
+
+    dustbake run model.glb --desc "a worn red gaming chair" --out out/ --views 16 --atlas 1024
+
+`--sculta file.sculta` compiles first (`npx @sculta/cli render --scene -o`). A `.glb`
+argument is copied. Everything downstream reads the same manifest the renderer wrote.
+
+## Invariants
+
+These were each discovered by breaking them. A change that violates one is a bug.
+
+1. **One UV space.** The atlas is written in the mesh's UV space, unchanged. The baker
+   must not repack or rescale UVs on load; a renderer that re-unwraps will apply the
+   texture to a different layout. (`DUSTBAKE_PACK=1` exists only when exporting a GLB
+   with repacked UVs.)
+2. **V is not flipped on export.** Atlas row `y` is UV `v`, written directly. The
+   earlier `at[(h-1-y)*w+x]` inverted V for every texel and scrambled every bake.
+3. **Cameras travel with the sheet.** `views` writes `cams.json` (position, right, up,
+   forward, ortho scale per panel); `bake` consumes it. Angles and framing are never
+   re-derived from command-line arguments on the other side.
+4. **Labels are generated from the camera list**, not a parallel default. A sheet whose
+   labels disagree with its cameras is worse than an unlabelled one.
+5. **Background is decided by a connected test**, not a colour threshold: dominant
+   border colour per panel, flood-filled inward, eroded 2 px. A green object on a green
+   field keeps its paint because paint is not reachable from the border.
+
+## Vote modes
+
+| mode | rule | character |
+|---|---|---|
+| `median` (default) | per-channel median across views | suppresses inconsistent highlights, produces the "weathering"; softens fine detail |
+| `best` | first accepted sample | sharper, one camera's opinion everywhere |
+| `min` | darkest sample per channel | mutted, suppresses specular hard |
+| `weighted` | weighted mean, weights from `DUSTBAKE_CAM_WEIGHTS` | operator-controlled blend; a camera can be made to win |
+| `headon` | the most face-on camera wins the texel outright | sharpest; kills emergent variation |
+
+`--region-best x0,x1,y0,y1,z0,z1` makes texels inside a world box use `headon`
+(or `best`) while everything else keeps the chosen vote. This is how a logo or a
+decal stays legible without making the whole object look mechanically sharp.
+
+## Layers for hand editing
+
+    DUSTBAKE_ONLY_CAM=i dustbake bake ... --vote best   # one camera wins every vote
+
+Baking once per camera and stacking the results (consensus at the bottom, then each
+camera) gives a document where erasing a layer reveals another complete image. Write
+it as OpenRaster (`.ora`) — a zip with `mimetype` (stored, first), `stack.xml`,
+`data/layerNN.png`, `mergedimage.png`, `Thumbnails/thumbnail.png`. Krita opens it and
+saves `.kra`. Layers must be **full images** (no alpha masks) or erasing reveals holes.
+
+## Tests
+
+| test | what it proves | pass condition |
+|---|---|---|
+| `dustbake selftest` | projection + resampling arithmetic | noise correlation 1.0000 at the known 180° rotation; quadrants correct |
+| marker cube | UV orientation and face identity | stripes read 1..6, corner marker in the same place |
+| QR cube | information survival end to end | 6/6 payloads decode on the correct faces |
+| `DUSTBAKE_CAMS` dump + clay render | camera/list agreement | normalised silhouette IoU ≈ 1 against the depth sheet |
+
+The marker and QR cubes are the regression tests. Both are independent of any
+aesthetic judgement, and both fail loudly.
+
+## Diagnostics
+
+    DUSTBAKE_SAMPLES=samples.csv   per (texel, camera) records
+    DUSTBAKE_CAMS=cams.json        camera manifest from views/bake
+    DUSTBAKE_FILL=n                fill passes (default 6; large values flood the atlas)
+    DUSTBAKE_PAD=k                 ortho padding (default 1.08 of the object's largest extent)
+    DUSTBAKE_ELEV=lo,hi            elevation range (must match the generator)
+    DUSTBAKE_KEY_TOL / DUSTBAKE_NORM / DUSTBAKE_NOREG   ablations
+
+`bake` prints conserved telemetry every run:
+
+    attempts N = accept + proj + mask + back + depth + key + automask   conserved true
+
+If that line does not balance, the counters are wrong and any rejection statistic
+derived from them is meaningless.
+
+## Measurement rules learned the hard way
+
+- A metric that cannot reach 1.0 is not measuring what you think. IoU with the
+  intersection counted twice in the union scores 0.5 on a perfect match.
+- Lit renders measure the lamp. Use unlit/emission for correspondence.
+- Masks are evidence: label text, backdrops and shadows inside a mask invert the
+  conclusion. Check what is in a mask before quoting a number from it.
+- Correlate on colour differences, not luminance, when testing noise.
+
+## Known limits
+
+- Detail is limited by how many views see a surface and at what angle. A small emblem
+  on the far side of the object will be soft under `median`; that is the vote, not a
+  bug. Use `--region-best` or a per-camera layer.
+- Surfaces no camera sees are filled by dilation. 6 passes is the default halo;
+  report it (`filled` share) rather than hiding it.
+- The baker assumes orthographic cameras and known framing. Perspective would need a
+  different projection path.

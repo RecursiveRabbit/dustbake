@@ -1,5 +1,8 @@
 # dustbake
 
+See **PIPELINE.md** for the formal process, invariants and tests.
+
+
 Two things live here:
 
 - **`src/`** — the Rust pipeline being built: `.sculta` + one sentence -> depth views ->

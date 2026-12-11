@@ -76,7 +76,7 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Vote { Median, Min, Best }
+pub enum Vote { Median, Min, Best, Weighted, HeadOn }
 
 pub struct BakeReport {
     pub atlas: Vec<[f32; 3]>,
@@ -87,6 +87,8 @@ pub struct BakeReport {
 }
 
 pub struct Bake<'a> {
+    /// texels inside this world-space box use Vote::Best instead of `vote`
+    pub region: Option<[f32; 6]>,
     /// 1 = usable sample; from `auto_mask` (flood fill from panel borders, eroded)
     pub mask: Option<&'a [u8]>,
     pub vote: Vote,
@@ -143,7 +145,10 @@ impl<'a> Bake<'a> {
         let ch = self.sheet_h / self.rows;
         for (ti, t) in texels.iter().enumerate() {
             let mut votes: Vec<[f32; 3]> = Vec::with_capacity(self.cams.len());
+            let mut weights: Vec<f32> = Vec::with_capacity(self.cams.len());
+            let only: Option<usize> = std::env::var("DUSTBAKE_ONLY_CAM").ok().and_then(|v| v.parse().ok());
             for (i, cam) in self.cams.iter().enumerate() {
+                if let Some(k) = only { if i != k { continue; } }
                 n_att += 1;
                 let noback = std::env::var("DUSTBAKE_NOBACK").ok().as_deref() == Some("1");
                 if !noback && t.n[0] * cam.fwd[0] + t.n[1] * cam.fwd[1] + t.n[2] * cam.fwd[2] > 0.0 {
@@ -204,9 +209,19 @@ impl<'a> Bake<'a> {
                     let kd = ((c[0] - self.key[0]).powi(2) + (c[1] - self.key[1]).powi(2) + (c[2] - self.key[2]).powi(2)).sqrt();
                     if kd < self.key_tol { r_key += 1; continue; }
                 }
-                votes.push(c); n_acc += 1;
+                // per-camera weight: set by the operator, not derived from geometry
+                let cw: Vec<f32> = std::env::var("DUSTBAKE_CAM_WEIGHTS").ok()
+                    .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+                    .unwrap_or_default();
+                let w = cw.get(i).copied().unwrap_or(1.0);
+                if w <= 0.0 { continue; }
+                votes.push(c); weights.push(w); n_acc += 1;
             }
-            let chosen = match self.vote {
+            let in_region = self.region.map(|r| {
+                t.p[0] >= r[0] && t.p[0] <= r[1] && t.p[1] >= r[2] && t.p[1] <= r[3]
+                    && t.p[2] >= r[4] && t.p[2] <= r[5]
+            }).unwrap_or(false);
+            let chosen = match if in_region { Vote::Best } else { self.vote } {
                 Vote::Median => median(votes.clone()),
                 Vote::Min => {
                     if votes.is_empty() { None } else {
@@ -216,6 +231,21 @@ impl<'a> Bake<'a> {
                     }
                 }
                 Vote::Best => votes.first().copied(),
+                Vote::HeadOn => {
+                    let mut bi = 0usize; let mut bw = -1.0f32;
+                    for (k, w) in weights.iter().enumerate() { if *w > bw { bw = *w; bi = k; } }
+                    votes.get(bi).copied()
+                }
+                Vote::Weighted => {
+                    if votes.is_empty() { None } else {
+                        let tot: f32 = weights.iter().sum();
+                        let mut acc = [0.0f32; 3];
+                        for (c, w) in votes.iter().zip(weights.iter()) {
+                            for k in 0..3 { acc[k] += c[k] * w / tot; }
+                        }
+                        Some(acc)
+                    }
+                }
             };
             if let Some(m) = chosen {
                 let i = t.y as usize * a + t.x as usize;
@@ -237,7 +267,8 @@ impl<'a> Bake<'a> {
     /// Dilate colour into texels no camera saw. Counted, never hidden.
     fn fill(&self, atlas: &mut [[f32; 3]], painted: &mut [u8]) {
         let a = (atlas.len() as f64).sqrt() as usize;
-        for _ in 0..96 {
+        let passes: usize = std::env::var("DUSTBAKE_FILL").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+        for _ in 0..passes {
             let mut changed = false;
             let src = atlas.to_vec();
         let src_painted = painted.to_vec();

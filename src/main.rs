@@ -46,6 +46,8 @@ enum Cmd {
         #[arg(long, default_value = "0,0,0")] key: String,
         #[arg(long, default_value_t = 0.08)] key_tol: f32,
         #[arg(long, default_value = "median")] vote: String,
+        /// x0,x1,y0,y1,z0,z1 — texels inside this box use the first usable view
+        #[arg(long)] region_best: Option<String>,
         #[arg(long, default_value_t = 0.0)] jitter: f32,
         #[arg(long, default_value_t = 0.0)] mottle: f32,
         #[arg(long, default_value_t = 0)] dither: u32,
@@ -186,7 +188,7 @@ fn main() -> Result<()> {
             save_gray(&out, &px, w, h)?;
             println!("views: {n} cameras, {parts} parts, object {size:.3} m, sheet {w}x{h} -> {}", out.display());
         }
-        Cmd::Bake { glb, sheet, out, views: n, atlas, cols, layout, elev, key, key_tol, vote, jitter, mottle, dither, style } => {
+        Cmd::Bake { glb, sheet, out, views: n, atlas, cols, layout, elev, key, key_tol, vote, jitter, mottle, dither, style, region_best } => {
             let meshes = geom::load(&glb)?;
             let cs: Vec<views::Camera> = match std::env::var("DUSTBAKE_MANIFEST") {
                 Ok(p) => {
@@ -246,13 +248,18 @@ fn main() -> Result<()> {
                 // depth frame and the generated frame coincide
                 for r in reg.iter_mut() { *r = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]; }
             }
+            let region = region_best.as_ref().map(|s| {
+                let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                [v[0], v[1], v[2], v[3], v[4], v[5]]
+            });
             let b = bake::Bake {
+                region,
                 mask: Some(&mask),
                 cams: &cs, depths: &depths, sheet: img.as_raw(), sheet_w: sw, sheet_h: sh,
                 cols, rows, key: [kv[0], kv[1], kv[2]],
                 key_tol: std::env::var("DUSTBAKE_KEY_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(key_tol), atlas,
                 depth_tol: std::env::var("DUSTBAKE_DEPTH_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.02),
-                vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, _ => bake::Vote::Median }, jitter,
+                vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, "weighted" => bake::Vote::Weighted, "headon" => bake::Vote::HeadOn, _ => bake::Vote::Median }, jitter,
                 reg,
             };
             let tx = bake::texels(&meshes, atlas);
@@ -410,7 +417,7 @@ fn main() -> Result<()> {
             }}
             let tx = bake::texels(std::slice::from_ref(&quad), a);
             println!("selftest: {} texels for a 1-quad 256 atlas", tx.len());
-            let b = bake::Bake { mask: None, vote: bake::Vote::Best, jitter: 0.0, cams: std::slice::from_ref(&cam),
+            let b = bake::Bake { region: None, mask: None, vote: bake::Vote::Best, jitter: 0.0, cams: std::slice::from_ref(&cam),
                 depths: std::slice::from_ref(&depth), sheet: &sheet, sheet_w: a, sheet_h: a,
                 cols: 1, rows: 1, key: [0.0,0.0,0.0], key_tol: 0.02, atlas: a, depth_tol: 0.02,
                 reg: vec![[0.0,1.0,0.0,1.0,0.0,1.0,0.0,1.0]] };
@@ -433,7 +440,7 @@ fn main() -> Result<()> {
             for i in 0..(a*a) { for _ch in 0..3 {
                 s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 noise[i*3+_ch] = (s >> 33) as u8; } }
-            let b2 = bake::Bake { mask: None, vote: bake::Vote::Best, jitter: 0.0, cams: std::slice::from_ref(&cam),
+            let b2 = bake::Bake { region: None, mask: None, vote: bake::Vote::Best, jitter: 0.0, cams: std::slice::from_ref(&cam),
                 depths: std::slice::from_ref(&depth), sheet: &noise, sheet_w: a, sheet_h: a,
                 cols: 1, rows: 1, key: [-1.0,-1.0,-1.0], key_tol: 0.0, atlas: a, depth_tol: 0.02,
                 reg: vec![[0.0,1.0,0.0,1.0,0.0,1.0,0.0,1.0]] };

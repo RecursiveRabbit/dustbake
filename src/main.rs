@@ -93,7 +93,7 @@ enum Cmd {
         #[arg(long, default_value_t = 8)] views: usize,
         #[arg(long, default_value_t = 1024)] atlas: usize,
         #[arg(long)] graph: Option<PathBuf>,
-        #[arg(long, default_value = "http://10.0.0.72:8188")] comfy: String,
+        #[arg(long, default_value = "http://127.0.0.1:8188")] comfy: String,
     },
 }
 

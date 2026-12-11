@@ -39,7 +39,7 @@ Output: a textured `.glb` with a baked albedo atlas.
 | MOSS generation (2048²) | 95 s (ComfyUI, unchanged) | 95 s |
 
 The host bpy process was the slow and fragile part: a socket that orphans on restart, a
-mount namespace that hides `/home/lark`, and 4 s of interpreter startup per call.
+mount namespace that hides `$HOME`, and 4 s of interpreter startup per call.
 
 ## Modules
 

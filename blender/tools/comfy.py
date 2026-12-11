@@ -1,7 +1,7 @@
 """comfy.py — minimal ComfyUI client for this pod. No hardcoded foreign paths."""
 import json, os, time, uuid, urllib.request, urllib.parse, mimetypes
 
-HOST = os.environ.get("COMFY_HOST", "http://10.0.0.72:8188")
+HOST = os.environ.get("COMFY_HOST", "http://127.0.0.1:8188")
 
 def _post(path, payload, timeout=60):
     req = urllib.request.Request(HOST + path, data=json.dumps(payload).encode(),

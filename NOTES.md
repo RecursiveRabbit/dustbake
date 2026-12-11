@@ -1,3 +1,7 @@
+> **SUPERSEDED 2026-12-11.** The colour-correspondence failures recorded below were fixed: atlas
+> row flip `3f62559`, elevation range `f0e6389`. Read `README.md` and `PIPELINE.md` for the
+> current pipeline. This file is the first-push record.
+
 # dustbake — state at first push (2026-12-10)
 
 Sculta source + one sentence -> depth views -> MOSS -> baked atlas -> GLB.

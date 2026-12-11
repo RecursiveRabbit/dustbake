@@ -317,7 +317,7 @@ fn main() -> Result<()> {
             let mut buf = vec![0u8; atlas * atlas * 3];
             for y in 0..atlas {
                 for x in 0..atlas {
-                    let c = at[(atlas - 1 - y) * atlas + x]; // v=0 at the bottom
+                    let c = at[y * atlas + x]; // rows written in UV order; the PNG writer flips nothing
                     let o = (y * atlas + x) * 3;
                     buf[o] = (c[0].clamp(0.0, 1.0) * 255.0) as u8;
                     buf[o + 1] = (c[1].clamp(0.0, 1.0) * 255.0) as u8;

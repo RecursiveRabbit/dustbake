@@ -249,11 +249,17 @@ fn main() -> Result<()> {
                     }
                 }}
                 reg.push([dx0, dx1, dy0, dy1, gx0, gx1, gy0, gy1]);
+                if i == 0 {
+                    eprintln!("reg[0]: depth u {:.3}..{:.3} v {:.3}..{:.3} | sheet u {:.3}..{:.3} v {:.3}..{:.3}",
+                              dx0, dx1, dy0, dy1, gx0, gx1, gy0, gy1);
+                }
             }
-            if std::env::var("DUSTBAKE_MANIFEST").is_ok() {
-                // calibrated frames: the sheet's own cameras are exact, so the
-                // depth frame and the generated frame coincide
-                for r in reg.iter_mut() { *r = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]; }
+            if std::env::var("DUSTBAKE_MANIFEST").is_ok()
+                && std::env::var("DUSTBAKE_MANIFEST_NOREG").ok().as_deref() != Some("1") {
+                // The cameras are exact, but the generative step may re-frame its
+                // drawing inside the panel. Measure that per panel instead of
+                // assuming identity: a 1.3x scale error is otherwise baked in.
+                eprintln!("manifest: using measured panel registration (set DUSTBAKE_MANIFEST_NOREG=1 to force identity)");
             }
             let region = region_best.as_ref().map(|s| {
                 let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -470,13 +476,26 @@ fn main() -> Result<()> {
             }
             println!("run: model {}", glb.display());
 
+            // normalise UVs into 0..1 — a world-scale layout (e.g. -51..52) puts
+            // every texel outside the atlas and the bake collapses to one colour
+            let stp = std::process::Command::new("bx")
+                .arg("-c").arg(format!("import os; os.environ['DIR']='{}'; exec(open('pipeline/prep.py').read())", out.display()))
+                .status();
+            let model = match stp {
+                Ok(s) if s.success() && out.join("model_uv.glb").exists() => out.join("model_uv.glb"),
+                _ => glb.clone(),
+            };
+            println!("run: mesh {}", model.display());
+
             let depth = out.join("depth.png");
             let cams = out.join("cams.json");
             let st = std::process::Command::new(&exe)
-                .args(["views"]).arg(&glb).arg(&depth)
+                .args(["views"]).arg(&model).arg(&depth)
                 .args(["--views", &n.to_string(), "--tile", "512", "--cols", "4",
                        "--layout", "golden", "--labels"])
-                .env("DUSTBAKE_CAMS", &cams).status()?;
+                .env("DUSTBAKE_CAMS", &cams)
+                .env("DUSTBAKE_PAD", std::env::var("DUSTBAKE_PAD").unwrap_or_else(|_| "1.8".into()))
+                .status()?;
             if !st.success() { return Err(anyhow::anyhow!("views failed")); }
 
             let moss = out.join("moss.png");
@@ -484,21 +503,29 @@ fn main() -> Result<()> {
                 Some(g) => std::fs::read_to_string(g)?.trim().to_string(),
                 None => "2048x2048".to_string(),
             };
+            let desc_arg = if desc.trim().is_empty() || desc.trim() == "-" { "-".to_string() } else { desc.clone() };
             let st = std::process::Command::new("python3")
-                .args(["tools/moss_one.py"]).arg(&depth).arg(&moss).arg(&desc).arg(&res)
+                .args(["tools/moss_one.py"]).arg(&depth).arg(&moss).arg(&desc_arg).arg(&res)
                 .env("COMFY_HOST", &comfy).status().context("moss_one.py")?;
             if !st.success() { return Err(anyhow::anyhow!("moss generation failed")); }
 
             let atlasp = out.join("atlas.png");
             let st = std::process::Command::new(&exe)
-                .args(["bake"]).arg(&glb).arg(&moss).arg(&atlasp)
+                .args(["bake"]).arg(&model).arg(&moss).arg(&atlasp)
                 .args(["--views", &n.to_string(), "--layout", "golden", "--cols", "4",
                        "--atlas", &atlas.to_string(), "--vote", "median"])
                 .env("DUSTBAKE_MANIFEST", &cams).status()?;
             if !st.success() { return Err(anyhow::anyhow!("bake failed")); }
 
+            // finish: textured GLB, four 3/4 stills, turntable
+            let st = std::process::Command::new("bx")
+                .arg("-c").arg(format!("import os; os.environ['DIR']='{}'; exec(open('pipeline/finish.py').read())", out.display()))
+                .status().context("bx finish.py")?;
+            if !st.success() { eprintln!("run: finish step failed (stills/gif missing)"); }
+            let _ = std::process::Command::new("python3").args(["tools/make_gif.py"]).arg(&out).status();
+
             let report = serde_json::json!({
-                "model": glb.display().to_string(), "depth": depth.display().to_string(),
+                "model": model.display().to_string(), "depth": depth.display().to_string(),
                 "cameras": cams.display().to_string(), "moss": moss.display().to_string(),
                 "atlas": atlasp.display().to_string(), "prompt": desc, "views": n,
             });

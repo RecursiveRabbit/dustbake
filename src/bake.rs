@@ -64,6 +64,8 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
 pub enum Vote { Median, Min, Best }
 
 pub struct Bake<'a> {
+    /// 1 = usable sample; from `auto_mask` (flood fill from panel borders, eroded)
+    pub mask: Option<&'a [u8]>,
     pub vote: Vote,
     /// per-view offset in sheet texels: creates view disagreement -> emergent weathering
     pub jitter: f32,
@@ -131,6 +133,9 @@ impl<'a> Bake<'a> {
                 let uy = (((1.0 - v) * ch as f32) + jy).max(0.0).min(ch as f32 - 1.0) as usize;
                 let sx = (i % self.cols) * cw + ux;
                 let sy = (i / self.cols) * ch + uy;
+                if let Some(m) = self.mask {
+                    if m[sy * self.sheet_w + sx] == 0 { continue; }
+                }
                 let o = (sy * self.sheet_w + sx) * 3;
                 let c = [
                     self.sheet[o] as f32 / 255.0,
@@ -188,4 +193,75 @@ impl<'a> Bake<'a> {
             if !changed { break; }
         }
     }
+}
+
+/// Background mask derived from the sheet itself: the dominant border colour of
+/// each panel is flood-filled inward from that panel's edges, then the foreground
+/// is eroded. 1 = usable sample. This is deliberately a *connected* test: a green
+/// ship on a green field keeps its own paint, because paint is not reachable from
+/// the border without crossing a non-green edge.
+pub fn auto_mask(sheet: &[u8], w: usize, h: usize, cols: usize, rows: usize, tol: f32, erode: usize) -> Vec<u8> {
+    use std::collections::HashMap;
+    let (cw, ch) = (w / cols, h / rows);
+    let mut bg = vec![0u8; w * h];
+    for r in 0..rows {
+        for c in 0..cols {
+            let (x0, y0) = (c * cw, r * ch);
+            let mut bins: HashMap<(u8, u8, u8), usize> = HashMap::new();
+            let mut border: Vec<(usize, usize)> = Vec::new();
+            for d in 0..3 {
+                for x in 0..cw { border.push((x0 + x, y0 + d)); border.push((x0 + x, y0 + ch - 1 - d)); }
+                for y in 0..ch { border.push((x0 + d, y0 + y)); border.push((x0 + cw - 1 - d, y0 + y)); }
+            }
+            for &(x, y) in &border {
+                let o = (y * w + x) * 3;
+                *bins.entry((sheet[o] / 32, sheet[o + 1] / 32, sheet[o + 2] / 32)).or_insert(0) += 1;
+            }
+            let best = match bins.iter().max_by_key(|(_, v)| **v) { Some((k, _)) => *k, None => continue };
+            let (mut sum, mut n) = ([0f64; 3], 0f64);
+            for &(x, y) in &border {
+                let o = (y * w + x) * 3;
+                if (sheet[o] / 32, sheet[o + 1] / 32, sheet[o + 2] / 32) == best {
+                    for i in 0..3 { sum[i] += sheet[o + i] as f64 / 255.0; }
+                    n += 1.0;
+                }
+            }
+            if n == 0.0 { continue; }
+            let key = [(sum[0] / n) as f32, (sum[1] / n) as f32, (sum[2] / n) as f32];
+            let mut stack: Vec<(usize, usize)> = Vec::new();
+            for x in x0..x0 + cw { stack.push((x, y0)); stack.push((x, y0 + ch - 1)); }
+            for y in y0..y0 + ch { stack.push((x0, y)); stack.push((x0 + cw - 1, y)); }
+            while let Some((x, y)) = stack.pop() {
+                if x < x0 || y < y0 || x >= x0 + cw || y >= y0 + ch { continue; }
+                let i = y * w + x;
+                if bg[i] == 1 { continue; }
+                let o = i * 3;
+                let d = ((sheet[o] as f32 / 255.0 - key[0]).powi(2)
+                       + (sheet[o + 1] as f32 / 255.0 - key[1]).powi(2)
+                       + (sheet[o + 2] as f32 / 255.0 - key[2]).powi(2)).sqrt();
+                if d > tol { continue; }
+                bg[i] = 1;
+                if x > 0 { stack.push((x - 1, y)); }
+                if x + 1 < w { stack.push((x + 1, y)); }
+                if y > 0 { stack.push((x, y - 1)); }
+                if y + 1 < h { stack.push((x, y + 1)); }
+            }
+        }
+    }
+    let mut fg: Vec<u8> = bg.iter().map(|b| if *b == 1 { 0 } else { 1 }).collect();
+    for _ in 0..erode {
+        let src = fg.clone();
+        for y in 0..h { for x in 0..w {
+            if src[y * w + x] == 1 {
+                let mut ok = true;
+                for dy in -1i32..=1 { for dx in -1i32..=1 {
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32
+                        || src[ny as usize * w + nx as usize] == 0 { ok = false; }
+                }}
+                fg[y * w + x] = if ok { 1 } else { 0 };
+            }
+        }}
+    }
+    fg
 }

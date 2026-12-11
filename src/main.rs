@@ -213,7 +213,11 @@ fn main() -> Result<()> {
                 }}
                 reg.push([dx0, dx1, dy0, dy1, gx0, gx1, gy0, gy1]);
             }
+            let mask = bake::auto_mask(img.as_raw(), sw, sh, cols, rows, 0.12, 2);
+            println!("auto-key: {:.1}% of the sheet is background (flood-filled, eroded 2px)",
+                     100.0 * mask.iter().filter(|v| **v == 0).count() as f32 / mask.len() as f32);
             let b = bake::Bake {
+                mask: Some(&mask),
                 cams: &cs, depths: &depths, sheet: img.as_raw(), sheet_w: sw, sheet_h: sh,
                 cols, rows, key: [kv[0], kv[1], kv[2]], key_tol, atlas, depth_tol: 0.02,
                 vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, _ => bake::Vote::Median }, jitter,
@@ -221,6 +225,11 @@ fn main() -> Result<()> {
             };
             let tx = bake::texels(&meshes, atlas);
             let mut at = b.run(&tx);
+            // despill, matching the Blender oracle: knock green back to the max of r/b
+            for c in at.iter_mut() {
+                let rb = c[0].max(c[2]);
+                if c[1] > rb + 0.05 { c[1] = rb + 0.05; }
+            }
             // look knobs: preset overrides, then explicit ones
             let (mut jit, mut mot, mut dit, mut fill) = (jitter, mottle, dither, 96usize);
             match style.as_str() {
@@ -336,7 +345,7 @@ fn main() -> Result<()> {
             }}
             let tx = bake::texels(std::slice::from_ref(&quad), a);
             println!("selftest: {} texels for a 1-quad 256 atlas", tx.len());
-            let b = bake::Bake { vote: bake::Vote::Best, jitter: 0.0, cams: std::slice::from_ref(&cam),
+            let b = bake::Bake { mask: None, vote: bake::Vote::Best, jitter: 0.0, cams: std::slice::from_ref(&cam),
                 depths: std::slice::from_ref(&depth), sheet: &sheet, sheet_w: a, sheet_h: a,
                 cols: 1, rows: 1, key: [0.0,0.0,0.0], key_tol: 0.02, atlas: a, depth_tol: 0.02,
                 reg: vec![[0.0,1.0,0.0,1.0,0.0,1.0,0.0,1.0]] };
@@ -359,7 +368,7 @@ fn main() -> Result<()> {
             for i in 0..(a*a) { for _ch in 0..3 {
                 s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 noise[i*3+_ch] = (s >> 33) as u8; } }
-            let b2 = bake::Bake { vote: bake::Vote::Best, jitter: 0.0, cams: std::slice::from_ref(&cam),
+            let b2 = bake::Bake { mask: None, vote: bake::Vote::Best, jitter: 0.0, cams: std::slice::from_ref(&cam),
                 depths: std::slice::from_ref(&depth), sheet: &noise, sheet_w: a, sheet_h: a,
                 cols: 1, rows: 1, key: [-1.0,-1.0,-1.0], key_tol: 0.0, atlas: a, depth_tol: 0.02,
                 reg: vec![[0.0,1.0,0.0,1.0,0.0,1.0,0.0,1.0]] };

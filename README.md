@@ -1,5 +1,10 @@
 # dustbake
 
+<img src="docs/img/chair-spin.gif" width="360" alt="A chair baked by this pipeline, spinning">
+
+A chair from `blender/`, baked and spun: sixteen labelled depth views, one image model, and the
+pixels projected back onto the mesh's own UVs.
+
 See **PIPELINE.md** for the formal process, invariants and tests.
 
 

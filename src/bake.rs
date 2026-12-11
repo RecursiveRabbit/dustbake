@@ -84,8 +84,14 @@ pub struct Bake<'a> {
 
 fn median(mut v: Vec<[f32; 3]>) -> Option<[f32; 3]> {
     if v.is_empty() { return None; }
-    v.sort_by(|a, b| (a[0] + a[1] + a[2]).partial_cmp(&(b[0] + b[1] + b[2])).unwrap());
-    Some(v[v.len() / 2])
+    let n = v.len();
+    let mut out = [0.0f32; 3];
+    for ch in 0..3 {
+        let mut vals: Vec<f32> = v.iter().map(|c| c[ch]).collect();
+        vals.sort_by(|a, b| a.total_cmp(b));
+        out[ch] = if n % 2 == 0 { (vals[n / 2 - 1] + vals[n / 2]) * 0.5 } else { vals[n / 2] };
+    }
+    Some(out)
 }
 
 impl<'a> Bake<'a> {
@@ -161,6 +167,7 @@ impl<'a> Bake<'a> {
         for _ in 0..96 {
             let mut changed = false;
             let src = atlas.to_vec();
+        let src_painted = painted.to_vec();
             for y in 0..a {
                 for x in 0..a {
                     let i = y * a + x;
@@ -172,7 +179,7 @@ impl<'a> Bake<'a> {
                             let (nx, ny) = (x as i32 + dx, y as i32 + dy);
                             if nx < 0 || ny < 0 || nx >= a as i32 || ny >= a as i32 { continue; }
                             let c = src[ny as usize * a + nx as usize];
-                            if painted[ny as usize * a + nx as usize] == 1 { acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; n += 1.0; }
+                            if src_painted[ny as usize * a + nx as usize] == 1 { acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; n += 1.0; }
                         }
                     }
                     if n > 0.0 { atlas[i] = [acc[0] / n, acc[1] / n, acc[2] / n]; painted[i] = 1; changed = true; }

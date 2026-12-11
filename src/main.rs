@@ -342,7 +342,7 @@ fn main() -> Result<()> {
                 reg: vec![[0.0,1.0,0.0,1.0,0.0,1.0,0.0,1.0]] };
             let at = b.run(&tx);
             let get = |u: f32, v: f32| -> [f32;3] {
-                let x = (u*(a as f32-1.0)) as usize; let y = ((1.0-v)*(a as f32-1.0)) as usize;
+                let x = (u*(a as f32-1.0)) as usize; let y = (v*(a as f32-1.0)) as usize;
                 at[y*a+x]
             };
             let cases = [((0.25,0.75),[1.0,0.0,0.0],"red TL"), ((0.75,0.75),[0.0,1.0,0.0],"green TR"),
@@ -354,6 +354,40 @@ fn main() -> Result<()> {
                 println!("  {label}: uv({u},{v}) got {:?} want {:?} {}", got.map(|x| (x*255.0) as i32), exp.map(|x| (x*255.0) as i32), if ok {"OK"} else {"FAIL"});
                 if !ok { fails += 1; }
             }
+            let mut noise = vec![0u8; a*a*3];
+            let mut s: u64 = 0x9E3779B97F4A7C15;
+            for i in 0..(a*a) { for _ch in 0..3 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                noise[i*3+_ch] = (s >> 33) as u8; } }
+            let b2 = bake::Bake { vote: bake::Vote::Best, jitter: 0.0, cams: std::slice::from_ref(&cam),
+                depths: std::slice::from_ref(&depth), sheet: &noise, sheet_w: a, sheet_h: a,
+                cols: 1, rows: 1, key: [-1.0,-1.0,-1.0], key_tol: 0.0, atlas: a, depth_tol: 0.02,
+                reg: vec![[0.0,1.0,0.0,1.0,0.0,1.0,0.0,1.0]] };
+            let at2 = b2.run(&tx);
+            // correlate colour differences (r-g, g-b): luminance of uniform noise is near-constant
+            let mut best: Vec<(f64, u8, u8, i32, i32)> = Vec::new();
+            for fu in 0..2 { for fv in 0..2 { for dx in -1..=1 { for dy in -1..=1 {
+                let (mut sab, mut saa, mut sbb, mut n) = (0f64, 0f64, 0f64, 0f64);
+                for y in 0..a { for x in 0..a {
+                    let i = y*a+x; let c = at2[i];
+                    if c[0]+c[1]+c[2] <= 0.0 { continue; }
+                    let sx = if fu == 1 { a-1-x } else { x } as i32 + dx;
+                    let sy = if fv == 1 { a-1-y } else { y } as i32 + dy;
+                    if sx < 0 || sy < 0 || sx >= a as i32 || sy >= a as i32 { continue; }
+                    let o = (sy as usize * a + sx as usize)*3;
+                    let s = [noise[o] as f64/255.0, noise[o+1] as f64/255.0, noise[o+2] as f64/255.0];
+                    let da = [c[0] as f64 - c[1] as f64, c[1] as f64 - c[2] as f64];
+                    let db = [s[0]-s[1], s[1]-s[2]];
+                    sab += da[0]*db[0]+da[1]*db[1]; saa += da[0]*da[0]+da[1]*da[1];
+                    sbb += db[0]*db[0]+db[1]*db[1]; n += 1.0;
+                }}
+                if n > 100.0 { best.push((sab/(saa.sqrt()*sbb.sqrt()+1e-12), fu, fv, dx, dy)); }
+            }}}}
+            best.sort_by(|x, y| y.0.total_cmp(&x.0));
+            println!("noise stage2: best corr {:.4} (flip_u {} flip_v {} dx {} dy {})",
+                     best[0].0, best[0].1, best[0].2, best[0].3, best[0].4);
+            println!("             identity corr {:.4}",
+                     best.iter().find(|b| b.1==0 && b.2==0 && b.3==0 && b.4==0).map(|b| b.0).unwrap_or(0.0));
             if fails > 0 { std::process::exit(2); }
         }
         Cmd::Run { sculta, desc, out, views: n, atlas, graph, comfy } => {

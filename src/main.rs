@@ -95,24 +95,31 @@ enum Cmd {
     },
 }
 
+
+fn angle_list(n: usize, layout: &str, elev: f32) -> Vec<(f32, f32)> {
+    match layout {
+        "ring" => views::ring(elev),
+        "top" => vec![(0.0f32, 89.9f32)],
+        "front" => vec![(0.0f32, 10.0f32)],
+        _ => if let Ok(v) = std::env::var("DUSTBAKE_ELEV") {
+            let p: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            if p.len() == 2 { views::golden(n, p[0], p[1]) } else { views::golden(n, -70.0, 70.0) }
+        } else if std::env::var("DUSTBAKE_OLDELEV").ok().as_deref() == Some("1") {
+            views::golden(n, 0.0, elev.max(1.0))
+        } else { views::golden(n, -70.0, 70.0) },
+    }
+}
+
 fn cams(glb: &PathBuf, n: usize, layout: &str, elev: f32) -> Result<(Vec<views::Camera>, f32, usize)> {
     let meshes = geom::load(glb)?;
     let (mn, mx) = geom::bounds(&meshes);
     let center = [(mn[0] + mx[0]) / 2.0, (mn[1] + mx[1]) / 2.0, (mn[2] + mx[2]) / 2.0];
     let size = (mx[0] - mn[0]).max(mx[1] - mn[1]).max(mx[2] - mn[2]);
-    let list = match layout {
-        "ring" => views::ring(elev),
-        "top" => vec![(0.0f32, 89.9f32)],
-        "front" => vec![(0.0f32, 10.0f32)],
-        // must match the generator used by `views`, or every sample lands on the
-        // wrong part of its panel: the sheet spans elevations -70..+70
-        _ => if std::env::var("DUSTBAKE_OLDELEV").ok().as_deref() == Some("1") {
-            views::golden(n, 0.0, elev.max(1.0))
-        } else { views::golden(n, -70.0, 70.0) },
-    };
+    let list = angle_list(n, layout, elev);
     let cs = list
         .iter()
-        .map(|(az, el)| views::camera(*az, *el, center, size * 4.0, size * 1.08))
+        .map(|(az, el)| views::camera(*az, *el, center, size * 4.0,
+            size * std::env::var("DUSTBAKE_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1.08f32)))
         .collect();
     Ok((cs, size, meshes.len()))
 }
@@ -168,12 +175,7 @@ fn main() -> Result<()> {
             let (mut px, w, h) = views::sheet(&planes, tile, cols);
             if labels {
                 let sc = (tile / 170).max(1);
-                let angles = match layout.as_str() {
-                    "ring" => views::ring(elev),
-                    "top" => vec![(0.0f32, 89.9f32)],
-                    "front" => vec![(0.0f32, 10.0f32)],
-                    _ => views::golden(n, 0.0, elev.max(1.0)),
-                };
+                let angles = angle_list(n, &layout, elev); // same list as the cameras
                 for (i, (az, el)) in angles.iter().enumerate() {
                     let txt = if *el >= 89.0 { "TOP-DOWN".to_string() } else { format!("AZ {:.0} EL {:+.0}", az, el) };
                     let x = (i % cols) * tile + 8 * sc;
@@ -191,9 +193,13 @@ fn main() -> Result<()> {
                     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p)?)?;
                     let num = |o: &serde_json::Value| o.as_f64().unwrap_or(0.0) as f32;
                     let v3 = |o: &serde_json::Value| { let a = o.as_array().unwrap(); [num(&a[0]), num(&a[1]), num(&a[2])] };
+                    let pick = |e: &serde_json::Value, a: &str, b: &str| -> serde_json::Value {
+                        e.get(a).or_else(|| e.get(b)).cloned().unwrap_or(serde_json::Value::Null)
+                    };
                     v.as_array().unwrap().iter().map(|e| views::Camera {
-                        pos: v3(&e["position"]), right: v3(&e["right"]), up: v3(&e["up"]),
-                        fwd: v3(&e["forward"]), scale: num(&e["ortho_scale"]),
+                        pos: v3(&pick(e, "position", "pos")), right: v3(&pick(e, "right", "right")),
+                        up: v3(&pick(e, "up", "up")), fwd: v3(&pick(e, "forward", "fwd")),
+                        scale: num(&pick(e, "ortho_scale", "scale")),
                     }).collect()
                 }
                 Err(_) => cams(&glb, n, &layout, elev)?.0,
@@ -334,6 +340,13 @@ fn main() -> Result<()> {
         }
         Cmd::Check { glb, atlas, sheet, out, views: n, cols, layout, elev, key, key_tol, tile } => {
             let (cs, _size, _) = cams(&glb, n, &layout, elev)?;
+            if let Ok(p) = std::env::var("DUSTBAKE_CAMS") {
+                let rows: Vec<String> = cs.iter().map(|c| format!(
+                    "{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6}}}",
+                    c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2],
+                    c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], c.scale)).collect();
+                let _ = std::fs::write(p, format!("[{}]", rows.join(",")));
+            }
             let meshes = geom::load(&glb)?;
             let at = image::open(&atlas)?.to_rgb8();
             let an = at.width() as usize;
@@ -453,25 +466,53 @@ fn main() -> Result<()> {
         }
         Cmd::Run { sculta, desc, out, views: n, atlas, graph, comfy } => {
             std::fs::create_dir_all(&out)?;
+            let exe = std::env::current_exe()?;
             let glb = out.join("model.glb");
-            let src = std::fs::read_to_string(&sculta)?;
-            let st = std::process::Command::new("npx")
-                .args(["-y", "sculta-3d", "eval", "--strict", "--out"])
-                .arg(&glb)
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .context("run npx sculta-3d")?;
-            use std::io::Write;
-            st.stdin.as_ref().unwrap().write_all(src.as_bytes())?;
-            let status = std::process::Command::new("true").status()?;
-            let _ = status;
-            println!("run: sculta -> {} ({desc})", glb.display());
-            if let Some(g) = graph {
-                let sheet = out.join("sheet.png");
-                // stage 2 happens through the Views command; kept explicit on purpose
-                println!("run: generate with graph {} and place the result at {}", g.display(), sheet.display());
+            if sculta.extension().map(|e| e == "glb").unwrap_or(false) {
+                std::fs::copy(&sculta, &glb)?;
+            } else {
+                let st = std::process::Command::new("npx")
+                    .args(["-y", "@sculta/cli", "render"]).arg(&sculta)
+                    .args(["--scene", "-o"]).arg(&glb)
+                    .status().context("npx @sculta/cli render")?;
+                if !st.success() { return Err(anyhow::anyhow!("sculta failed")); }
             }
-            println!("run: atlas target {:?} ({atlas}^2, {n} views)", out.join("atlas.png"));
+            println!("run: model {}", glb.display());
+
+            let depth = out.join("depth.png");
+            let cams = out.join("cams.json");
+            let st = std::process::Command::new(&exe)
+                .args(["views"]).arg(&glb).arg(&depth)
+                .args(["--views", &n.to_string(), "--tile", "512", "--cols", "4",
+                       "--layout", "golden", "--labels"])
+                .env("DUSTBAKE_CAMS", &cams).status()?;
+            if !st.success() { return Err(anyhow::anyhow!("views failed")); }
+
+            let moss = out.join("moss.png");
+            let res = match &graph {
+                Some(g) => std::fs::read_to_string(g)?.trim().to_string(),
+                None => "2048x2048".to_string(),
+            };
+            let st = std::process::Command::new("python3")
+                .args(["tools/moss_one.py"]).arg(&depth).arg(&moss).arg(&desc).arg(&res)
+                .env("COMFY_HOST", &comfy).status().context("moss_one.py")?;
+            if !st.success() { return Err(anyhow::anyhow!("moss generation failed")); }
+
+            let atlasp = out.join("atlas.png");
+            let st = std::process::Command::new(&exe)
+                .args(["bake"]).arg(&glb).arg(&moss).arg(&atlasp)
+                .args(["--views", &n.to_string(), "--layout", "golden", "--cols", "4",
+                       "--atlas", &atlas.to_string(), "--vote", "median"])
+                .env("DUSTBAKE_MANIFEST", &cams).status()?;
+            if !st.success() { return Err(anyhow::anyhow!("bake failed")); }
+
+            let report = serde_json::json!({
+                "model": glb.display().to_string(), "depth": depth.display().to_string(),
+                "cameras": cams.display().to_string(), "moss": moss.display().to_string(),
+                "atlas": atlasp.display().to_string(), "prompt": desc, "views": n,
+            });
+            std::fs::write(out.join("run.json"), serde_json::to_string_pretty(&report)?)?;
+            println!("run: done -> {}", out.join("run.json").display());
         }
     }
     Ok(())

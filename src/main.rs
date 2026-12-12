@@ -249,7 +249,7 @@ fn main() -> Result<()> {
                     }
                 }}
                 reg.push([dx0, dx1, dy0, dy1, gx0, gx1, gy0, gy1]);
-                if i == 0 {
+                if i == 0 && std::env::var("DUSTBAKE_DEBUG").is_ok() {
                     eprintln!("reg[0]: depth u {:.3}..{:.3} v {:.3}..{:.3} | sheet u {:.3}..{:.3} v {:.3}..{:.3}",
                               dx0, dx1, dy0, dy1, gx0, gx1, gy0, gy1);
                 }

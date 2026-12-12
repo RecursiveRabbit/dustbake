@@ -36,6 +36,7 @@ def main():
     tmp=tempfile.mkdtemp(prefix='layers_')
     layers=[]
     cons=Image.open(a.atlas).convert('RGB')
+    if cons.size!=(size,size): cons=cons.resize((size,size), Image.LANCZOS)  # ORA layers must match the document
     layers.append(('consensus (median)', cons))
     for i in range(len(cs)):
         p=os.path.join(tmp,f'cam{i}.png')

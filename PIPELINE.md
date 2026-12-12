@@ -182,6 +182,16 @@ Describe materials, colour, wear and structure. Do **not** ask for legible text,
 numbers, dials or lettering — the generator cannot place them and they smear. If a
 marking must be crisp, it has to exist in geometry and show in the depth sheet.
 
+**Never ask for anything behind a transparent surface.** "Behind the glass, shelves of
+records and a red platter" produced a smeared mess: the geometry is a flat panel, so the
+interior existed only in the generated pixels, and each of the sixteen views invented its
+own parallax. The bake assumes every sample is a point on a surface; anything with depth
+depicted behind a transparent layer breaks that assumption and no vote mode can repair it.
+
+Describe glazing as opaque: tinted, frosted, dusty, reflective, scratched. If the object
+genuinely has a cavity, it has to exist in the geometry — otherwise the depth sheet shows
+a flat face and the generator is being asked to hallucinate depth that cannot align.
+
 ## Cost and throughput
 
 Measured per model on this pod: prep ~3 s, 16 depth views ~5 s, **MOSS 94-110 s**,

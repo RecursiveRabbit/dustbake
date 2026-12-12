@@ -8,10 +8,11 @@ mod normals;
 mod plan;
 mod label;
 mod check;
+mod capture;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "dustbake", about = "Sculta -> depth views -> MOSS -> baked atlas -> GLB")]
@@ -53,6 +54,21 @@ enum Cmd {
         #[arg(long, default_value_t = 0)] dither: u32,
         #[arg(long, default_value = "none")] style: String,
     },
+    /// Bake from a multi-pass manifest (groups.json): per-pass sheets, cameras and depths.
+    BakeGroups {
+        glb: PathBuf,
+        groups: PathBuf,
+        out: PathBuf,
+        #[arg(long, default_value_t = 2048)] atlas: usize,
+        #[arg(long, default_value = "0,0,0")] key: String,
+        #[arg(long, default_value_t = 0.08)] key_tol: f32,
+        #[arg(long, default_value = "median")] vote: String,
+        #[arg(long)] region_best: Option<String>,
+        #[arg(long, default_value_t = 0.0)] jitter: f32,
+        #[arg(long, default_value_t = 0.0)] mottle: f32,
+        #[arg(long, default_value_t = 0)] dither: u32,
+        #[arg(long, default_value = "none")] style: String,
+    },
     /// Render the baked asset from the same cameras and compare it to the sheet.
     Check {
         glb: PathBuf,
@@ -74,6 +90,12 @@ enum Cmd {
         #[arg(long, default_value_t = 8)] views: usize,
         #[arg(long, default_value_t = 512)] tile: usize,
         #[arg(long, default_value_t = 4)] cols: usize,
+    },
+    /// Render a multi-pass capture plan (hero / 3/4 / fill) with explicit cameras.
+    Capture {
+        glb: PathBuf,
+        plan: PathBuf,
+        out: PathBuf,
     },
     /// Choose the fewest cameras that see every face, without generating anything.
     Plan {
@@ -126,8 +148,114 @@ fn cams(glb: &PathBuf, n: usize, layout: &str, elev: f32) -> Result<(Vec<views::
     Ok((cs, size, meshes.len()))
 }
 
+fn parse_cams(v: &serde_json::Value) -> Vec<views::Camera> {
+    let num = |o: &serde_json::Value| o.as_f64().unwrap_or(0.0) as f32;
+    let v3 = |o: &serde_json::Value| {
+        let a = o.as_array().unwrap();
+        [num(&a[0]), num(&a[1]), num(&a[2])]
+    };
+    let pick = |e: &serde_json::Value, a: &str, b: &str| -> serde_json::Value {
+        e.get(a).or_else(|| e.get(b)).cloned().unwrap_or(serde_json::Value::Null)
+    };
+    v.as_array().unwrap().iter().map(|e| {
+        let c = e.get("cam").unwrap_or(e);
+        views::Camera {
+            pos: v3(&pick(c, "position", "pos")),
+            right: v3(&pick(c, "right", "right")),
+            up: v3(&pick(c, "up", "up")),
+            fwd: v3(&pick(c, "forward", "fwd")),
+            scale: num(&pick(c, "ortho_scale", "scale")),
+        }
+    }).collect()
+}
+
 fn save_gray(path: &PathBuf, px: &[u8], w: usize, h: usize) -> Result<()> {
     image::save_buffer(path, px, w as u32, h as u32, image::ColorType::L8).context("save png")
+}
+
+fn finish_atlas(atlas: usize, report: bake::BakeReport, covered: usize, out: &PathBuf,
+                jitter: f32, mottle: f32, dither: u32, style: &str) -> Result<()> {
+    let mut at = report.atlas;
+    {
+        let a = atlas;
+        let mut cov = vec![0u8; a * a * 3];
+        let mut cnt = vec![0u8; a * a * 3];
+        let mx = *report.counts.iter().max().unwrap_or(&1) as f32;
+        for y in 0..a { for x in 0..a {
+            let i = y * a + x;
+            let o = ((a - 1 - y) * a + x) * 3;             // one frame for both diagnostics
+            let j = o;
+            let direct = report.direct[i] == 1;
+            cov[j] = if direct { 255 } else if at[i].iter().sum::<f32>() > 0.0 { 90 } else { 0 };
+            cov[j + 1] = if direct { 255 } else { 0 };
+            cnt[o] = (report.counts[i] as f32 / mx * 255.0) as u8;
+            cnt[o + 1] = cnt[o]; cnt[o + 2] = cnt[o];
+        }}
+        let _ = image::save_buffer(out.with_file_name(format!("{}_coverage.png", out.file_stem().unwrap().to_string_lossy())), &cov, a as u32, a as u32, image::ColorType::Rgb8);
+        let _ = image::save_buffer(out.with_file_name(format!("{}_counts.png", out.file_stem().unwrap().to_string_lossy())), &cnt, a as u32, a as u32, image::ColorType::Rgb8);
+        let nd = report.direct.iter().filter(|v| **v == 1).count();
+        let mut hist = [0usize; 17];
+        for &c in &report.counts { if c > 0 { hist[(c.min(16)) as usize] += 1; } }
+        println!("coverage: {} direct texels ({:.1}%), max {} votes; histogram {:?}",
+                 nd, 100.0 * nd as f32 / (a * a) as f32, mx as u32, &hist[1..9]);
+    }
+    // despill, matching the Blender oracle: knock green back to the max of r/b
+    for c in at.iter_mut() {
+        let rb = c[0].max(c[2]);
+        if c[1] > rb + 0.05 { c[1] = rb + 0.05; }
+    }
+    // look knobs: preset overrides, then explicit ones
+    let (mut jit, mut mot, mut dit, mut fill) = (jitter, mottle, dither, 96usize);
+    match style {
+        "house"   => { jit = 2.0; mot = 0.05; dit = 5; }
+        "clean"   => { jit = 0.0; mot = 0.0;  dit = 0; }
+        "dirty"   => { jit = 4.0; mot = 0.10; dit = 4; }
+        _ => {}
+    }
+    let _ = fill; fill = 96;
+    if mot > 0.0 {
+        // low-frequency value noise: makes the facet edges stop reading as edges
+        let n = atlas as f32;
+        for y in 0..atlas { for x in 0..atlas {
+            let u = x as f32 / n * 7.0; let v = y as f32 / n * 7.0;
+            let i0 = (u.floor() as i32, v.floor() as i32);
+            let f = (u.fract(), v.fract());
+            let h = |a: i32, b: i32| { let s = (a as f32 * 127.1 + b as f32 * 311.7).sin() * 43758.5453; s.fract() };
+            let (fx, fy) = (f.0*f.0*(3.0-2.0*f.0), f.1*f.1*(3.0-2.0*f.1));
+            let v00 = h(i0.0, i0.1); let v10 = h(i0.0+1, i0.1);
+            let v01 = h(i0.0, i0.1+1); let v11 = h(i0.0+1, i0.1+1);
+            let nv = (v00*(1.0-fx)+v10*fx)*(1.0-fy) + (v01*(1.0-fx)+v11*fx)*fy;
+            let d = (nv - 0.5) * mot;
+            let c = &mut at[y * atlas + x];
+            c[0] = (c[0]+d).clamp(0.0,1.0); c[1] = (c[1]+d).clamp(0.0,1.0); c[2] = (c[2]+d).clamp(0.0,1.0);
+        }}
+    }
+    if dit > 0 {
+        let q = ((1u32 << dit) - 1) as f32;
+        let bayer = [[0u32,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]];
+        for y in 0..atlas { for x in 0..atlas {
+            let t = (bayer[y%4][x%4] as f32 + 0.5) / 16.0 - 0.5;
+            let c = &mut at[y * atlas + x];
+            for k in 0..3 { c[k] = ((c[k]*q + t).round() / q).clamp(0.0,1.0); }
+        }}
+    }
+    let _ = (jit, );
+    let mut buf = vec![0u8; atlas * atlas * 3];
+    for y in 0..atlas {
+        for x in 0..atlas {
+            let c = if std::env::var("DUSTBAKE_FLIPEXPORT").ok().as_deref() == Some("1") {
+                at[(atlas - 1 - y) * atlas + x]   // the original, wrong behaviour
+            } else { at[y * atlas + x] };
+            let o = (y * atlas + x) * 3;
+            buf[o] = (c[0].clamp(0.0, 1.0) * 255.0) as u8;
+            buf[o + 1] = (c[1].clamp(0.0, 1.0) * 255.0) as u8;
+            buf[o + 2] = (c[2].clamp(0.0, 1.0) * 255.0) as u8;
+        }
+    }
+    image::save_buffer(&out, &buf, atlas as u32, atlas as u32, image::ColorType::Rgb8)?;
+
+    println!("bake: {} texels, atlas {atlas}^2 -> {}", covered, out.display());
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -153,6 +281,9 @@ fn main() -> Result<()> {
             }
             image::save_buffer(&out, &sheet, w as u32, h as u32, image::ColorType::Rgb8)?;
             println!("normals: {n} views, {w}x{h} -> {}", out.display());
+        }
+        Cmd::Capture { glb, plan, out } => {
+            capture::run(&glb, &plan, &out)?;
         }
         Cmd::Plan { glb, max_cams, min_sep, views_forced } => {
             let meshes = geom::load(&glb)?;
@@ -200,16 +331,7 @@ fn main() -> Result<()> {
             let cs: Vec<views::Camera> = match std::env::var("DUSTBAKE_MANIFEST") {
                 Ok(p) => {
                     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p)?)?;
-                    let num = |o: &serde_json::Value| o.as_f64().unwrap_or(0.0) as f32;
-                    let v3 = |o: &serde_json::Value| { let a = o.as_array().unwrap(); [num(&a[0]), num(&a[1]), num(&a[2])] };
-                    let pick = |e: &serde_json::Value, a: &str, b: &str| -> serde_json::Value {
-                        e.get(a).or_else(|| e.get(b)).cloned().unwrap_or(serde_json::Value::Null)
-                    };
-                    v.as_array().unwrap().iter().map(|e| views::Camera {
-                        pos: v3(&pick(e, "position", "pos")), right: v3(&pick(e, "right", "right")),
-                        up: v3(&pick(e, "up", "up")), fwd: v3(&pick(e, "forward", "fwd")),
-                        scale: num(&pick(e, "ortho_scale", "scale")),
-                    }).collect()
+                    parse_cams(&v)
                 }
                 Err(_) => cams(&glb, n, &layout, elev)?.0,
             };
@@ -229,29 +351,13 @@ fn main() -> Result<()> {
             println!("auto-key: {:.1}% of the sheet is background (flood-filled, eroded 2px)",
                      100.0 * mask.iter().filter(|v| **v == 0).count() as f32 / mask.len() as f32);
             // registration: depth frame bbox -> generated frame bbox, per view
-            let cw = sw / cols; let chh = sh / rows;
             let mut reg = Vec::new();
             for i in 0..cs.len() {
-                let d = &depths[i];
-                let (mut dx0, mut dx1, mut dy0, mut dy1) = (1f32, 0f32, 1f32, 0f32);
-                for py in 0..d.size { for px in 0..d.size {
-                    if d.mask[py * d.size + px] == 1 {
-                        let u = px as f32 / d.size as f32; let v = 1.0 - py as f32 / d.size as f32;
-                        dx0 = dx0.min(u); dx1 = dx1.max(u); dy0 = dy0.min(v); dy1 = dy1.max(v);
-                    }
-                }}
-                let (mut gx0, mut gx1, mut gy0, mut gy1) = (1f32, 0f32, 1f32, 0f32);
-                for y in (chh/8)..chh { for x in 0..cw {
-                    let sx = (i % cols) * cw + x; let sy = (i / cols) * chh + y;
-                    if mask[sy * sw + sx] == 1 {
-                        let u = x as f32 / cw as f32; let v = 1.0 - y as f32 / chh as f32;
-                        gx0 = gx0.min(u); gx1 = gx1.max(u); gy0 = gy0.min(v); gy1 = gy1.max(v);
-                    }
-                }}
-                reg.push([dx0, dx1, dy0, dy1, gx0, gx1, gy0, gy1]);
+                reg.push(bake::registration(&depths[i], img.as_raw(), sw, sh, cols, rows, i, &mask, 0.125));
                 if i == 0 && std::env::var("DUSTBAKE_DEBUG").is_ok() {
+                    let r = reg[0];
                     eprintln!("reg[0]: depth u {:.3}..{:.3} v {:.3}..{:.3} | sheet u {:.3}..{:.3} v {:.3}..{:.3}",
-                              dx0, dx1, dy0, dy1, gx0, gx1, gy0, gy1);
+                              r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
                 }
             }
             if std::env::var("DUSTBAKE_MANIFEST").is_ok()
@@ -266,98 +372,90 @@ fn main() -> Result<()> {
                 let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                 [v[0], v[1], v[2], v[3], v[4], v[5]]
             });
+            let sheet_obj = bake::Sheet {
+                rgb: img.as_raw().to_vec(), w: sw, h: sh, cols, rows,
+                mask: Some(mask), key: [kv[0], kv[1], kv[2]],
+                key_tol: std::env::var("DUSTBAKE_KEY_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(key_tol),
+            };
+            let views: Vec<bake::ViewRef> = (0..cs.len()).map(|i| bake::ViewRef {
+                sheet: 0, panel: i, cam: cs[i], depth: depths[i].clone(), reg: reg[i],
+            }).collect();
             let b = bake::Bake {
-                region,
-                mask: Some(&mask),
-                cams: &cs, depths: &depths, sheet: img.as_raw(), sheet_w: sw, sheet_h: sh,
-                cols, rows, key: [kv[0], kv[1], kv[2]],
-                key_tol: std::env::var("DUSTBAKE_KEY_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(key_tol), atlas,
+                region, vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, "weighted" => bake::Vote::Weighted, "headon" => bake::Vote::HeadOn, _ => bake::Vote::Median },
+                jitter, sheets: vec![sheet_obj], views, atlas,
                 depth_tol: std::env::var("DUSTBAKE_DEPTH_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.02),
-                vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, "weighted" => bake::Vote::Weighted, "headon" => bake::Vote::HeadOn, _ => bake::Vote::Median }, jitter,
-                reg,
             };
             let tx = bake::texels(&meshes, atlas);
             let report = b.run_report(&tx);
-            let mut at = report.atlas;
-            {
-                let a = atlas;
-                let mut cov = vec![0u8; a * a * 3];
-                let mut cnt = vec![0u8; a * a * 3];
-                let mx = *report.counts.iter().max().unwrap_or(&1) as f32;
-                for y in 0..a { for x in 0..a {
-                    let i = y * a + x;
-                    let o = ((a - 1 - y) * a + x) * 3;             // one frame for both diagnostics
-                    let j = o;
-                    let direct = report.direct[i] == 1;
-                    cov[j] = if direct { 255 } else if at[i].iter().sum::<f32>() > 0.0 { 90 } else { 0 };
-                    cov[j + 1] = if direct { 255 } else { 0 };
-                    cnt[o] = (report.counts[i] as f32 / mx * 255.0) as u8;
-                    cnt[o + 1] = cnt[o]; cnt[o + 2] = cnt[o];
-                }}
-                let _ = image::save_buffer(out.with_file_name(format!("{}_coverage.png", out.file_stem().unwrap().to_string_lossy())), &cov, a as u32, a as u32, image::ColorType::Rgb8);
-                let _ = image::save_buffer(out.with_file_name(format!("{}_counts.png", out.file_stem().unwrap().to_string_lossy())), &cnt, a as u32, a as u32, image::ColorType::Rgb8);
-                let nd = report.direct.iter().filter(|v| **v == 1).count();
-                let mut hist = [0usize; 17];
-                for &c in &report.counts { if c > 0 { hist[(c.min(16)) as usize] += 1; } }
-                println!("coverage: {} direct texels ({:.1}%), max {} votes; histogram {:?}",
-                         nd, 100.0 * nd as f32 / (a * a) as f32, mx as u32, &hist[1..9]);
-            }
-            // despill, matching the Blender oracle: knock green back to the max of r/b
-            for c in at.iter_mut() {
-                let rb = c[0].max(c[2]);
-                if c[1] > rb + 0.05 { c[1] = rb + 0.05; }
-            }
-            // look knobs: preset overrides, then explicit ones
-            let (mut jit, mut mot, mut dit, mut fill) = (jitter, mottle, dither, 96usize);
-            match style.as_str() {
-                "house"   => { jit = 2.0; mot = 0.05; dit = 5; }
-                "clean"   => { jit = 0.0; mot = 0.0;  dit = 0; }
-                "dirty"   => { jit = 4.0; mot = 0.10; dit = 4; }
-                _ => {}
-            }
-            let _ = fill; fill = 96;
-            if mot > 0.0 {
-                // low-frequency value noise: makes the facet edges stop reading as edges
-                let n = atlas as f32;
-                for y in 0..atlas { for x in 0..atlas {
-                    let u = x as f32 / n * 7.0; let v = y as f32 / n * 7.0;
-                    let i0 = (u.floor() as i32, v.floor() as i32);
-                    let f = (u.fract(), v.fract());
-                    let h = |a: i32, b: i32| { let s = (a as f32 * 127.1 + b as f32 * 311.7).sin() * 43758.5453; s.fract() };
-                    let (fx, fy) = (f.0*f.0*(3.0-2.0*f.0), f.1*f.1*(3.0-2.0*f.1));
-                    let v00 = h(i0.0, i0.1); let v10 = h(i0.0+1, i0.1);
-                    let v01 = h(i0.0, i0.1+1); let v11 = h(i0.0+1, i0.1+1);
-                    let nv = (v00*(1.0-fx)+v10*fx)*(1.0-fy) + (v01*(1.0-fx)+v11*fx)*fy;
-                    let d = (nv - 0.5) * mot;
-                    let c = &mut at[y * atlas + x];
-                    c[0] = (c[0]+d).clamp(0.0,1.0); c[1] = (c[1]+d).clamp(0.0,1.0); c[2] = (c[2]+d).clamp(0.0,1.0);
-                }}
-            }
-            if dit > 0 {
-                let q = ((1u32 << dit) - 1) as f32;
-                let bayer = [[0u32,8,2,10],[12,4,14,6],[3,11,1,9],[15,7,13,5]];
-                for y in 0..atlas { for x in 0..atlas {
-                    let t = (bayer[y%4][x%4] as f32 + 0.5) / 16.0 - 0.5;
-                    let c = &mut at[y * atlas + x];
-                    for k in 0..3 { c[k] = ((c[k]*q + t).round() / q).clamp(0.0,1.0); }
-                }}
-            }
-            let _ = (jit, );
-            let mut buf = vec![0u8; atlas * atlas * 3];
-            for y in 0..atlas {
-                for x in 0..atlas {
-                    let c = if std::env::var("DUSTBAKE_FLIPEXPORT").ok().as_deref() == Some("1") {
-                        at[(atlas - 1 - y) * atlas + x]   // the original, wrong behaviour
-                    } else { at[y * atlas + x] };
-                    let o = (y * atlas + x) * 3;
-                    buf[o] = (c[0].clamp(0.0, 1.0) * 255.0) as u8;
-                    buf[o + 1] = (c[1].clamp(0.0, 1.0) * 255.0) as u8;
-                    buf[o + 2] = (c[2].clamp(0.0, 1.0) * 255.0) as u8;
+            finish_atlas(atlas, report, tx.iter().count(), &out, jitter, mottle, dither, &style)?;
+        }
+        Cmd::BakeGroups { glb, groups, out, atlas, key, key_tol, vote, region_best, jitter, mottle, dither, style } => {
+            let meshes = geom::load(&glb)?;
+            let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&groups)
+                .with_context(|| format!("read groups manifest {}", groups.display()))?)?;
+            let base = groups.parent().unwrap_or(Path::new("."));
+            let passes = manifest["passes"].as_array()
+                .ok_or_else(|| anyhow::anyhow!("groups manifest has no passes[]"))?;
+            let kv: Vec<f32> = key.split(',').map(|s| s.trim().parse().unwrap_or(0.0)).collect();
+            let key3 = [kv[0], kv[1], kv[2]];
+            let ktol = std::env::var("DUSTBAKE_KEY_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(key_tol);
+            let dtol = std::env::var("DUSTBAKE_DEPTH_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.02);
+            let mut sheets: Vec<bake::Sheet> = Vec::new();
+            let mut views: Vec<bake::ViewRef> = Vec::new();
+            let mut total_views = 0usize;
+
+            for p in passes {
+                let name = p["name"].as_str().unwrap_or("pass");
+                let cols = p["cols"].as_u64().unwrap_or(1) as usize;
+                let rows = p["rows"].as_u64().unwrap_or(1) as usize;
+                let tile = p["tile"].as_u64().unwrap_or(512) as usize;
+                let cams = parse_cams(&p["views"]);
+                if cams.len() > cols * rows {
+                    anyhow::bail!("pass {name}: {} cameras in a {cols}x{rows} grid", cams.len());
                 }
+                let paint_name = p.get("paint").and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("{name}_paint.png"));
+                let paint_path = base.join(&paint_name);
+                let img = image::open(&paint_path)
+                    .with_context(|| format!("open paint {} (did the generator run?)", paint_path.display()))?
+                    .to_rgb8();
+                let (sw, sh) = (img.width() as usize, img.height() as usize);
+                if sw % cols != 0 || sh % rows != 0 {
+                    anyhow::bail!("pass {name}: paint {sw}x{sh} does not divide into {cols}x{rows}");
+                }
+                let mask = bake::auto_mask(img.as_raw(), sw, sh, cols, rows, 0.12, 2);
+                let depths: Vec<views::Depth> = cams.iter().map(|c| views::render(&meshes, c, tile)).collect();
+                let mut reg = Vec::new();
+                for i in 0..cams.len() {
+                    reg.push(bake::registration(&depths[i], img.as_raw(), sw, sh, cols, rows, i, &mask, 0.125));
+                }
+                let si = sheets.len();
+                sheets.push(bake::Sheet {
+                    rgb: img.as_raw().to_vec(), w: sw, h: sh, cols, rows,
+                    mask: Some(mask), key: key3, key_tol: ktol,
+                });
+                for i in 0..cams.len() {
+                    views.push(bake::ViewRef {
+                        sheet: si, panel: i, cam: cams[i], depth: depths[i].clone(), reg: reg[i],
+                    });
+                }
+                total_views += cams.len();
+                println!("bake-groups: pass {name} {cols}x{rows} {sw}x{sh}, {} cameras", cams.len());
             }
-            image::save_buffer(&out, &buf, atlas as u32, atlas as u32, image::ColorType::Rgb8)?;
-            let covered = tx.iter().count();
-            println!("bake: {} texels, atlas {atlas}^2 -> {}", covered, out.display());
+            let region = region_best.as_ref().map(|s| {
+                let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                [v[0], v[1], v[2], v[3], v[4], v[5]]
+            });
+            println!("bake-groups: {} passes, {} views, {} sheets", sheets.len(), total_views, sheets.len());
+            let b = bake::Bake {
+                region,
+                vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, "weighted" => bake::Vote::Weighted, "headon" => bake::Vote::HeadOn, _ => bake::Vote::Median },
+                jitter, sheets, views, atlas, depth_tol: dtol,
+            };
+            let tx = bake::texels(&meshes, atlas);
+            let report = b.run_report(&tx);
+            finish_atlas(atlas, report, tx.iter().count(), &out, jitter, mottle, dither, &style)?;
         }
         Cmd::Check { glb, atlas, sheet, out, views: n, cols, layout, elev, key, key_tol, tile } => {
             let (cs, _size, _) = cams(&glb, n, &layout, elev)?;
@@ -431,10 +529,13 @@ fn main() -> Result<()> {
             }}
             let tx = bake::texels(std::slice::from_ref(&quad), a);
             println!("selftest: {} texels for a 1-quad 256 atlas", tx.len());
-            let b = bake::Bake { region: None, mask: None, vote: bake::Vote::Best, jitter: 0.0, cams: std::slice::from_ref(&cam),
-                depths: std::slice::from_ref(&depth), sheet: &sheet, sheet_w: a, sheet_h: a,
-                cols: 1, rows: 1, key: [0.0,0.0,0.0], key_tol: 0.02, atlas: a, depth_tol: 0.02,
-                reg: vec![[0.0,1.0,0.0,1.0,0.0,1.0,0.0,1.0]] };
+            let b = bake::Bake {
+                region: None, vote: bake::Vote::Best, jitter: 0.0,
+                sheets: vec![bake::Sheet { rgb: sheet.clone(), w: a, h: a, cols: 1, rows: 1,
+                    mask: None, key: [0.0,0.0,0.0], key_tol: 0.02 }],
+                views: vec![bake::ViewRef { sheet: 0, panel: 0, cam, depth: depth.clone(),
+                    reg: [0.0,1.0,0.0,1.0,0.0,1.0,0.0,1.0] }],
+                atlas: a, depth_tol: 0.02 };
             let at = b.run(&tx);
             let get = |u: f32, v: f32| -> [f32;3] {
                 let x = (u*(a as f32-1.0)) as usize; let y = (v*(a as f32-1.0)) as usize;

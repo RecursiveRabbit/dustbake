@@ -7,6 +7,11 @@ pixels projected back onto the mesh's own UVs.
 
 See **PIPELINE.md** for the formal process, invariants and tests.
 
+**Generator:** the MOSS path is being replaced by Qwen-Image 2.1 +
+Fun-ControlNet-Union. The graph, layered plan runner and bake hand-off live in
+`generators/`; the model install is Taiga #1094. `generators/README.md` has the
+plan format and the bench gates. The legacy single-sheet `bake` path is unchanged.
+
 
 Two things live here:
 

@@ -103,3 +103,14 @@ derived from them is meaningless.
   report it (`filled` share) rather than hiding it.
 - The baker assumes orthographic cameras and known framing. Perspective would need a
   different projection path.
+
+
+## Generator backend (2026-12-11)
+
+MOSS is still the generator of record; Qwen-Image 2.1 + `alibaba-pai/Qwen-Image-2.1-Fun-Controlnet-Union`
+is being benched as its replacement. The graph, the optional depth/16-reference/latent
+controls and the layered plan runner live in `generators/`; the model install is Taiga
+#1094. `dustbake capture` renders per-pass depth sheets with explicit cameras and
+`dustbake bake-groups` votes across every view in every pass, so a 1 MP hero, a
+0.5 MP three-quarter pass and a 0.25 MP fill pass can share one atlas. The legacy
+single-sheet `bake` path is unchanged and byte-identical on the container regression.

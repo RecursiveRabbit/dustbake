@@ -1,0 +1,49 @@
+{
+  "name": "chair_layered",
+  "model": "renders/final/chair_red/chair.glb",
+  "prompt": "Worn red leather over a dark wooden frame, brass rivets, fine stitching along the seams, scuffed edges and a matte hand-painted finish.",
+  "negative": "text, letters, numbers, labels, watermark, grid lines, borders, frame, photo, dramatic lighting, heavy shadow, depth of field, glossy highlight, background scenery, floor, horizon, wall, room",
+  "passes": [
+    {
+      "name": "hero",
+      "cols": 1,
+      "rows": 1,
+      "tile": 1024,
+      "pad": 1.08,
+      "views": [{"id": "hero", "az": 0, "el": 15}],
+      "refs": []
+    },
+    {
+      "name": "three_quarter",
+      "cols": 2,
+      "rows": 2,
+      "tile": 768,
+      "pad": 1.08,
+      "views": [
+        {"id": "q045", "az": 45, "el": 20},
+        {"id": "q135", "az": 135, "el": 20},
+        {"id": "q225", "az": 225, "el": 20},
+        {"id": "q315", "az": 315, "el": 20}
+      ],
+      "refs": ["hero"]
+    },
+    {
+      "name": "fill",
+      "cols": 4,
+      "rows": 4,
+      "tile": 512,
+      "pad": 1.08,
+      "views": [
+        {"id": "f00", "az": 0, "el": -60}, {"id": "f01", "az": 137, "el": -42},
+        {"id": "f02", "az": 274, "el": -26}, {"id": "f03", "az": 51, "el": -10},
+        {"id": "f04", "az": 188, "el": 5}, {"id": "f05", "az": 325, "el": 20},
+        {"id": "f06", "az": 102, "el": 34}, {"id": "f07", "az": 239, "el": 48},
+        {"id": "f08", "az": 16, "el": 62}, {"id": "f09", "az": 153, "el": 70},
+        {"id": "f10", "az": 290, "el": 55}, {"id": "f11", "az": 67, "el": 40},
+        {"id": "f12", "az": 204, "el": 25}, {"id": "f13", "az": 341, "el": 10},
+        {"id": "f14", "az": 118, "el": -5}, {"id": "f15", "az": 255, "el": -20}
+      ],
+      "refs": ["hero", "three_quarter"]
+    }
+  ]
+}

@@ -86,27 +86,40 @@ pub struct BakeReport {
     pub counts: Vec<u32>,
 }
 
-pub struct Bake<'a> {
+pub struct Sheet {
+    pub rgb: Vec<u8>,
+    pub w: usize,
+    pub h: usize,
+    pub cols: usize,
+    pub rows: usize,
+    /// 1 = usable sample; from `auto_mask` (flood fill from panel borders, eroded).
+    /// `None` falls back to the chromatic key test.
+    pub mask: Option<Vec<u8>>,
+    pub key: [f32; 3],
+    pub key_tol: f32,
+}
+
+/// A single camera's view into one sheet. Sheets may differ in size, aspect and
+/// panel grid; only the cameras need to be in the same world space.
+pub struct ViewRef {
+    pub sheet: usize,
+    pub panel: usize,
+    pub cam: Camera,
+    pub depth: Depth,
+    /// [du0,du1,dv0,dv1, gu0,gu1,gv0,gv1] mapping depth frame -> generated panel frame
+    pub reg: [f32; 8],
+}
+
+pub struct Bake {
     /// texels inside this world-space box use Vote::Best instead of `vote`
     pub region: Option<[f32; 6]>,
-    /// 1 = usable sample; from `auto_mask` (flood fill from panel borders, eroded)
-    pub mask: Option<&'a [u8]>,
     pub vote: Vote,
     /// per-view offset in sheet texels: creates view disagreement -> emergent weathering
     pub jitter: f32,
-    pub cams: &'a [Camera],
-    pub depths: &'a [Depth],
-    pub sheet: &'a [u8],
-    pub sheet_w: usize,
-    pub sheet_h: usize,
-    pub cols: usize,
-    pub rows: usize,
-    pub key: [f32; 3],
-    pub key_tol: f32,
+    pub sheets: Vec<Sheet>,
+    pub views: Vec<ViewRef>,
     pub atlas: usize,
     pub depth_tol: f32,
-    /// per view: [du0,du1,dv0,dv1, gu0,gu1,gv0,gv1] (normalised), mapping depth frame -> generated frame
-    pub reg: Vec<[f32; 8]>,
 }
 
 fn median(mut v: Vec<[f32; 3]>) -> Option<[f32; 3]> {
@@ -121,16 +134,14 @@ fn median(mut v: Vec<[f32; 3]>) -> Option<[f32; 3]> {
     Some(out)
 }
 
-impl<'a> Bake<'a> {
+impl Bake {
     pub fn run(&self, texels: &[Texel]) -> Vec<[f32; 3]> { self.run_report(texels).atlas }
 
     pub fn run_report(&self, texels: &[Texel]) -> BakeReport {
         let norm = std::env::var("DUSTBAKE_NORM").ok().as_deref() == Some("1");
-        let scaled: Vec<u8>;
-        let sheet: &[u8] = if norm {
-            scaled = normalise_panels(self.sheet, self.sheet_w, self.sheet_h, self.cols, self.rows, self.key, self.key_tol);
-            &scaled
-        } else { self.sheet };
+        let normed: Vec<Vec<u8>> = if norm {
+            self.sheets.iter().map(|s| normalise_panels(&s.rgb, s.w, s.h, s.cols, s.rows, s.key, s.key_tol)).collect()
+        } else { Vec::new() };
         let mut direct = vec![0u8; self.atlas * self.atlas];
         let mut counts = vec![0u32; self.atlas * self.atlas];
         let (mut r_proj, mut r_mask, mut r_depth, mut r_key, mut r_back, mut r_auto) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
@@ -141,14 +152,17 @@ impl<'a> Bake<'a> {
         let a = self.atlas;
         let mut atlas = vec![[0.0f32; 3]; a * a];
         let mut painted = vec![0u8; a * a];
-        let cw = self.sheet_w / self.cols;
-        let ch = self.sheet_h / self.rows;
         for (ti, t) in texels.iter().enumerate() {
-            let mut votes: Vec<[f32; 3]> = Vec::with_capacity(self.cams.len());
-            let mut weights: Vec<f32> = Vec::with_capacity(self.cams.len());
+            let mut votes: Vec<[f32; 3]> = Vec::with_capacity(self.views.len());
+            let mut weights: Vec<f32> = Vec::with_capacity(self.views.len());
             let only: Option<usize> = std::env::var("DUSTBAKE_ONLY_CAM").ok().and_then(|v| v.parse().ok());
-            for (i, cam) in self.cams.iter().enumerate() {
+            for (i, vr) in self.views.iter().enumerate() {
                 if let Some(k) = only { if i != k { continue; } }
+                let cam = &vr.cam;
+                let sh = &self.sheets[vr.sheet];
+                let rgb: &[u8] = if norm { &normed[vr.sheet] } else { &sh.rgb };
+                let cell_w = sh.w / sh.cols;
+                let cell_h = sh.h / sh.rows;
                 n_att += 1;
                 let noback = std::env::var("DUSTBAKE_NOBACK").ok().as_deref() == Some("1");
                 if !noback && t.n[0] * cam.fwd[0] + t.n[1] * cam.fwd[1] + t.n[2] * cam.fwd[2] > 0.0 {
@@ -157,16 +171,16 @@ impl<'a> Bake<'a> {
                 let (x, y, z) = cam.project(t.p);
                 // depth frame (what the depth buffer was rendered in)
                 let (ud, vd) = (0.5 + x / cam.scale, 0.5 + y / cam.scale);
-                // generated frame (where MOSS drew it)
+                // generated frame (where the generator drew it)
                 let mut u = ud; let mut v = vd;
                 let noreg = std::env::var("DUSTBAKE_NOREG").ok().as_deref() == Some("1");
-                let r = &self.reg[i];
+                let r = &vr.reg;
                 if !noreg && r[1] - r[0] > 1e-4 && r[3] - r[2] > 1e-4 {
                     u = (ud - r[0]) / (r[1] - r[0]) * (r[5] - r[4]) + r[4];
                     v = (vd - r[2]) / (r[3] - r[2]) * (r[7] - r[6]) + r[6];
                 }
                 if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { r_proj += 1; continue; }
-                let d = &self.depths[i];
+                let d = &vr.depth;
                 let px = ((ud * d.size as f32) as usize).min(d.size - 1);
                 let py = (((1.0 - vd) * d.size as f32) as usize).min(d.size - 1);
                 let idx = py * d.size + px;
@@ -180,42 +194,42 @@ impl<'a> Bake<'a> {
                 } else { (0.0, 0.0) };
                 let flipu = std::env::var("DUSTBAKE_SHEETFLIPU").ok().as_deref() == Some("1");
                 let ux0 = if flipu { 1.0 - u } else { u };
-                let ux = ((ux0 * cw as f32) + jx).max(0.0).min(cw as f32 - 1.0) as usize;
+                let ux = ((ux0 * cell_w as f32) + jx).max(0.0).min(cell_w as f32 - 1.0) as usize;
                 let flipv = std::env::var("DUSTBAKE_SHEETFLIP").ok().as_deref() == Some("1");
                 let vy = if flipv { v } else { 1.0 - v };
-                let uy = (((vy * ch as f32) + jy).max(0.0).min(ch as f32 - 1.0)) as usize;
-                let sx = (i % self.cols) * cw + ux;
-                let sy = (i / self.cols) * ch + uy;
+                let uy = (((vy * cell_h as f32) + jy).max(0.0).min(cell_h as f32 - 1.0)) as usize;
+                let sx = (vr.panel % sh.cols) * cell_w + ux;
+                let sy = (vr.panel / sh.cols) * cell_h + uy;
                 let nomask = std::env::var("DUSTBAKE_NOMASKR").ok().as_deref() == Some("1");
-                if let Some(m) = self.mask {
-                    if !nomask && m[sy * self.sheet_w + sx] == 0 { r_auto += 1; continue; }
+                if let Some(m) = &sh.mask {
+                    if !nomask && m[sy * sh.w + sx] == 0 { r_auto += 1; continue; }
                 }
-                let o = (sy * self.sheet_w + sx) * 3;
+                let o = (sy * sh.w + sx) * 3;
                 if dump.is_some() && ti % stride == 0 {
                     recs.push(format!("{},{},{:.5},{:.5},{:.5},{},{:.5},{:.5},{:.5},{:.5},{:.4},{},{},{},{}",
                         t.x, t.y, t.p[0], t.p[1], t.p[2], i,
                         u, v, ud, vd, z,
-                        sheet[o], sheet[o+1], sheet[o+2], 1));
+                        rgb[o], rgb[o+1], rgb[o+2], 1));
                 }
                 let c = [
-                    sheet[o] as f32 / 255.0,
-                    sheet[o + 1] as f32 / 255.0,
-                    sheet[o + 2] as f32 / 255.0,
+                    rgb[o] as f32 / 255.0,
+                    rgb[o + 1] as f32 / 255.0,
+                    rgb[o + 2] as f32 / 255.0,
                 ];
                 // The chromatic key is legacy: when a mask is present it is the only
                 // foreground predicate. Two independent accept tests disagree, and the
                 // black key aliases legitimate dark surfaces.
-                if self.mask.is_none() {
-                    let kd = ((c[0] - self.key[0]).powi(2) + (c[1] - self.key[1]).powi(2) + (c[2] - self.key[2]).powi(2)).sqrt();
-                    if kd < self.key_tol { r_key += 1; continue; }
+                if sh.mask.is_none() {
+                    let kd = ((c[0] - sh.key[0]).powi(2) + (c[1] - sh.key[1]).powi(2) + (c[2] - sh.key[2]).powi(2)).sqrt();
+                    if kd < sh.key_tol { r_key += 1; continue; }
                 }
                 // per-camera weight: set by the operator, not derived from geometry
-                let cw: Vec<f32> = std::env::var("DUSTBAKE_CAM_WEIGHTS").ok()
+                let cweights: Vec<f32> = std::env::var("DUSTBAKE_CAM_WEIGHTS").ok()
                     .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
                     .unwrap_or_default();
-                let w = cw.get(i).copied().unwrap_or(1.0);
-                if w <= 0.0 { continue; }
-                votes.push(c); weights.push(w); n_acc += 1;
+                let wt = cweights.get(i).copied().unwrap_or(1.0);
+                if wt <= 0.0 { continue; }
+                votes.push(c); weights.push(wt); n_acc += 1;
             }
             let in_region = self.region.map(|r| {
                 t.p[0] >= r[0] && t.p[0] <= r[1] && t.p[1] >= r[2] && t.p[1] <= r[3]
@@ -364,6 +378,35 @@ pub fn auto_mask(sheet: &[u8], w: usize, h: usize, cols: usize, rows: usize, tol
         }}
     }
     fg
+}
+
+/// Registration for one panel: depth-frame bbox -> generated panel bbox, both
+/// normalised inside the panel. Labels are excluded from the generated bbox by
+/// skipping the top eighth of the cell (the label strip).
+pub fn registration(d: &Depth, sheet: &[u8], sh_w: usize, sh_h: usize,
+                    cols: usize, rows: usize, panel: usize, mask: &[u8],
+                    label_frac: f32) -> [f32; 8] {
+    let cell_w = sh_w / cols;
+    let cell_h = sh_h / rows;
+    let (mut dx0, mut dx1, mut dy0, mut dy1) = (1f32, 0f32, 1f32, 0f32);
+    for py in 0..d.size { for px in 0..d.size {
+        if d.mask[py * d.size + px] == 1 {
+            let u = px as f32 / d.size as f32; let v = 1.0 - py as f32 / d.size as f32;
+            dx0 = dx0.min(u); dx1 = dx1.max(u); dy0 = dy0.min(v); dy1 = dy1.max(v);
+        }
+    }}
+    let (mut gx0, mut gx1, mut gy0, mut gy1) = (1f32, 0f32, 1f32, 0f32);
+    let y_start = (cell_h as f32 * label_frac.clamp(0.0, 0.5)) as usize;
+    for y in y_start..cell_h { for x in 0..cell_w {
+        let sx = (panel % cols) * cell_w + x;
+        let sy = (panel / cols) * cell_h + y;
+        if mask[sy * sh_w + sx] == 1 {
+            let u = x as f32 / cell_w as f32; let v = 1.0 - y as f32 / cell_h as f32;
+            gx0 = gx0.min(u); gx1 = gx1.max(u); gy0 = gy0.min(v); gy1 = gy1.max(v);
+        }
+    }}
+    let _ = sheet;
+    [dx0, dx1, dy0, dy1, gx0, gx1, gy0, gy1]
 }
 
 /// Panel exposure normalisation, matching the Blender oracle exactly:

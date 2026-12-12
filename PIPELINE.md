@@ -32,6 +32,13 @@ These were each discovered by breaking them. A change that violates one is a bug
    border colour per panel, flood-filled inward, eroded 2 px. A green object on a green
    field keeps its paint because paint is not reachable from the border.
 
+6. **Everyone renders the mesh the baker used.** If `prep` re-unwraps, the depth
+   views, the bake and every still must load that same prepared mesh. A renderer
+   holding the original applies the atlas to a different UV layout, which presents as
+   a texture with no relation to the model — while the atlas itself is correct. Show
+   textures with `view_transform='Standard'`: AgX desaturates vivid albedo toward grey
+   and reads as a bake fault.
+
 ## Vote modes
 
 | mode | rule | character |

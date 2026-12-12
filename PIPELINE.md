@@ -153,6 +153,30 @@ Describe materials, colour, wear and structure. Do **not** ask for legible text,
 numbers, dials or lettering — the generator cannot place them and they smear. If a
 marking must be crisp, it has to exist in geometry and show in the depth sheet.
 
+## Cost and throughput
+
+Measured per model on this pod: prep ~3 s, 16 depth views ~5 s, **MOSS 94-110 s**,
+bake 15-30 s, finish (4 stills + 48-frame turntable) ~25 s. Roughly **2.5 min
+serial**, of which the generation is ~70 %.
+
+One GPU therefore caps out near **860 generations/day** if nothing else runs, and
+**550-650 finished assets/day** allowing for overhead and retries. Past that needs a
+second GPU or a smaller sheet — the generation size, not the bake, is the lever.
+
+Scaling is not a compute problem first. The failures in this project were
+*object-specific* (a box-projected UV layout, a single-mesh assumption, a display-only
+bug), so at batch scale the acceptance gates have to do the judging:
+
+- `atlas.png` painted fraction ≈ 1.0 (fill runs to convergence)
+- object occupancy in `moss.png` matches `depth.png` within a couple of percent,
+  measured with a mask built from the measured border colour
+- the direct-coverage line is conserved
+- run the marker cube (stripes 1..6) weekly; it catches mapping regressions cheaply
+- keep one known-good asset per model family and diff against it after code changes
+
+Any asset failing a gate should be flagged, not silently shipped. A thousand assets a
+day is worthless if 5 % are mis-mapped and nobody looked.
+
 ## Known limits
 
 - Detail is limited by how many views see a surface and at what angle. A small emblem

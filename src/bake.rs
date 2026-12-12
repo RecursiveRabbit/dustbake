@@ -267,8 +267,9 @@ impl<'a> Bake<'a> {
     /// Dilate colour into texels no camera saw. Counted, never hidden.
     fn fill(&self, atlas: &mut [[f32; 3]], painted: &mut [u8]) {
         let a = (atlas.len() as f64).sqrt() as usize;
-        let passes: usize = std::env::var("DUSTBAKE_FILL").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
-        for _ in 0..passes {
+        // Fill until nothing changes: a bounded number of passes leaves holes in the
+        // atlas, and holes break both the model and any layered document built on it.
+        for _ in 0..1024 {
             let mut changed = false;
             let src = atlas.to_vec();
         let src_painted = painted.to_vec();

@@ -16,6 +16,7 @@ union patch to load.
 | `qwen21.py` | graph builder + one-shot CLI; optional depth, 0–16 refs, latent choice |
 | `run_plan.py` | capture → hero → 3/4 → fill orchestration, references and bake |
 | `plans/chair_layered.json` | worked example: 1 MP hero, 4×(768²) 3/4, 16×(512²) fill |
+| `bench.py` | per-pass pose, key and palette scores against the depth sheets |
 
 ## The graph
 
@@ -153,3 +154,40 @@ depth maps generalises to a 16-panel contact sheet. If the sheet pass fails, the
 fallback is four row-strips of four panels with a shared reference; do not fall
 back to per-panel generation without a shared reference, or the cells drift the
 way SDXL did.
+
+
+## First real run — chair, 2026-12-11
+
+Models: `qwen_image_2.1_int8_convrot`, `qwen3vl_8b_int8_convrot`,
+`qwen_image_2.1_vae_bf16`, `qwen_image_2.1_fun_controlnet_union_int8_convrot`.
+
+Plan: hero 1024² pad 1.6; 3/4 4×768² with hero as reference; fill 16×512² with
+hero + 3/4. Control strength 1.5 for all three (the hero was regenerated at 1.8
+only in the sweep; the plan now uses 1.8 for the hero).
+
+| pass | size | time | raw IoU | bbox IoU | key | border std |
+|---|---|---|---|---|---|---|
+| hero | 1024² | 22.5 s | 0.832 | 0.442 | dark green | 1.6 |
+| three_quarter | 1536² | 144.4 s | 0.901 | 0.866 | white | 1.7 |
+| fill | 2048² | 586.7 s | 0.855 | 0.815 | white | 1.6 |
+
+Bake: 57.9% direct coverage at atlas 2048, 21 views, median vote.
+
+What the run says:
+
+- **The model works and the layered hand-off works.** Each pass keeps its own
+  camera and the bake consumes all 21 views.
+- **The hero at strength 1.5 widened the chair**: bbox IoU 0.44, raw 0.83. At 1.8
+  the bbox matches (0.82) at 1024². The reference passes at 1.5 are the best of
+  the sweep; the design stays coherent across panels.
+- **The exact `#00B140` key is not stable once references are present**: the hero
+  is dark green, the 3/4 and fill passes are white. Both are flat and uniform
+  (border std ~1.6), and `auto_mask` keys the dominant border colour, so the bake
+  is fine; the bench gate should be "uniform border", not "exact green".
+- **2048² is the bottleneck**: ~10 minutes for the fill pass versus 22 s at 1024².
+  If iteration speed matters, use `tile: 384` for the fill (1536², ~0.15 MP per
+  view) or keep 2048² for the final bake. The first pass at 1 MP is cheap.
+- `bench.py` reproduces these numbers and writes `bench.json`.
+
+`--mock` still tests capture → refs → bake without the model. The legacy
+single-sheet `bake` remains byte-identical on the container regression.

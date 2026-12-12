@@ -64,7 +64,7 @@ def build_graph(
     clip=DEFAULT_CLIP,
     vae=DEFAULT_VAE,
     patch=DEFAULT_PATCH,
-    control_strength=0.75,
+    control_strength=1.5,
     control_start=0.0,
     control_end=1.0,
     seed=7,
@@ -196,7 +196,7 @@ def main(argv=None):
     ap.add_argument("--clip", default=DEFAULT_CLIP)
     ap.add_argument("--vae", default=DEFAULT_VAE)
     ap.add_argument("--patch", default=DEFAULT_PATCH)
-    ap.add_argument("--control-strength", type=float, default=0.75)
+    ap.add_argument("--control-strength", type=float, default=1.5)
     ap.add_argument("--control-start", type=float, default=0.0)
     ap.add_argument("--control-end", type=float, default=1.0)
     ap.add_argument("--seed", type=int, default=7)

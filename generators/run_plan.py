@@ -109,7 +109,7 @@ def main(argv=None):
         seed = args.seed if args.seed is not None else int(p.get("seed", 7))
         steps = args.steps if args.steps is not None else int(p.get("steps", 30))
         cfg = args.cfg if args.cfg is not None else float(p.get("cfg", 4.0))
-        strength = args.control_strength if args.control_strength is not None else float(p.get("control_strength", 0.75))
+        strength = args.control_strength if args.control_strength is not None else float(p.get("control_strength", 1.5))
         want_control = bool(p.get("control", True))
         use_control = want_control and os.path.exists(depth)
         if want_control and not os.path.exists(depth) and not args.dry_run:

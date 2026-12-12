@@ -192,6 +192,15 @@ Describe glazing as opaque: tinted, frosted, dusty, reflective, scratched. If th
 genuinely has a cavity, it has to exist in the geometry — otherwise the depth sheet shows
 a flat face and the generator is being asked to hallucinate depth that cannot align.
 
+**Keep it to a few sentences.** A twelve-clause materials spec is counter-productive at
+512 px per view: the generator cannot honour that much surface detail, so the clauses add
+noise for the vote to average rather than detail. Three sentences naming the object, its
+main materials, two or three structural features, and one overall mood give a cleaner
+result than an exhaustive description. Measured example, same mesh and cameras: the long
+prompt scored higher on gradient energy (0.0053 vs 0.0048) and looked worse — the metric
+rewards grime, the eye rewards coherence. Short prompts also *add* structure the geometry
+lacks (a speaker grille appeared that the long prompt never got drawn).
+
 ## Cost and throughput
 
 Measured per model on this pod: prep ~3 s, 16 depth views ~5 s, **MOSS 94-110 s**,

@@ -619,6 +619,16 @@ fn main() -> Result<()> {
                 .env("DUSTBAKE_MANIFEST", &cams).status()?;
             if !st.success() { return Err(anyhow::anyhow!("bake failed")); }
 
+            // layered document: consensus + one full atlas per camera, for hand repair
+            if std::env::var("DUSTBAKE_LAYERS").ok().as_deref() != Some("0") {
+                let st = std::process::Command::new("python3")
+                    .args(["tools/build_layers.py"]).arg("--glb").arg(&model)
+                    .arg("--sheet").arg(&moss).arg("--cams").arg(&cams)
+                    .arg("--atlas").arg(&atlasp).arg("--out").arg(out.join("layers.ora"))
+                    .status();
+                match st { Ok(s) if s.success() => {}, _ => eprintln!("run: layer document failed (stills still produced)") }
+            }
+
             // finish: textured GLB, four 3/4 stills, turntable
             let st = std::process::Command::new("bx")
                 .arg("-c").arg(format!("import os; os.environ['DIR']='{}'; exec(open('pipeline/finish.py').read())", out.display()))

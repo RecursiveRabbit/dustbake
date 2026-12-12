@@ -63,6 +63,26 @@ it as OpenRaster (`.ora`) — a zip with `mimetype` (stored, first), `stack.xml`
 `data/layerNN.png`, `mergedimage.png`, `Thumbnails/thumbnail.png`. Krita opens it and
 saves `.kra`. Layers must be **full images** (no alpha masks) or erasing reveals holes.
 
+## Layered document (hand repair)
+
+Every run also writes `out/<name>/layers.ora`, an **OpenRaster** document (Krita opens
+it; save as `.kra` if preferred). It holds n+1 layers:
+
+- bottom: `consensus (median)`
+- above: one layer per camera, named with its azimuth and elevation, each a *complete*
+  atlas in which that camera won every vote it could
+
+Layers are deliberately **not masked**. The workflow is: find a region on the consensus
+that is blurred or wrong, erase it on that layer, and a whole alternative atlas is
+revealed underneath — then repeat until the best camera has supplied each area. Masking
+each layer to its own confident pixels defeats this, because erasing then reveals holes
+rather than another version.
+
+Cost: one bake per camera, so 16 extra bakes (~20 s each at 1024). `DUSTBAKE_LAYERS=0`
+skips it. `tools/build_layers.py` can also be run standalone against an existing
+`atlas.png` + `cams.json` + sheet. `--layer-size` caps the layer resolution (default
+1024) independently of the atlas.
+
 ## Tests
 
 | test | what it proves | pass condition |

@@ -101,6 +101,58 @@ derived from them is meaningless.
   conclusion. Check what is in a mask before quoting a number from it.
 - Correlate on colour differences, not luminance, when testing noise.
 
+## What a healthy run looks like
+
+Wall clock ~140 s, of which MOSS is ~110 s. The log prints, in order:
+
+    PREP_DONE
+    run: mesh out/<name>/model_uv.glb
+    views: 16 cameras, N parts, object X m, sheet 2048x2048 -> out/<name>/depth.png
+    moss: got out/<name>/moss.png 108.3 s
+    coverage: N direct texels (35-45%), max 9 votes
+    bake: M texels, atlas 1024^2 -> out/<name>/atlas.png
+    FINISH: wrote out/<name>/model_textured.glb
+    FINISH_DONE
+    gif 48 frames -> out/<name>/spin.gif
+    run: done
+
+Nine files should exist: `depth.png`, `cams.json`, `moss.png`, `atlas.png`,
+`model_textured.glb`, `view_045/135/225/315.png`, `spin.gif`.
+
+The atlas should be **painted ≈ 1.00** (fill runs to convergence). A few percent of
+very dark texels is deliberate shadow or soot, not a hole.
+
+## Judge the sheet by mask, not by mean colour
+
+The generated sheet is mostly green field: the object occupies roughly **15-25 % of a
+panel**, matching the depth sheet's own occupancy. A mean-colour reading of
+`moss.png` therefore measures the background — (21, 199, 27) is a normal, healthy
+sheet, not a failed generation. Compare masked occupancy against `depth.png` before
+concluding anything. (The requested `#00B140` is a request, not a guarantee: measure
+the actual border colour, which typically comes back around (0, 0.83, 0.05).)
+
+## Verifying without eyes
+
+1. `atlas.png` painted fraction ≈ 1.0.
+2. Cross-view consistency: a feature must sit on the same *physical* panel in all four
+   stills, not the same screen position.
+3. If mapping is in doubt, run the marker or QR cube through the same code path — both
+   fail loudly.
+4. VQA may be unavailable on a running server; do not block a run waiting for it.
+   Measurements above are sufficient to accept an asset, with the caveat that only a
+   human can judge whether it looks right.
+
+## Prompt shape
+
+`moss_one.py` prepends the task framing automatically:
+
+    Preview of unlit textured game asset against a solid flat #00B140 background.
+    <physical description>
+
+Describe materials, colour, wear and structure. Do **not** ask for legible text,
+numbers, dials or lettering — the generator cannot place them and they smear. If a
+marking must be crisp, it has to exist in geometry and show in the depth sheet.
+
 ## Known limits
 
 - Detail is limited by how many views see a surface and at what angle. A small emblem

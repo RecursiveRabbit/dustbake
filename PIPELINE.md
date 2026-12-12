@@ -179,9 +179,13 @@ Measured per model on this pod: prep ~3 s, 16 depth views ~5 s, **MOSS 94-110 s*
 bake 15-30 s, finish (4 stills + 48-frame turntable) ~25 s. Roughly **2.5 min
 serial**, of which the generation is ~70 %.
 
-One GPU therefore caps out near **860 generations/day** if nothing else runs, and
-**550-650 finished assets/day** allowing for overhead and retries. Past that needs a
-second GPU or a smaller sheet — the generation size, not the bake, is the lever.
+The layered document (`layers.ora`, on by default) adds one bake per camera: ~16 x
+20 s at 1024, so **~4 min per asset** with layers against ~2.5 without. Set
+`DUSTBAKE_LAYERS=0` for bulk runs that do not need hand repair.
+
+One GPU therefore caps out near **860 generations/day** if nothing else runs:
+**550-650 finished assets/day** without layers, **350-400 with them**. Past that needs
+a second GPU or a smaller sheet — the generation size, not the bake, is the lever.
 
 Scaling is not a compute problem first. The failures in this project were
 *object-specific* (a box-projected UV layout, a single-mesh assumption, a display-only

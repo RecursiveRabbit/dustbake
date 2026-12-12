@@ -4,7 +4,12 @@ from mathutils import Vector
 WS=os.getcwd(); D=os.environ['DIR']
 atlas=os.environ.get('FINISH_ATLAS','atlas.png')
 bpy.ops.wm.read_factory_settings(use_empty=True)
-bpy.ops.import_scene.gltf(filepath=os.path.join(WS,D,'model.glb'))
+# Must be the same mesh the bake used: the unwrapped one. Loading the original
+# applies the atlas to a different UV layout.
+_mesh = os.path.join(WS,D,'model_uv.glb')
+if not os.path.exists(_mesh): _mesh = os.path.join(WS,D,'model.glb')
+print('FINISH_MESH', os.path.basename(_mesh))
+bpy.ops.import_scene.gltf(filepath=_mesh)
 ms=[o for o in bpy.data.objects if o.type=='MESH']
 m=bpy.data.materials.new('baked'); m.use_nodes=True; nt=m.node_tree
 b=nt.nodes['Principled BSDF']; b.inputs['Roughness'].default_value=0.85; b.inputs['Metallic'].default_value=0.0
@@ -22,7 +27,9 @@ mx=Vector((max(v.x for v in p),max(v.y for v in p),max(v.z for v in p)))
 ctr=(mn+mx)/2; size=max((mx-mn).x,(mx-mn).y,(mx-mn).z)
 sc=bpy.context.scene; sc.render.engine='CYCLES'; sc.cycles.use_denoising=False
 sc.render.resolution_x=1000; sc.render.resolution_y=1000; sc.cycles.samples=64
-sc.view_settings.exposure=float(os.environ.get('EXPOSURE','1.4'))
+sc.view_settings.view_transform='Standard'   # AgX desaturates: vivid albedo renders brown
+sc.view_settings.look='None'
+sc.view_settings.exposure=float(os.environ.get('EXPOSURE','0.0'))
 sc.world=bpy.data.worlds.new('w'); sc.world.use_nodes=True
 sc.world.node_tree.nodes['Background'].inputs[0].default_value=(0.06,0.06,0.07,1)
 def light(loc,e,sz):

@@ -29,10 +29,10 @@ try:
 except Exception:
     comfy = None
 
-DEFAULT_UNET = "qwen_image_2.1_fp8_scaled.safetensors"
-DEFAULT_CLIP = "qwen3vl_4b_fp8_scaled.safetensors"
-DEFAULT_VAE = "qwen_image_vae.safetensors"
-DEFAULT_PATCH = "qwen_image_2.1_fun_controlnet_union.safetensors"
+DEFAULT_UNET = "qwen_image_2.1_int8_convrot.safetensors"
+DEFAULT_CLIP = "qwen3vl_8b_int8_convrot.safetensors"
+DEFAULT_VAE = "qwen_image_2.1_vae_bf16.safetensors"
+DEFAULT_PATCH = "qwen_image_2.1_fun_controlnet_union_int8_convrot.safetensors"
 
 POS_PREFIX = (
     "Preview of an unlit textured game asset on a solid flat #00B140 background. "

@@ -320,6 +320,7 @@ pub fn auto_mask(sheet: &[u8], w: usize, h: usize, cols: usize, rows: usize, tol
     use std::collections::HashMap;
     let (cw, ch) = (w / cols, h / rows);
     let mut bg = vec![0u8; w * h];
+    let mut seen = vec![0u8; w * h];
     for r in 0..rows {
         for c in 0..cols {
             let (x0, y0) = (c * cw, r * ch);
@@ -347,6 +348,10 @@ pub fn auto_mask(sheet: &[u8], w: usize, h: usize, cols: usize, rows: usize, tol
             let mut stack: Vec<(usize, usize)> = Vec::new();
             for x in x0..x0 + cw { stack.push((x, y0)); stack.push((x, y0 + ch - 1)); }
             for y in y0..y0 + ch { stack.push((x0, y)); stack.push((x0 + cw - 1, y)); }
+            // Mark on push, not on pop: the naive version pushed every neighbour and
+            // re-tested the same rejected pixels thousands of times.
+            seen.fill(0);
+            for &(x, y) in stack.iter() { if x < w && y < h { seen[y * w + x] = 1; } }
             while let Some((x, y)) = stack.pop() {
                 if x < x0 || y < y0 || x >= x0 + cw || y >= y0 + ch { continue; }
                 let i = y * w + x;
@@ -357,10 +362,14 @@ pub fn auto_mask(sheet: &[u8], w: usize, h: usize, cols: usize, rows: usize, tol
                        + (sheet[o + 2] as f32 / 255.0 - key[2]).powi(2)).sqrt();
                 if d > tol { continue; }
                 bg[i] = 1;
-                if x > 0 { stack.push((x - 1, y)); }
-                if x + 1 < w { stack.push((x + 1, y)); }
-                if y > 0 { stack.push((x, y - 1)); }
-                if y + 1 < h { stack.push((x, y + 1)); }
+                let mut push = |x: usize, y: usize, st: &mut Vec<(usize, usize)>| {
+                    let j = y * w + x;
+                    if seen[j] == 0 { seen[j] = 1; st.push((x, y)); }
+                };
+                if x > 0 { push(x - 1, y, &mut stack); }
+                if x + 1 < w { push(x + 1, y, &mut stack); }
+                if y > 0 { push(x, y - 1, &mut stack); }
+                if y + 1 < h { push(x, y + 1, &mut stack); }
             }
         }
     }

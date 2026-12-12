@@ -212,11 +212,16 @@ day is worthless if 5 % are mis-mapped and nobody looked.
 
 ## Known limits
 
-- Detail is limited by how many views see a surface and at what angle. A small emblem
-  on the far side of the object will be soft under `median`; that is the vote, not a
-  bug. Use `--region-best` or a per-camera layer.
-- Surfaces no camera sees are filled by dilation. 6 passes is the default halo;
-  report it (`filled` share) rather than hiding it.
+- **Detail can be lost in two different places, and they need different fixes.**
+  Measure first: gradient energy in the sheet panel, then in the bake of it.
+  - *Not in the sheet.* The generator did not draw it. The chair's cushion ribbing was
+    in the prompt and absent from the panels; no vote mode can recover what was never
+    drawn. This was misdiagnosed for several versions as a median artefact.
+  - *In the sheet, lost in the bake.* One camera resolved it at a glancing angle and the
+    vote outvoted it — the wolf emblem measured 0.0094 in the sheet, 0.0028 under median
+    and 0.0041 with one camera winning. `--region-best` or a per-camera layer fixes this.
+- Surfaces no camera sees are filled by dilation until nothing changes; report the
+  `filled` share rather than hiding it.
 - The baker assumes orthographic cameras and known framing. Perspective would need a
   different projection path.
 

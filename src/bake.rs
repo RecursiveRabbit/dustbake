@@ -149,13 +149,24 @@ impl Bake {
         let dump = std::env::var("DUSTBAKE_SAMPLES").ok();
         let mut recs: Vec<String> = Vec::new();
         let stride: usize = std::env::var("DUSTBAKE_SAMPLE_STRIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(997);
+
+        // Read once, not per texel or per sample: these were millions of locked
+        // environment reads and a fresh Vec allocation for every accepted sample.
+        let only: Option<usize> = std::env::var("DUSTBAKE_ONLY_CAM").ok().and_then(|v| v.parse().ok());
+        let noback = std::env::var("DUSTBAKE_NOBACK").ok().as_deref() == Some("1");
+        let noreg = std::env::var("DUSTBAKE_NOREG").ok().as_deref() == Some("1");
+        let flipu = std::env::var("DUSTBAKE_SHEETFLIPU").ok().as_deref() == Some("1");
+        let flipv = std::env::var("DUSTBAKE_SHEETFLIP").ok().as_deref() == Some("1");
+        let nomask = std::env::var("DUSTBAKE_NOMASKR").ok().as_deref() == Some("1");
+        let cweights: Vec<f32> = std::env::var("DUSTBAKE_CAM_WEIGHTS").ok()
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_default();
         let a = self.atlas;
         let mut atlas = vec![[0.0f32; 3]; a * a];
         let mut painted = vec![0u8; a * a];
         for (ti, t) in texels.iter().enumerate() {
             let mut votes: Vec<[f32; 3]> = Vec::with_capacity(self.views.len());
             let mut weights: Vec<f32> = Vec::with_capacity(self.views.len());
-            let only: Option<usize> = std::env::var("DUSTBAKE_ONLY_CAM").ok().and_then(|v| v.parse().ok());
             for (i, vr) in self.views.iter().enumerate() {
                 if let Some(k) = only { if i != k { continue; } }
                 let cam = &vr.cam;
@@ -164,7 +175,6 @@ impl Bake {
                 let cell_w = sh.w / sh.cols;
                 let cell_h = sh.h / sh.rows;
                 n_att += 1;
-                let noback = std::env::var("DUSTBAKE_NOBACK").ok().as_deref() == Some("1");
                 if !noback && t.n[0] * cam.fwd[0] + t.n[1] * cam.fwd[1] + t.n[2] * cam.fwd[2] > 0.0 {
                     r_back += 1; continue;
                 }
@@ -173,7 +183,6 @@ impl Bake {
                 let (ud, vd) = (0.5 + x / cam.scale, 0.5 + y / cam.scale);
                 // generated frame (where the generator drew it)
                 let mut u = ud; let mut v = vd;
-                let noreg = std::env::var("DUSTBAKE_NOREG").ok().as_deref() == Some("1");
                 let r = &vr.reg;
                 if !noreg && r[1] - r[0] > 1e-4 && r[3] - r[2] > 1e-4 {
                     u = (ud - r[0]) / (r[1] - r[0]) * (r[5] - r[4]) + r[4];
@@ -192,15 +201,12 @@ impl Bake {
                     let b = (i as f32 * 39.3467 + 11.135).sin() * 24634.6345;
                     ((a.fract() - 0.5) * 2.0 * self.jitter, (b.fract() - 0.5) * 2.0 * self.jitter)
                 } else { (0.0, 0.0) };
-                let flipu = std::env::var("DUSTBAKE_SHEETFLIPU").ok().as_deref() == Some("1");
                 let ux0 = if flipu { 1.0 - u } else { u };
                 let ux = ((ux0 * cell_w as f32) + jx).max(0.0).min(cell_w as f32 - 1.0) as usize;
-                let flipv = std::env::var("DUSTBAKE_SHEETFLIP").ok().as_deref() == Some("1");
                 let vy = if flipv { v } else { 1.0 - v };
                 let uy = (((vy * cell_h as f32) + jy).max(0.0).min(cell_h as f32 - 1.0)) as usize;
                 let sx = (vr.panel % sh.cols) * cell_w + ux;
                 let sy = (vr.panel / sh.cols) * cell_h + uy;
-                let nomask = std::env::var("DUSTBAKE_NOMASKR").ok().as_deref() == Some("1");
                 if let Some(m) = &sh.mask {
                     if !nomask && m[sy * sh.w + sx] == 0 { r_auto += 1; continue; }
                 }
@@ -223,10 +229,6 @@ impl Bake {
                     let kd = ((c[0] - sh.key[0]).powi(2) + (c[1] - sh.key[1]).powi(2) + (c[2] - sh.key[2]).powi(2)).sqrt();
                     if kd < sh.key_tol { r_key += 1; continue; }
                 }
-                // per-camera weight: set by the operator, not derived from geometry
-                let cweights: Vec<f32> = std::env::var("DUSTBAKE_CAM_WEIGHTS").ok()
-                    .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
-                    .unwrap_or_default();
                 let wt = cweights.get(i).copied().unwrap_or(1.0);
                 if wt <= 0.0 { continue; }
                 votes.push(c); weights.push(wt); n_acc += 1;

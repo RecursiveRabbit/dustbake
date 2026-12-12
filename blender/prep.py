@@ -3,6 +3,15 @@ import bpy, os
 WS=os.getcwd(); D=os.environ['DIR']
 bpy.ops.wm.read_factory_settings(use_empty=True)
 bpy.ops.import_scene.gltf(filepath=os.path.join(WS,D,'model.glb'))
+# Multiple parts each unwrapped into 0..1 would overlap in the atlas. Join first.
+meshes=[o for o in bpy.data.objects if o.type=='MESH']
+if len(meshes)>1:
+    bpy.ops.object.select_all(action='DESELECT')
+    for o in meshes: o.select_set(True)
+    bpy.context.view_layer.objects.active=meshes[0]
+    bpy.ops.object.join()
+    print(f'joined {len(meshes)} parts into one mesh')
+    meshes=[bpy.context.view_layer.objects.active]
 for o in [x for x in bpy.data.objects if x.type=='MESH']:
     uv=o.data.uv_layers.active
     # A box projection (UVs far outside 0..1) leaves faces overlapping: scaling it

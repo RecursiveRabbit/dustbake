@@ -255,11 +255,12 @@ fn main() -> Result<()> {
                 }
             }
             if std::env::var("DUSTBAKE_MANIFEST").is_ok()
-                && std::env::var("DUSTBAKE_MANIFEST_NOREG").ok().as_deref() != Some("1") {
-                // The cameras are exact, but the generative step may re-frame its
-                // drawing inside the panel. Measure that per panel instead of
-                // assuming identity: a 1.3x scale error is otherwise baked in.
-                eprintln!("manifest: using measured panel registration (set DUSTBAKE_MANIFEST_NOREG=1 to force identity)");
+                && std::env::var("DUSTBAKE_MANIFEST_REG").ok().as_deref() != Some("1") {
+                // Calibrated cameras: the sheet's own framing is the truth, so the
+                // depth frame and the generated frame coincide. Measured (bbox)
+                // registration is opt-in: it stretches every sample when the two
+                // boxes differ for any reason at all, which misplaces detail.
+                for r in reg.iter_mut() { *r = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]; }
             }
             let region = region_best.as_ref().map(|s| {
                 let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();

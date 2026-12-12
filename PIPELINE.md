@@ -51,7 +51,8 @@ These were each discovered by breaking them. A change that violates one is a bug
 
 | mode | rule | character |
 |---|---|---|
-| `median` (default) | per-channel median across views | suppresses inconsistent highlights, produces the "weathering"; softens fine detail |
+| `wmedian` (**default**) | median weighted by projected polygon area (\|cos θ\|) | same robustness as median, but the view that resolved the polygon most densely decides; +10-14 % local detail measured on two assets |
+| `median` | per-channel median across views | suppresses inconsistent highlights, produces the "weathering"; softens fine detail |
 | `best` | first accepted sample | sharper, one camera's opinion everywhere |
 | `min` | darkest sample per channel | mutted, suppresses specular hard |
 | `weighted` | weighted mean, weights from `DUSTBAKE_CAM_WEIGHTS` | operator-controlled blend; a camera can be made to win |

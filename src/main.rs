@@ -381,7 +381,7 @@ fn main() -> Result<()> {
                 sheet: 0, panel: i, cam: cs[i], depth: depths[i].clone(), reg: reg[i],
             }).collect();
             let b = bake::Bake {
-                region, vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, "weighted" => bake::Vote::Weighted, "headon" => bake::Vote::HeadOn, _ => bake::Vote::Median },
+                region, vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, "weighted" => bake::Vote::Weighted, "headon" => bake::Vote::HeadOn, "wmedian" => bake::Vote::WMedian, _ => bake::Vote::Median },
                 jitter, sheets: vec![sheet_obj], views, atlas,
                 depth_tol: std::env::var("DUSTBAKE_DEPTH_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.02),
             };

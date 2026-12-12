@@ -76,7 +76,7 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Vote { Median, Min, Best, Weighted, HeadOn }
+pub enum Vote { Median, Min, Best, Weighted, HeadOn, WMedian }
 
 pub struct BakeReport {
     pub atlas: Vec<[f32; 3]>,
@@ -229,8 +229,12 @@ impl Bake {
                     let kd = ((c[0] - sh.key[0]).powi(2) + (c[1] - sh.key[1]).powi(2) + (c[2] - sh.key[2]).powi(2)).sqrt();
                     if kd < sh.key_tol { r_key += 1; continue; }
                 }
-                let wt = cweights.get(i).copied().unwrap_or(1.0);
-                if wt <= 0.0 { continue; }
+                let cw_ = cweights.get(i).copied().unwrap_or(1.0);
+                if cw_ <= 0.0 { continue; }
+                // pixels this polygon occupies in this view scale with |cos| under
+                // orthographic projection: that is the vote's information content
+                let face = -(t.n[0]*cam.fwd[0] + t.n[1]*cam.fwd[1] + t.n[2]*cam.fwd[2]);
+                let wt = cw_ * face.max(0.05);
                 votes.push(c); weights.push(wt); n_acc += 1;
             }
             let in_region = self.region.map(|r| {
@@ -247,6 +251,21 @@ impl Bake {
                     }
                 }
                 Vote::Best => votes.first().copied(),
+                Vote::WMedian => {
+                    if votes.is_empty() { None } else {
+                        let tot: f32 = weights.iter().sum();
+                        let mut out = [0f32; 3];
+                        for k in 0..3 {
+                            let mut pairs: Vec<(f32, f32)> =
+                                votes.iter().zip(weights.iter()).map(|(c, w)| (c[k], *w)).collect();
+                            pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                            let mut acc = 0.0f32; let mut val = pairs[0].0;
+                            for (v, w) in &pairs { acc += *w; if acc >= tot * 0.5 { val = *v; break; } }
+                            out[k] = val;
+                        }
+                        Some(out)
+                    }
+                }
                 Vote::HeadOn => {
                     let mut bi = 0usize; let mut bw = -1.0f32;
                     for (k, w) in weights.iter().enumerate() { if *w > bw { bw = *w; bi = k; } }

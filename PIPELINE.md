@@ -32,6 +32,14 @@ These were each discovered by breaking them. A change that violates one is a bug
    border colour per panel, flood-filled inward, eroded 2 px. A green object on a green
    field keeps its paint because paint is not reachable from the border.
 
+   This looks optimisable and is not. A chromatic test against the measured border
+   colour costs O(n) instead of a flood fill, and on a sample of five assets it rejects
+   exactly the same samples. It is still wrong: green is a legal object colour — green
+   buttons, green panels, painted trim — and proximity to the field colour cannot tell
+   "field" from "painted green surface". The connected version costs ~0 wall clock at
+   production size (fixed per view, while the sampler scales with texels), so there is
+   nothing to win and a whole class of objects to lose.
+
 6. **Everyone renders the mesh the baker used.** If `prep` re-unwraps, the depth
    views, the bake and every still must load that same prepared mesh. A renderer
    holding the original applies the atlas to a different UV layout, which presents as

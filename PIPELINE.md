@@ -192,6 +192,12 @@ Describe glazing as opaque: tinted, frosted, dusty, reflective, scratched. If th
 genuinely has a cavity, it has to exist in the geometry — otherwise the depth sheet shows
 a flat face and the generator is being asked to hallucinate depth that cannot align.
 
+**Mind the framing-to-description ratio.** The task framing is 69 characters; a
+description of "A jukebox." makes it 89, so the strongest signal in the prompt becomes
+"unlit textured game asset against a flat green background" and the model returns a
+neutral clay cabinet. Two or three sentences put the description at 200+ characters and
+it becomes the subject again. Short is good; *shorter than the boilerplate* is not.
+
 **Keep it to a few sentences.** A twelve-clause materials spec is counter-productive at
 512 px per view: the generator cannot honour that much surface detail, so the clauses add
 noise for the vote to average rather than detail. Three sentences naming the object, its

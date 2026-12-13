@@ -193,6 +193,26 @@ fn finish_atlas(atlas: usize, report: bake::BakeReport, covered: usize, out: &Pa
         }}
         let _ = image::save_buffer(out.with_file_name(format!("{}_coverage.png", out.file_stem().unwrap().to_string_lossy())), &cov, a as u32, a as u32, image::ColorType::Rgb8);
         let _ = image::save_buffer(out.with_file_name(format!("{}_counts.png", out.file_stem().unwrap().to_string_lossy())), &cnt, a as u32, a as u32, image::ColorType::Rgb8);
+        {
+            // observability is a first-class output: observed / propagated / fallback
+            let stem = out.file_stem().unwrap().to_string_lossy().to_string();
+            let mut fmap = vec![0u8; a * a * 3];
+            for y in 0..a { for x in 0..a {
+                let i = y * a + x; let o = (y * a + x) * 3;
+                let v = if report.direct[i] == 1 { 255 }
+                        else if report.filled[i] == 1 && report.fallback[i] == 0 { 128 }
+                        else { 40 };
+                fmap[o] = v; fmap[o + 1] = v; fmap[o + 2] = v;
+            }}
+            let _ = image::save_buffer(out.with_file_name(format!("{}_observability.png", stem)), &fmap, a as u32, a as u32, image::ColorType::Rgb8);
+            let fb: Vec<u8> = report.fallback.iter().map(|v| if *v == 1 { 255 } else { 0 }).collect();
+            let _ = image::save_buffer(out.with_file_name(format!("{}_fallback.png", stem)), &fb, a as u32, a as u32, image::ColorType::L8);
+            let d = report.direct.iter().filter(|v| **v == 1).count();
+            let fl = report.filled.iter().zip(report.fallback.iter()).filter(|(f, b)| **f == 1 && **b == 0).count();
+            let fb2 = report.fallback.iter().filter(|v| **v == 1).count();
+            println!("observability: direct {} ({:.1}%) propagated {} fallback {} of {} occupied",
+                     d, 100.0 * d as f32 / (a * a) as f32, fl, fb2, d + fl + fb2);
+        }
         let nd = report.direct.iter().filter(|v| **v == 1).count();
         let mut hist = [0usize; 17];
         for &c in &report.counts { if c > 0 { hist[(c.min(16)) as usize] += 1; } }

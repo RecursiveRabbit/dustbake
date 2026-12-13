@@ -84,6 +84,10 @@ pub struct BakeReport {
     pub direct: Vec<u8>,
     /// number of cameras that voted for each texel
     pub counts: Vec<u32>,
+    /// 1 where the colour came from neighbour propagation
+    pub filled: Vec<u8>,
+    /// 1 where the colour came from the global fallback (no connected observation)
+    pub fallback: Vec<u8>,
 }
 
 pub struct Sheet {
@@ -313,17 +317,27 @@ impl Bake {
         // how one part's colour bleeds onto another's unseen surfaces
         let mut inside = vec![0u8; a * a];
         for t in texels { inside[t.y as usize * a + t.x as usize] = 1; }
-        if std::env::var("DUSTBAKE_NOFILL").ok().as_deref() != Some("1") {
-            self.fill(&mut atlas, &mut painted, &inside);
-        }
+        let raw = std::env::var("DUSTBAKE_NOFILL").ok().as_deref() == Some("1");
+        // Bound propagation: unbounded dilation turns a large unobserved region into
+        // triangles and starbursts where four colour fronts meet along diagonals.
+        let max_passes: usize = std::env::var("DUSTBAKE_FILL_PASSES").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(12);
+        if !raw { self.fill(&mut atlas, &mut painted, &inside, max_passes); }
+        let filled: Vec<u8> = atlas.iter().zip(direct.iter())
+            .map(|(_, d)| if *d == 1 { 0 } else { 1 }).collect();
         // Anything still unpainted after convergence gets the median of the painted
         // texels, not the nearest neighbour: nearest can be a different material
         // (the pin's end faces were filled from the dark case and read as a black dot).
-        let mut painted_cols: Vec<[f32; 3]> = atlas.iter().zip(painted.iter()).filter(|(_, p)| **p == 1).map(|(c, _)| *c).collect();
-        if !painted_cols.is_empty() {
-            let m = median(painted_cols.clone()).unwrap_or([0.5, 0.5, 0.5]);
-            for (c, p) in atlas.iter_mut().zip(painted.iter()) { if *p == 0 { *c = m; } }
-            painted_cols.clear();
+        let mut fallback = vec![0u8; a * a];
+        if !raw {
+            let painted_cols: Vec<[f32; 3]> = atlas.iter().zip(painted.iter())
+                .filter(|(_, p)| **p == 1).map(|(c, _)| *c).collect();
+            if !painted_cols.is_empty() {
+                let m = median(painted_cols.clone()).unwrap_or([0.5, 0.5, 0.5]);
+                for i in 0..a * a {
+                    if painted[i] == 0 && inside[i] == 1 { atlas[i] = m; fallback[i] = 1; }
+                }
+            }
         }
         if let Some(path) = dump {
             let mut out = String::from("tx,ty,px,py,pz,cam,u,v,ud,vd,z,sr,sg,sb,stage\n");
@@ -333,15 +347,17 @@ impl Bake {
         let sum = r_proj + r_mask + r_back + r_depth + r_key + r_auto;
         eprintln!("attempts {} = accept {} + proj {} + mask {} + back {} + depth {} + key {} + automask {} + shadow {} + ungated {}  conserved {}",
                   n_att, n_acc, r_proj, r_mask, r_back, r_depth, r_key, r_auto, r_vis, r_unc, n_att == n_acc + sum);
-        BakeReport { atlas, direct, counts }
+        BakeReport { atlas, direct, counts, filled, fallback }
     }
 
     /// Dilate colour into texels no camera saw. Counted, never hidden.
-    fn fill(&self, atlas: &mut [[f32; 3]], painted: &mut [u8], inside: &[u8]) {
+    fn fill(&self, atlas: &mut [[f32; 3]], painted: &mut [u8], inside: &[u8], max_passes: usize) {
         let a = (atlas.len() as f64).sqrt() as usize;
-        // Fill until nothing changes: a bounded number of passes leaves holes in the
-        // atlas, and holes break both the model and any layered document built on it.
-        for _ in 0..1024 {
+        // Propagation is bounded (DUSTBAKE_FILL_PASSES, default 12): unbounded dilation
+        // turns a large unobserved region into triangular fronts and starbursts where four
+        // colours meet along diagonals. Whatever stays unpainted here becomes the explicit
+        // global fallback, which is reported separately rather than disguised as data.
+        for _ in 0..max_passes {
             let mut changed = false;
             let src = atlas.to_vec();
         let src_painted = painted.to_vec();

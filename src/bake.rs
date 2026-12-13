@@ -146,6 +146,8 @@ impl Bake {
         let mut counts = vec![0u32; self.atlas * self.atlas];
         let (mut r_proj, mut r_mask, mut r_depth, mut r_key, mut r_back, mut r_auto) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
         let (mut n_att, mut n_acc) = (0usize, 0usize);
+        let mut r_vis = 0usize;
+        let mut r_unc = 0usize;
         let dump = std::env::var("DUSTBAKE_SAMPLES").ok();
         let mut recs: Vec<String> = Vec::new();
         let stride: usize = std::env::var("DUSTBAKE_SAMPLE_STRIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(997);
@@ -161,6 +163,17 @@ impl Bake {
         let cweights: Vec<f32> = std::env::var("DUSTBAKE_CAM_WEIGHTS").ok()
             .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
             .unwrap_or_default();
+        // per-view vote-count maps: a texel a view never voted on does not accept that
+        // view's sample. This is visibility without a threshold or a light rig.
+        let gate: Option<Vec<Vec<u8>>> = std::env::var("DUSTBAKE_GATE_DIR").ok().map(|dir| {
+            (0..self.views.len()).map(|i| {
+                let p = format!("{}/lit_{}_counts.png", dir, i);
+                let im = image::open(&p).unwrap_or_else(|e| panic!("gate map {}: {}", p, e)).to_luma8();
+                assert_eq!(im.width() as usize, self.atlas, "gate map {} has wrong size", p);
+                im.into_raw()
+            }).collect()
+        });
+        if gate.is_some() { eprintln!("gate: {} count maps at {}^2", self.views.len(), self.atlas); }
         let a = self.atlas;
         let mut atlas = vec![[0.0f32; 3]; a * a];
         let mut painted = vec![0u8; a * a];
@@ -175,6 +188,9 @@ impl Bake {
                 let cell_w = sh.w / sh.cols;
                 let cell_h = sh.h / sh.rows;
                 n_att += 1;
+                if let Some(g) = &gate {
+                    if g[i][t.y as usize * a + t.x as usize] == 0 { r_unc += 1; continue; }
+                }
                 if !noback && t.n[0] * cam.fwd[0] + t.n[1] * cam.fwd[1] + t.n[2] * cam.fwd[2] > 0.0 {
                     r_back += 1; continue;
                 }
@@ -287,20 +303,35 @@ impl Bake {
                 atlas[i] = m; painted[i] = 1; direct[i] = 1; counts[i] = votes.len() as u32;
             }
         }
-        self.fill(&mut atlas, &mut painted);
+        // fill only through texels inside a UV island: crossing the island margin is
+        // how one part's colour bleeds onto another's unseen surfaces
+        let mut inside = vec![0u8; a * a];
+        for t in texels { inside[t.y as usize * a + t.x as usize] = 1; }
+        if std::env::var("DUSTBAKE_NOFILL").ok().as_deref() != Some("1") {
+            self.fill(&mut atlas, &mut painted, &inside);
+        }
+        // Anything still unpainted after convergence gets the median of the painted
+        // texels, not the nearest neighbour: nearest can be a different material
+        // (the pin's end faces were filled from the dark case and read as a black dot).
+        let mut painted_cols: Vec<[f32; 3]> = atlas.iter().zip(painted.iter()).filter(|(_, p)| **p == 1).map(|(c, _)| *c).collect();
+        if !painted_cols.is_empty() {
+            let m = median(painted_cols.clone()).unwrap_or([0.5, 0.5, 0.5]);
+            for (c, p) in atlas.iter_mut().zip(painted.iter()) { if *p == 0 { *c = m; } }
+            painted_cols.clear();
+        }
         if let Some(path) = dump {
             let mut out = String::from("tx,ty,px,py,pz,cam,u,v,ud,vd,z,sr,sg,sb,stage\n");
             for r in &recs { out.push_str(r); out.push_str(",accept\n"); }
             let _ = std::fs::write(path, out);
         }
         let sum = r_proj + r_mask + r_back + r_depth + r_key + r_auto;
-        eprintln!("attempts {} = accept {} + proj {} + mask {} + back {} + depth {} + key {} + automask {}  conserved {}",
-                  n_att, n_acc, r_proj, r_mask, r_back, r_depth, r_key, r_auto, n_att == n_acc + sum);
+        eprintln!("attempts {} = accept {} + proj {} + mask {} + back {} + depth {} + key {} + automask {} + shadow {} + ungated {}  conserved {}",
+                  n_att, n_acc, r_proj, r_mask, r_back, r_depth, r_key, r_auto, r_vis, r_unc, n_att == n_acc + sum);
         BakeReport { atlas, direct, counts }
     }
 
     /// Dilate colour into texels no camera saw. Counted, never hidden.
-    fn fill(&self, atlas: &mut [[f32; 3]], painted: &mut [u8]) {
+    fn fill(&self, atlas: &mut [[f32; 3]], painted: &mut [u8], inside: &[u8]) {
         let a = (atlas.len() as f64).sqrt() as usize;
         // Fill until nothing changes: a bounded number of passes leaves holes in the
         // atlas, and holes break both the model and any layered document built on it.
@@ -311,6 +342,7 @@ impl Bake {
             for y in 0..a {
                 for x in 0..a {
                     let i = y * a + x;
+                    if inside[i] == 0 { continue; }
                     if painted[i] == 1 { continue; }
                     let mut acc = [0.0; 3];
                     let mut n = 0.0;

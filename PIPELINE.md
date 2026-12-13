@@ -235,6 +235,27 @@ bug), so at batch scale the acceptance gates have to do the judging:
 Any asset failing a gate should be flagged, not silently shipped. A thousand assets a
 day is worthless if 5 % are mis-mapped and nobody looked.
 
+## Per-view vote gate (visibility without a threshold)
+
+`DUSTBAKE_GATE_DIR=<dir>` loads `lit_<i>_counts.png` — the `_counts.png` written by a
+per-camera bake (`DUSTBAKE_ONLY_CAM=i`) — and refuses a view's sample for any texel that
+view never voted on. That is visibility per texel, from data the baker already produced:
+no light rig, no threshold, no mask sheet.
+
+Measured on the switch at atlas 512: accepts fall from 1,010,185 to 449,950 and direct
+coverage from 59.8 % to 39.1 % — the gate rejects 72 % of sample attempts that the depth
+test was allowing.
+
+Two things I got wrong, recorded so they are not repeated:
+
+- **The rejection telemetry does not conserve with the gate on.** `attempts` was
+  2,672,000 while accept + rejects summed to 2,812,000, which is impossible. The gate's
+  counter is being incremented on a path that does not also increment `n_att`; until
+  that is fixed, "ungated" in the telemetry line is not a rate.
+- **It did not reduce the red bleed under the rocker** (16.1 % → 16.4 % of atlas texels).
+  So that bleed is not caused by views voting on texels they could not see — it survives
+  gating, which points at fill or at the UV island of the recess itself.
+
 ## Known limits
 
 - **Detail can be lost in two different places, and they need different fixes.**

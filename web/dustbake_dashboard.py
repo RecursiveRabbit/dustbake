@@ -42,15 +42,41 @@ MAX_JSON = 70 * 1024 * 1024
 MAX_MODEL = 32 * 1024 * 1024
 ALLOWED_SUFFIXES = {".glb", ".sculta", ".blend"}
 SAFE_INPUT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
+# What /static/ will serve, by extension. Deliberately a closed list: the viewer needs JS, CSS,
+# images and the vendored three.js, and nothing else. A `.glb` is served by the JOB files route,
+# not from here, so that a model is always tied to a job that recorded where it came from.
+STATIC_TYPES = {
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".svg": "image/svg+xml",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".woff2": "font/woff2",
+    ".map": "application/json; charset=utf-8",
+}
 SAFE_JOB_ID = re.compile(r"^[0-9a-f]{12}$")
 OUTPUT_NAMES = {
     "atlas.png", "depth.png", "moss.png", "model_textured.glb", "spin.gif",
     "run.log", "status.json", "cams.json", "groups.json", "model_uv.glb", "model.glb",
-    "run.json", "atlas_counts.png", "atlas_coverage.png", "atlas_fallback.png",
-    "atlas_observability.png", "view_045.png", "view_135.png", "view_225.png",
-    "view_315.png", "hero_paint.png", "three_quarter_paint.png", "fill_paint.png",
-    "bench.json", "layers.ora",
+    "hero_paint.png", "three_quarter_paint.png", "fill_paint.png", "bench.json",
+    "run.json", "layers.ora",
+    # Diagnostics the pipeline already writes beside every bake, and the evidence surface #1142
+    # consumes. Listed rather than globbed so a new output is a deliberate act.
+    "atlas_counts.png", "atlas_coverage.png", "atlas_fallback.png", "atlas_observability.png",
+    "contact_sheet.png", "metrics.json", "validator.json",
 }
+# Per-camera renders are named for their bearing, so they cannot be a literal list. Three digits
+# and a fixed prefix/suffix: an output name cannot escape the job's own out/ directory through this.
+OUTPUT_PATTERNS = (re.compile(r"^view_\d{3}\.png$"),)
+
+
+def is_output_name(name: str) -> bool:
+    return name in OUTPUT_NAMES or any(pattern.fullmatch(name) for pattern in OUTPUT_PATTERNS)
 PNG_1PX = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PzWvWQAAAABJRU5ErkJggg=="
 )
@@ -216,11 +242,11 @@ class JobStore:
     def files(self, job_id: str) -> list[str]:
         self._read(job_id)
         out = self.root / job_id / "out"
-        return sorted(path.name for path in out.iterdir() if path.is_file() and path.name in OUTPUT_NAMES)
+        return sorted(path.name for path in out.iterdir() if path.is_file() and is_output_name(path.name))
 
     def file_path(self, job_id: str, name: str) -> Path | None:
         self._read(job_id)
-        if name not in OUTPUT_NAMES:
+        if not is_output_name(name):
             return None
         path = self.root / job_id / "out" / name
         return path if path.is_file() else None
@@ -235,7 +261,7 @@ class JobStore:
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
             for path in sorted((job_dir / "out").iterdir()):
-                if path.is_file() and path.name in OUTPUT_NAMES:
+                if path.is_file() and is_output_name(path.name):
                     archive.write(path, arcname="out/" + path.name)
             status = job_dir / "status.json"
             if status.is_file():
@@ -353,7 +379,22 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'")
+            # `blob:` is required, and the reason is measured rather than assumed: a GLB that
+            # EMBEDS its textures hands them to the loader as blob: URLs, and three's GLTFLoader
+            # fetches them. Without it the console says
+            #   Connecting to 'blob:http://...' violates "default-src 'self'". Note that
+            #   'connect-src' was not explicitly set, so 'default-src' is used as a fallback.
+            #   THREE.GLTFLoader: Couldn't load texture blob:...
+            # and the asset renders as untextured grey with no other symptom. Blob URLs are
+            # created by this document, not fetched from the network, so this widens no origin.
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; "
+                "img-src 'self' data: blob:; "
+                "connect-src 'self' blob: data:; "
+                "style-src 'self' 'unsafe-inline'; "
+                "script-src 'self' 'unsafe-inline'",
+            )
 
         def _json(self, value, status=HTTPStatus.OK) -> None:
             body = json.dumps(value, indent=2, sort_keys=True).encode("utf-8") + b"\n"
@@ -369,6 +410,23 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
             self.send_header("Content-Length", str(len(value)))
             self.end_headers()
             self.wfile.write(value)
+
+        def _static(self, relative: str) -> None:
+            """Serve the viewer's own assets from web/static, and nothing else.
+
+            The vendored three.js and the viewer's own JS/CSS have to come from this host for the
+            page to have no CDN dependency, and the dashboard previously served only `/` and the
+            API. This is the whole of the new surface, so it is guarded rather than general: the
+            resolved path must stay inside web/static, must be a regular file, and must carry an
+            extension on STATIC_TYPES. No listing, no traversal, no dotfiles.
+            """
+            base = (REPO / "web" / "static").resolve()
+            target = (base / relative).resolve()
+            if target != base and base not in target.parents:
+                return self._json({"error": "path outside web/static"}, HTTPStatus.NOT_FOUND)
+            if target.suffix.lower() not in STATIC_TYPES or not target.is_file():
+                return self._json({"error": "not a static asset"}, HTTPStatus.NOT_FOUND)
+            return self._bytes(target.read_bytes(), STATIC_TYPES[target.suffix.lower()])
 
         def _host_ok(self) -> bool:
             host = self.headers.get("Host", "").split(":", 1)[0].lower()
@@ -400,6 +458,13 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
             if path in ("/", "/index.html"):
                 page = REPO / "web" / "index.html"
                 return self._bytes(page.read_bytes(), "text/html; charset=utf-8")
+            if path in ("/viewer", "/viewer.html"):
+                page = REPO / "web" / "viewer.html"
+                if not page.is_file():
+                    return self._json({"error": "viewer.html is not installed"}, HTTPStatus.NOT_FOUND)
+                return self._bytes(page.read_bytes(), "text/html; charset=utf-8")
+            if path.startswith("/static/"):
+                return self._static(path[len("/static/"):])
             if path == "/api/health":
                 jobs = store.list()
                 counts = {state: sum(job["status"] == state for job in jobs)

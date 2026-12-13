@@ -104,6 +104,79 @@ class DashboardTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.create("tiny.glb", "x", 4, 512, b"")
 
+    # --- the viewer (ticket #1141) ------------------------------------------------
+
+    def test_viewer_page_and_vendored_assets_are_served_from_this_host(self):
+        """The viewer must not need a CDN, so three.js is served by this process."""
+        for path, kind in (
+            ("/viewer.html", "text/html"),
+            ("/viewer", "text/html"),
+            ("/static/viewer.js", "text/javascript"),
+            ("/static/viewer.css", "text/css"),
+            ("/static/vendor/three/build/three.module.js", "text/javascript"),
+            ("/static/vendor/three/examples/jsm/loaders/GLTFLoader.js", "text/javascript"),
+        ):
+            status, body = self.request(path)
+            self.assertEqual(status, 200, path)
+            self.assertTrue(body, path)
+
+    def test_static_route_refuses_traversal_and_unknown_types(self):
+        for path in (
+            "/static/../dustbake_dashboard.py",
+            "/static/%2e%2e/dustbake_dashboard.py",
+            "/static/nope.txt",
+            "/static/",
+            "/static/vendor/three",
+        ):
+            status, _ = self.request(path)
+            self.assertEqual(status, 404, path)
+
+    def test_csp_must_allow_blob_or_embedded_textures_never_decode(self):
+        """Regression for the measured fault: a GLB with embedded textures is fetched as a
+        blob: URL by GLTFLoader, so a CSP without blob: in connect-src renders the asset
+        untextured with no other symptom."""
+        status, _ = self.request("/viewer.html")
+        self.assertEqual(status, 200)
+        with urllib.request.urlopen(self.base + "/viewer.html", timeout=5) as response:
+            csp = response.headers.get("Content-Security-Policy", "")
+        self.assertIn("connect-src", csp)
+        connect = [part for part in csp.split(";") if part.strip().startswith("connect-src")][0]
+        self.assertIn("blob:", connect, "connect-src must permit blob: or GLB textures silently fail")
+        self.assertIn("blob:", csp.split("img-src")[1].split(";")[0])
+        self.assertNotIn("unsafe-eval", csp)
+
+    def test_per_camera_renders_are_served_and_other_names_are_not(self):
+        job_dir = self.store.root / "aaaa11112222"
+        (job_dir / "out").mkdir(parents=True)
+        (job_dir / "status.json").write_text(json.dumps({
+            "id": "aaaa11112222", "filename": "m.glb", "description": "x", "views": 4,
+            "atlas": 512, "status": "succeeded", "created_at": "2026-12-13T00:00:00Z",
+            "started_at": None, "finished_at": None, "exit_code": 0, "error": None, "files": [],
+        }))
+        (job_dir / "out" / "view_045.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        (job_dir / "out" / "contact_sheet.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        (job_dir / "out" / "secret.txt").write_bytes(b"nope")
+
+        status, body = self.request("/api/jobs/aaaa11112222/files")
+        self.assertEqual(status, 200)
+        names = json.loads(body)["files"]
+        self.assertIn("view_045.png", names)
+        self.assertIn("contact_sheet.png", names)
+        self.assertNotIn("secret.txt", names)
+
+        self.assertEqual(self.request("/api/jobs/aaaa11112222/files/view_045.png")[0], 200)
+        # a per-camera name that does not exist, and a name shaped like a traversal
+        self.assertEqual(self.request("/api/jobs/aaaa11112222/files/view_999.png")[0], 404)
+        self.assertEqual(self.request("/api/jobs/aaaa11112222/files/..%2fstatus.json")[0], 404)
+
+    def test_head_is_not_implemented_and_that_is_a_defect(self):
+        """Named, not fixed here: BaseHTTPRequestHandler has no do_HEAD, so HEAD answers 501
+        while GET answers 200 — the same class as #201. Kept as a test so the day it is fixed
+        the failure is a red test rather than a surprise."""
+        status, _ = self.request("/viewer.html", method="HEAD")
+        self.assertEqual(status, 501, "HEAD started working — delete this test and say so")
+
+
 
 if __name__ == "__main__":
     unittest.main()

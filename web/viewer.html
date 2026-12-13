@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dustbake — inspect a baked asset</title>
+<link rel="stylesheet" href="/static/viewer.css">
+<!--
+  Every script below is served by this host. There is no CDN in this page and no network
+  fetch outside the tailnet: `three` is vendored under /static/vendor/three (MIT, 0.180.0)
+  and the import map is what lets the addons keep their own `from 'three'` unchanged, so the
+  vendored files are byte-identical to the package rather than hand-edited.
+-->
+<script type="importmap">
+{
+  "imports": {
+    "three": "/static/vendor/three/build/three.module.js",
+    "three/addons/": "/static/vendor/three/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<header>
+  <div class="title">
+    <h1 id="asset-name">asset</h1>
+    <p class="muted" id="asset-sub">loading…</p>
+  </div>
+  <nav id="tools">
+    <button id="b-reset" type="button" title="Reset the camera (R)">Reset</button>
+    <button id="b-turntable" type="button" aria-pressed="false" title="Turn the asset (T)">Turntable</button>
+    <button id="b-wire" type="button" aria-pressed="false" title="Show the triangulation (W)">Wireframe</button>
+    <button id="b-flat" type="button" aria-pressed="false" title="Unlit: read the texture and the UVs (F)">Texture</button>
+    <button id="b-grid" type="button" aria-pressed="true" title="Grid and scale (G)">Grid</button>
+    <button id="b-shots" type="button" aria-pressed="false" title="Front / side / back / top / bottom">Views</button>
+  </nav>
+</header>
+
+<main>
+  <section id="stage" aria-label="3D view of the baked asset">
+    <canvas id="view"></canvas>
+    <div id="overlay" role="status" aria-live="polite"></div>
+    <figure id="shots" hidden>
+      <div id="shots-grid"></div>
+      <figcaption class="muted" id="shots-caption"></figcaption>
+    </figure>
+  </section>
+
+  <aside id="side">
+    <section class="card">
+      <h2>Measurements</h2>
+      <dl id="metrics"><dt>state</dt><dd id="m-state">reading…</dd></dl>
+    </section>
+    <section class="card">
+      <h2>Albedo</h2>
+      <p class="muted" id="atlas-note">No atlas supplied.</p>
+      <img id="atlas" alt="albedo atlas" hidden>
+    </section>
+    <section class="card">
+      <h2>Controls</h2>
+      <p class="muted">Drag to orbit · right-drag or two fingers to pan · wheel or pinch to zoom. Keys: R reset, T turntable, W wireframe, F texture, G grid.</p>
+    </section>
+  </aside>
+</main>
+<pre id="measure" hidden></pre>
+<script type="module" src="/static/viewer.js"></script>
+</body>
+</html>

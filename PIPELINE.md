@@ -256,6 +256,15 @@ Two things I got wrong, recorded so they are not repeated:
   So that bleed is not caused by views voting on texels they could not see — it survives
   gating, which points at fill or at the UV island of the recess itself.
 
+## Open defect: the bake does not reproduce its own input (2026-12-13)
+
+The face-colour test (see `workspace/SWITCH.md`) renders a sheet of flat per-plane colours,
+bakes it, and compares the result against the same colours baked into the UV layout by
+Blender. The two must be identical. They are not: **28 % of sampled texels match exactly,
+37 % within 40/255, mean difference 116**, and the difference is a uniform shift over whole
+islands rather than noise at edges. Until this is fixed, any aesthetic judgement about a
+texture from this pipeline is measuring the offset, not the texture.
+
 ## Known limits
 
 - **Detail can be lost in two different places, and they need different fixes.**

@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dustbake — the work surface</title>
+<style>
+:root { color-scheme: dark; --bg:#111512; --panel:#1b211c; --ink:#eef4e9; --muted:#a5b2a3; --line:#354137; --accent:#9fe870; --warn:#ffd580; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui,-apple-system,sans-serif; }
+main { max-width:1080px; margin:auto; padding:28px 18px 60px; }
+header { display:flex; justify-content:space-between; align-items:end; gap:20px; border-bottom:1px solid var(--line); padding-bottom:22px; margin-bottom:22px; }
+h1 { margin:0; font-size:32px; letter-spacing:-.04em; } h2 { font-size:19px; margin:0 0 12px; } h3 { font-size:16px; margin:22px 0 8px; }
+p { margin:7px 0; } a { color:var(--accent); } .muted { color:var(--muted); font-size:14px; }
+.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(290px,1fr)); gap:16px; }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:18px; margin-bottom:16px; }
+label { display:block; color:var(--muted); font-size:13px; margin:13px 0 5px; }
+input[type=file], textarea, select { width:100%; background:#111612; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
+textarea { min-height:92px; resize:vertical; }
+button { border:0; border-radius:8px; padding:11px 16px; background:var(--accent); color:#15200f; font-weight:700; cursor:pointer; margin-top:16px; }
+button.secondary { background:#33422f; color:var(--ink); margin-top:0; }
+button:disabled { opacity:.55; cursor:wait; }
+.status { display:inline-block; border:1px solid var(--line); border-radius:99px; padding:2px 8px; font-size:12px; color:var(--warn); }
+.status.succeeded { color:var(--accent); } .status.failed { color:#ff9b9b; }
+.job { border-top:1px solid var(--line); padding:14px 0; } .job:first-child { border-top:0; }
+.files { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; } .files a { font-size:13px; }
+dl { display:grid; grid-template-columns:max-content 1fr; gap:5px 14px; margin:0; } dt { color:var(--muted); } dd { margin:0; overflow-wrap:anywhere; }
+code, pre { font-family:ui-monospace,SFMono-Regular,monospace; font-size:13px; } pre { overflow:auto; background:#111612; border:1px solid var(--line); border-radius:8px; padding:12px; }
+.notice { min-height:24px; margin-top:12px; color:var(--warn); }
+@media (max-width:600px) { main { padding:18px 12px 40px; } header { display:block; } h1 { font-size:27px; } }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div><h1>Dustbake</h1><p class="muted">The executive work surface: bake, inspect, download, and call the API.</p></div>
+  <a href="https://github.com/RecursiveRabbit/dustbake">source repository ↗</a>
+</header>
+
+<div class="grid">
+<section class="card">
+  <h2>Bake a model</h2>
+  <p class="muted">One pipeline job at a time. .glb or .sculta, up to 32 MiB. The form calls <code>POST /api/jobs</code>; it does not execute JavaScript in the model.</p>
+  <form id="bake-form">
+    <label for="model">Model file</label><input id="model" type="file" accept=".glb,.sculta" required>
+    <label for="description">Material and structure description</label>
+    <textarea id="description" maxlength="1000" required placeholder="Worn red leather, brass rivets, matte hand-painted finish"></textarea>
+    <label for="views">Depth views</label><select id="views"><option>4</option><option>8</option><option selected>16</option></select>
+    <label for="atlas">Atlas size</label><select id="atlas"><option>512</option><option selected>1024</option><option>2048</option></select>
+    <button id="bake-button" type="submit">Queue bake</button>
+    <div id="notice" class="notice" role="status" aria-live="polite"></div>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Service</h2>
+  <dl>
+    <dt>Repo head</dt><dd id="repo-head">reading…</dd>
+    <dt>Pipeline binary</dt><dd id="binary">reading…</dd>
+    <dt>Worker</dt><dd id="worker">reading…</dd>
+    <dt>Jobs</dt><dd id="job-counts">reading…</dd>
+    <dt>Mode</dt><dd id="mode">reading…</dd>
+  </dl>
+  <h3>Generator</h3>
+  <p class="muted">Established: MOSS. Candidate: Qwen-Image 2.1 + Fun-ControlNet-Union. The interface does not silently switch models.</p>
+  <h3>Pipeline invariants</h3>
+  <p class="muted">One UV space · V is not flipped on export · cameras travel with the sheet · labels derive from the camera list · background is connected-tested · everyone renders the mesh the baker used.</p>
+</section>
+</div>
+
+<section class="card">
+  <h2>Runs <button class="secondary" id="refresh" type="button">Refresh</button></h2>
+  <div id="jobs"><p class="muted">Reading runs…</p></div>
+</section>
+
+<section class="card">
+  <h2>Documented API</h2>
+  <p class="muted">Everything the page uses is available as JSON. File downloads use the same safe output allowlist.</p>
+  <pre>GET  /api/health
+GET  /api/info
+GET  /api/jobs
+POST /api/jobs             { filename, description, views, atlas, data_b64 }
+GET  /api/jobs/&lt;id&gt;
+GET  /api/jobs/&lt;id&gt;/files
+GET  /api/jobs/&lt;id&gt;/files/&lt;name&gt;
+GET  /api/jobs/&lt;id&gt;/log</pre>
+  <p class="muted">A successful POST returns <code>202</code> with a job id. Poll the job until <code>succeeded</code> or <code>failed</code>, then list its files.</p>
+</section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+async function api(path, options = {}) {
+  const response = await fetch(path, options);
+  const value = await response.json();
+  if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
+  return value;
+}
+function setText(id, value) { $(id).textContent = value; }
+function el(tag, text) { const node = document.createElement(tag); node.textContent = text; return node; }
+function fileLink(job, name) {
+  const a = document.createElement('a');
+  a.href = `/api/jobs/${job.id}/files/${name}`;
+  a.textContent = name;
+  return a;
+}
+function renderJob(job) {
+  const box = el('div', '');
+  box.className = 'job';
+  const title = el('strong', job.filename);
+  const status = el('span', job.status);
+  status.className = `status ${job.status}`;
+  box.append(title, document.createTextNode(' '), status);
+  box.append(el('p', job.description));
+  const meta = el('p', `${job.views} views · atlas ${job.atlas} · created ${job.created_at}`);
+  meta.className = 'muted';
+  box.append(meta);
+  if (job.error) box.append(el('p', job.error));
+  if (job.files && job.files.length) {
+    const files = el('div', ''); files.className = 'files';
+    for (const name of job.files) files.append(fileLink(job, name));
+    box.append(files);
+  } else {
+    const log = fileLink(job, 'run.log'); log.textContent = 'run log';
+    box.append(log);
+  }
+  return box;
+}
+async function refresh() {
+  try {
+    const health = await api('/api/health');
+    setText('repo-head', health.repo_head);
+    setText('binary', health.binary_present ? 'present' : 'missing');
+    setText('worker', health.worker_alive ? 'alive' : 'stopped');
+    setText('job-counts', Object.entries(health.jobs).map(([k,v]) => `${k} ${v}`).join(' · '));
+    setText('mode', health.mock ? 'mock executor (no model)' : 'real pipeline');
+    const result = await api('/api/jobs');
+    const jobs = $('jobs'); jobs.replaceChildren();
+    if (!result.jobs.length) { jobs.append(el('p', 'No runs yet. Queue the first model above.')); return; }
+    for (const job of result.jobs) jobs.append(renderJob(job));
+  } catch (error) { setText('notice', error.message); }
+}
+$('bake-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = $('bake-button'); button.disabled = true;
+  setText('notice', 'Reading model and queueing…');
+  try {
+    const file = $('model').files[0];
+    if (!file) throw new Error('Choose a model first');
+    const data = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result.split(',')[1]);
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+    const job = await api('/api/jobs', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json', 'X-Requested-With':'XMLHttpRequest'},
+      body: JSON.stringify({filename:file.name, description:$('description').value,
+        views:Number($('views').value), atlas:Number($('atlas').value), data_b64:data})
+    });
+    setText('notice', `Queued ${job.id}. It will appear below.`);
+    await refresh();
+  } catch (error) { setText('notice', error.message); }
+  finally { button.disabled = false; }
+});
+$('refresh').addEventListener('click', refresh);
+refresh();
+setInterval(refresh, 4000);
+</script>
+</body>
+</html>

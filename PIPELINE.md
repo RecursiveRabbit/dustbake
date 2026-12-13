@@ -258,12 +258,30 @@ Two things I got wrong, recorded so they are not repeated:
 
 ## Open defect: the bake does not reproduce its own input (2026-12-13)
 
-The face-colour test (see `workspace/SWITCH.md`) renders a sheet of flat per-plane colours,
-bakes it, and compares the result against the same colours baked into the UV layout by
-Blender. The two must be identical. They are not: **28 % of sampled texels match exactly,
-37 % within 40/255, mean difference 116**, and the difference is a uniform shift over whole
-islands rather than noise at edges. Until this is fixed, any aesthetic judgement about a
-texture from this pipeline is measuring the offset, not the texture.
+**SOLVED 2026-12-13 — the dominant cause was the visibility tolerance.** A fixed 20 mm
+depth tolerance on a 39 mm object is ~96 sheet pixels: a surface nearly 2 cm behind the
+front-most one still received the foreground's colour. 85 % of all observed disagreements
+were occluded samples.
+
+Depth tolerance is now **scale-aware by default** (`cam.scale / depth.size * 1.5`, about
+1.5 pixel widths); `DUSTBAKE_DEPTH_TOL` overrides it. Two other faults were found and fixed
+in the same pass: the `_coverage`/`_counts` diagnostics were still written with the pre-fix
+V flip, and the green despill ran unconditionally, rewriting legitimate greens (a (0,255,0)
+plane exported as (0,12,0)). Despill is now opt-in (`DUSTBAKE_DESPILL=1`).
+
+Face-colour test, atlas 512, per-texel comparison against the Blender-baked input atlas:
+
+| depth tolerance | sampled texels | identical (<8) | close (<40) | mean diff |
+|---|---|---|---|---|
+| 0.02 m (old default) | 156,754 | 28.2 % | 36.8 % | 116 |
+| 0.02 m, after the two fixes | 156,754 | 62.2 % | 64.7 % | 72 |
+| 0.002 m | 115,572 | 84.1 % | 85.2 % | 26 |
+| 0.0002 m | 106,979 | 90.4 % | 91.5 % | 13 |
+| scale-aware (now default) | 107,927 | 89.9 % | 91.1 % | 14 |
+
+Residual error is boundary sampling: with visibility correct, samples at least 2 px inside a
+UV island agree 92–99 %; the 32 px+ interiors that scored 42 % overall score 98 % once
+occlusion is removed. Correspondence mathematics was sound; the predicate was not.
 
 ## Known limits
 

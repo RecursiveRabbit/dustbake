@@ -210,7 +210,13 @@ impl Bake {
                 let py = (((1.0 - vd) * d.size as f32) as usize).min(d.size - 1);
                 let idx = py * d.size + px;
                 if d.mask[idx] == 0 { r_mask += 1; continue; }
-                if z > d.z[idx] + self.depth_tol { r_depth += 1; continue; } // hidden behind what this camera saw
+                // Visibility tolerance. A fixed metric value is meaningless: at 512 px an
+                // ortho frame of 106 mm makes one pixel 0.2 mm, so a 20 mm tolerance let a
+                // surface nearly 2 cm behind the front-most one take its colour (85% of all
+                // observed disagreements). Default is scale-aware: ~1.5 pixel widths.
+                let tol = if self.depth_tol > 0.0 { self.depth_tol }
+                          else { cam.scale / d.size as f32 * 1.5 };
+                if z > d.z[idx] + tol { r_depth += 1; continue; }
                 // deterministic per-view offset: disagreement becomes grime, not error
                 let (jx, jy) = if self.jitter > 0.0 {
                     let a = (i as f32 * 12.9898 + 78.233).sin() * 43758.5453;

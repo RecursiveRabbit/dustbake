@@ -22,7 +22,16 @@ button.secondary { background:#33422f; color:var(--ink); margin-top:0; }
 button:disabled { opacity:.55; cursor:wait; }
 .status { display:inline-block; border:1px solid var(--line); border-radius:99px; padding:2px 8px; font-size:12px; color:var(--warn); }
 .status.succeeded { color:var(--accent); } .status.failed { color:#ff9b9b; }
-.job { border-top:1px solid var(--line); padding:14px 0; } .job:first-child { border-top:0; }
+.job { border-top:1px solid var(--line); padding:14px 0; display:flex; gap:14px; align-items:flex-start; } .job:first-child { border-top:0; }
+.job-body { min-width:0; flex:1; }
+.preview { margin:0; flex:0 0 84px; width:84px; height:84px; border:1px solid var(--line); border-radius:10px; overflow:hidden; background:#0d100e; display:grid; place-items:center; }
+.preview img { width:100%; height:100%; object-fit:cover; display:block; }
+.preview.missing::after { content:"no preview"; color:var(--muted); font-size:11px; }
+.preview.live img { opacity:0; }
+#peek { position:fixed; z-index:40; width:250px; height:190px; border:1px solid var(--line); border-radius:12px; overflow:hidden; background:#111512; box-shadow:0 12px 32px #0008; pointer-events:none; }
+#peek[hidden] { display:none; }
+#peek canvas { display:block; width:100%; height:100%; }
+#peek::after { content:attr(data-state); position:absolute; left:8px; bottom:6px; font-size:11px; color:var(--muted); }
 .files { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; } .files a { font-size:13px; }
 dl { display:grid; grid-template-columns:max-content 1fr; gap:5px 14px; margin:0; } dt { color:var(--muted); } dd { margin:0; overflow-wrap:anywhere; }
 code, pre { font-family:ui-monospace,SFMono-Regular,monospace; font-size:13px; } pre { overflow:auto; background:#111612; border:1px solid var(--line); border-radius:8px; padding:12px; }
@@ -87,6 +96,128 @@ GET  /api/jobs/&lt;id&gt;/log</pre>
   <p class="muted">A successful POST returns <code>202</code> with a job id. Poll the job until <code>succeeded</code> or <code>failed</code>, then list its files.</p>
 </section>
 </main>
+<div id="peek" hidden aria-hidden="true"><canvas id="peek-canvas"></canvas></div>
+<script type="importmap">
+{
+  "imports": {
+    "three": "/static/vendor/three/build/three.module.js",
+    "three/addons/": "/static/vendor/three/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+/*
+ * ONE viewer for the whole list, not one per row.
+ *
+ * A WebGL context is scarce — browsers keep roughly 8-16 and silently drop the oldest — so a
+ * list of more than a dozen generations would blank its earliest previews, and only after
+ * somebody had been using the tool for a while. This creates a single viewer on the first
+ * hover, positions it beside whichever row is pointed at, and swaps the MODEL rather than the
+ * context. Hover alone is not enough either: it does nothing on a touch screen, so focus
+ * (keyboard) opens the same preview and Escape closes it.
+ */
+import { createViewer } from './static/mini-viewer.js';
+
+const peek = document.getElementById('peek');
+let viewer = null;
+let viewerUnavailable = false;
+let currentRow = null;
+let wanted = '';
+let instances = 0;
+const SELFTEST = new URLSearchParams(location.search).get('selftest') === '1';
+
+/** With ?selftest=1 the page reports on itself into the DOM, so a browser run can be read back
+ *  as numbers instead of a picture: how many viewers exist, whether the peek is open, which
+ *  model it holds, and whether the canvas is showing the MODEL and not just the background. */
+function measure(extra = {}) {
+  if (!SELFTEST) return;
+  let pre = document.getElementById('measure');
+  if (!pre) { pre = document.createElement('pre'); pre.id = 'measure'; pre.hidden = true; document.body.append(pre); }
+  let pixels = null;
+  try { pixels = viewer ? viewer.sampleModelPixels(32) : null; } catch { pixels = 'unavailable'; }
+  pre.textContent = 'MEASURE ' + JSON.stringify({
+    instances,
+    rows: document.querySelectorAll('.job').length,
+    peekCanvases: document.querySelectorAll('#peek canvas').length,
+    peekHidden: peek.hidden,
+    peekState: peek.dataset.state || '',
+    canvas: viewer ? viewer.report.canvas : null,
+    drawingBuffer: viewer ? (() => { try { const gl = document.getElementById('peek-canvas').getContext('webgl2') || document.getElementById('peek-canvas').getContext('webgl'); return gl ? [gl.drawingBufferWidth, gl.drawingBufferHeight] : null; } catch { return null; } })() : null,
+    wanted,
+    pixels,
+    ...extra,
+  });
+}
+
+function place(row) {
+  const rect = row.getBoundingClientRect();
+  const width = 250;
+  const height = 190;
+  let left = rect.right + 14;
+  if (left + width > window.innerWidth - 8) left = Math.max(8, rect.left - width - 14);
+  let top = rect.top + rect.height / 2 - height / 2;
+  top = Math.min(Math.max(8, top), window.innerHeight - height - 8);
+  peek.style.left = `${Math.round(left)}px`;
+  peek.style.top = `${Math.round(top)}px`;
+}
+
+async function open(row) {
+  const id = row.dataset.job;
+  if (!id) return;
+  if (currentRow === row) return;
+  currentRow = row;
+  if (viewerUnavailable) return;
+  if (!viewer) {
+    viewer = createViewer({ canvas: document.getElementById('peek-canvas'), compact: true });
+    if (!viewer) { viewerUnavailable = true; measure({ unavailable: true }); return; }
+    viewer.start();
+    instances += 1;
+  }
+  place(row);
+  peek.hidden = false;
+  peek.dataset.state = 'loading';
+  // The viewer may have been created while #peek was still hidden, and a hidden element measures
+  // 0x0 — the renderer would then hold a zero-sized drawing buffer and "render" nothing at all.
+  // Re-measure once the element has a box, before anything is drawn into it.
+  viewer.resize();
+  measure();
+  const url = `/api/jobs/${encodeURIComponent(id)}/files/model_textured.glb`;
+  wanted = url;
+  try {
+    await viewer.load(url);
+    if (wanted !== url || currentRow !== row) return;   // moved on while this was loading
+    peek.dataset.state = '';
+    row.querySelector('.preview')?.classList.add('live');
+    measure();
+  } catch (error) {
+    if (wanted !== url) return;
+    peek.dataset.state = `no preview (${String(error.message || error).slice(0, 40)})`;
+    measure({ error: String(error.message || error) });
+  }
+}
+
+function close(row) {
+  if (row && currentRow !== row) return;
+  currentRow = null;
+  peek.hidden = true;
+  peek.dataset.state = '';
+  row?.querySelector('.preview')?.classList.remove('live');
+}
+
+const jobs = document.getElementById('jobs');
+jobs.addEventListener('pointerover', (event) => {
+  const row = event.target.closest?.('.job');
+  if (row) open(row);
+});
+jobs.addEventListener('pointerleave', () => close(currentRow));
+jobs.addEventListener('focusin', (event) => {
+  const row = event.target.closest?.('.job');
+  if (row) open(row);
+});
+jobs.addEventListener('focusout', () => close(currentRow));
+window.addEventListener('scroll', () => { if (currentRow) place(currentRow); }, { passive: true });
+window.addEventListener('keydown', (event) => { if (event.key === 'Escape') close(currentRow); });
+</script>
 <script>
 const $ = id => document.getElementById(id);
 async function api(path, options = {}) {
@@ -106,23 +237,39 @@ function fileLink(job, name) {
 function renderJob(job) {
   const box = el('div', '');
   box.className = 'job';
+  box.dataset.job = job.id;
+  box.tabIndex = 0;
+  // A STILL poster on every row. The animated turntable is 2.2 MB — fine once, wrong on every
+  // row at rest — so the row shows one fixed view (already produced by the pipeline) and only
+  // moves when somebody points at it. `loading=lazy` means a long list decodes what is on screen.
+  const figure = el('figure', 'preview');
+  const shot = document.createElement('img');
+  shot.loading = 'lazy';
+  shot.alt = '';
+  shot.src = `/api/jobs/${job.id}/files/view_045.png`;
+  shot.addEventListener('error', () => { figure.classList.add('missing'); shot.remove(); });
+  figure.append(shot);
+  box.append(figure);
+
+  const body = el('div', 'job-body');
   const title = el('strong', job.filename);
   const status = el('span', job.status);
   status.className = `status ${job.status}`;
-  box.append(title, document.createTextNode(' '), status);
-  box.append(el('p', job.description));
+  body.append(title, document.createTextNode(' '), status);
+  body.append(el('p', job.description));
   const meta = el('p', `${job.views} views · atlas ${job.atlas} · created ${job.created_at}`);
   meta.className = 'muted';
-  box.append(meta);
-  if (job.error) box.append(el('p', job.error));
+  body.append(meta);
+  if (job.error) body.append(el('p', job.error));
   if (job.files && job.files.length) {
     const files = el('div', ''); files.className = 'files';
     for (const name of job.files) files.append(fileLink(job, name));
-    box.append(files);
+    body.append(files);
   } else {
     const log = fileLink(job, 'run.log'); log.textContent = 'run log';
-    box.append(log);
+    body.append(log);
   }
+  box.append(body);
   return box;
 }
 async function refresh() {

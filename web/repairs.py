@@ -52,17 +52,19 @@ def plan(run_dir):
             "reason": None}
 
 
-def attempt(store, run_id):
+def attempt(store, run_id, trigger="manual"):
     """Attempt a repair for one run. Returns a record of what was tried.
 
     Never raises for a refusal: the answer says `attempted: false` and why.
+    `trigger` is recorded on the new run (`repair_trigger`): 'manual' from
+    POST /repair, 'auto' from the drain hook on a failed job (#1175).
     """
     run_dir = store.root / run_id
     verdict = failure_classifier.classify(run_dir)
     cls = verdict["class"]
     result = {"job": run_id, "class": cls, "label": verdict["label"],
               "sentence": verdict["sentence"], "attempted": False,
-              "new_job": None, "reason": None}
+              "new_job": None, "reason": None, "trigger": trigger}
 
     if cls not in REPAIRS:
         result["reason"] = verdict.get("no_repair_reason") or "no mechanical repair for this class"
@@ -85,7 +87,8 @@ def attempt(store, run_id):
         job = store.create(
             filename, status.get("description") or "", int(status.get("views") or 4),
             int(status.get("atlas") or 512), payload,
-            extra={"repair_of": run_id, "repair_class": cls, "repair_attempt": 1},
+            extra={"repair_of": run_id, "repair_class": cls, "repair_attempt": 1,
+                   "repair_trigger": trigger},
         )
     except Exception as exc:  # preflight unavailable, or the store refused
         result["reason"] = "the service refused the repair run: %s: %s" % (type(exc).__name__, exc)

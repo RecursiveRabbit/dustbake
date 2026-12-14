@@ -87,5 +87,81 @@ class RepairPlanTest(unittest.TestCase):
             self.assertIn("resubmit", p["attempt"])
 
 
+    def test_a_succeeded_job_is_named_not_failed_never_G(self):
+        """#1175 follow-up: /failure on a non-failed run must not read as an unclassified failure."""
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "0123456789ab"
+            (run / "out").mkdir(parents=True)
+            (run / "status.json").write_text(json.dumps(
+                {"id": "0123456789ab", "status": "succeeded", "error": None}))
+            c = fc.classify(run)
+            self.assertIs(c.get("failure"), False)
+            self.assertIsNone(c["class"])
+            self.assertEqual(c["label"], "not failed")
+            self.assertEqual(c["status"], "succeeded")
+            self.assertFalse(c["repairable"])
+            self.assertTrue(c["no_repair_reason"])
+
+    def test_a_failed_job_carries_failure_true(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, error="interrupted by a service restart")
+            self.assertIs(fc.classify(r).get("failure"), True)
+
+
+class AutoRepairTest(unittest.TestCase):
+    def test_auto_repair_creates_one_linked_run_and_never_repairs_a_repair(self):
+        """#1175: the drain's hook attempts the mechanical repair once, records the pointer."""
+        import os
+        from dustbake_dashboard import JobStore
+        saved = os.environ.pop("DUSTBAKE_AUTO_REPAIR", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                store = JobStore(Path(tmp), mock=True)
+                run_id = "bcdef0123456"
+                run = Path(tmp) / run_id
+                (run / "out").mkdir(parents=True)
+                (run / "source").mkdir()
+                (run / "source" / "x.glb").write_bytes(b"glb")
+                (run / "out" / "run.log").write_text("Error: moss generation failed\n")
+                (run / "status.json").write_text(json.dumps({
+                    "id": run_id, "status": "failed", "error": None, "exit_code": 1,
+                    "filename": "x.glb", "description": "a thing", "views": 4,
+                    "atlas": 512, "created_at": "2026-12-14T00:00:00-05:00",
+                    "repair_of": None, "repair_class": None, "repair_attempt": None,
+                    "repair_trigger": None,
+                }))
+                store._auto_repair(run_id)
+                new = [j for j in store.list() if j.get("repair_of") == run_id]
+                self.assertEqual(len(new), 1)
+                self.assertEqual(new[0].get("repair_class"), "F")
+                self.assertEqual(new[0].get("repair_attempt"), 1)
+                self.assertEqual(new[0].get("repair_trigger"), "auto")
+                # one attempt per original: calling again adds nothing
+                store._auto_repair(run_id)
+                self.assertEqual(len([j for j in store.list() if j.get("repair_of") == run_id]), 1)
+                # a repair run is never repaired again
+                repair_id = new[0]["id"]
+                (Path(tmp) / repair_id / "out" / "run.log").write_text("Error: moss generation failed\n")
+                repaired = store._read(repair_id)
+                repaired["status"] = "failed"
+                repaired["error"] = None
+                store._write(repair_id, repaired)
+                store._auto_repair(repair_id)
+                self.assertEqual(len([j for j in store.list() if j.get("repair_of") == repair_id]), 0)
+                # a class with no mechanical repair creates nothing
+                other = "cdef01234567"
+                (Path(tmp) / other / "out").mkdir(parents=True)
+                (Path(tmp) / other / "status.json").write_text(json.dumps({
+                    "id": other, "status": "failed",
+                    "error": "RuntimeError: correspondence failure: view_045.png is empty: object covers 0.00% of the frame",
+                    "filename": "x.glb", "description": "a", "views": 4, "atlas": 512,
+                    "created_at": "2026-12-14T00:00:00-05:00"}))
+                store._auto_repair(other)
+                self.assertEqual(len([j for j in store.list() if j.get("repair_of") == other]), 0)
+        finally:
+            if saved is not None:
+                os.environ["DUSTBAKE_AUTO_REPAIR"] = saved
+
+
 if __name__ == "__main__":
     unittest.main()

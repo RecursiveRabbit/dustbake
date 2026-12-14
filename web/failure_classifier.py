@@ -106,9 +106,30 @@ def collect(run_dir):
 
 
 def classify(run_dir):
-    """{class, label, sentence, source, error_field_null, repairable, ...}."""
+    """{class, label, sentence, source, error_field_null, repairable, ...}.
+
+    A run that did not fail gets a NAMED non-failure answer (#1175 follow-up):
+    class null, label 'not failed', failure false, status named.  Calling this on a
+    succeeded job must never look like an unclassified failure — G is kept for a
+    FAILED run no rule matched.
+    """
     run_dir = Path(run_dir)
     status, failures, log = collect(run_dir)
+    state = status.get("status") if isinstance(status, dict) else None
+    if state != "failed":
+        return {
+            "job": status.get("id") or run_dir.name,
+            "failure": False,
+            "class": None,
+            "label": "not failed",
+            "status": state,
+            "sentence": None,
+            "source": None,
+            "error_field_null": not ((status.get("error") or "").strip() if isinstance(status, dict) else True),
+            "repairable": False,
+            "no_repair_reason": "the run did not fail (status: %s); there is no failure to classify" % state,
+            "checked": ["status.json:status"],
+        }
     error = (status.get("error") or "").strip() if isinstance(status, dict) else ""
     places = (
         ("error", error),
@@ -139,6 +160,7 @@ def classify(run_dir):
     repairable = cls not in ("A", "D", "E", "G")
     return {
         "job": status.get("id") or run_dir.name,
+        "failure": True,
         "class": cls,
         "label": CLASSES[cls],
         "sentence": sentence,

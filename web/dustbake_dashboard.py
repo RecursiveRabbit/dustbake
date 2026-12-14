@@ -214,6 +214,8 @@ class JobStore:
                            error="interrupted by a service restart; the run directory is kept",
                            finished_at=now())
                 atomic_json(path, job)
+                # a restart-interrupted run is class C (#1175): attempt the ONE repair now
+                self._auto_repair(job["id"])
 
     def create(self, filename: str, description: str, views: int, atlas: int, payload: bytes, extra: dict | None = None,
                requested_by: str | None = None) -> dict:
@@ -581,11 +583,37 @@ class JobStore:
                     code = self._run_pipeline(job)
                 self._update(job_id, status="succeeded" if code == 0 else "failed", exit_code=code,
                              finished_at=now(), files=self.files(job_id))
+                if code != 0:
+                    self._auto_repair(job_id)
             except Exception as exc:  # the error belongs on the job, never on the service
                 self._update(job_id, status="failed", error=f"{type(exc).__name__}: {exc}",
                              finished_at=now(), files=self.files(job_id))
+                self._auto_repair(job_id)
             finally:
                 self._queue.task_done()
+
+    def _auto_repair(self, job_id: str) -> None:
+        """Automatic repair attempt for a failed run (ticket #1175).
+
+        Called by the drain after a run is marked failed. One attempt per original run
+        (the repair run carries repair_of / repair_class / repair_attempt / repair_trigger
+        = auto); a repair run is never repaired again (repair_of present); a class with
+        no mechanical repair (A/D/E/G) is left as it is - the classifier names the reason.
+        The original record is not rewritten here: the attempt is the NEW run's record.
+        """
+        if os.environ.get("DUSTBAKE_AUTO_REPAIR", "1") == "0":
+            return
+        try:
+            job = self._read(job_id)
+            if job.get("repair_of"):
+                return
+            verdict = failure_classifier.classify(self.root / job_id)
+            if not verdict.get("repairable"):
+                return
+            repairs.attempt(self, job_id, trigger="auto")
+        except Exception:
+            # an automatic attempt must never take the drain down; the run's record stands
+            pass
 
     def _run_mock(self, job: dict) -> int:
         job_dir = self.root / job["id"]

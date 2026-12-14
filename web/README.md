@@ -20,7 +20,21 @@ resulting atlas, GLB, depth sheet, spin and run log.
   with its own time and hand). A flag never changes `status`, `exit_code`, `postflight` or the
   `/grade` record, and deletes nothing. `GET /api/jobs` carries the last flag as `job.flag`.
 - `GET /api/flags` — every flag across all jobs, newest first (ticket #1173: one request for the survey).
+- `POST /api/jobs/<id>/accept` — accepts JSON `{by, evidence}` and returns `201`: the named reader's
+  acceptance act (it records the artifact's sha256). Only this act makes a request `achieved`.
+- `GET /api/open` — every request whose derived `request.open` is true (state, reason, owner,
+  next_action, updated_at); `GET /open` is the Open work page.
 - `GET /renders` — the page of successful generations shown as renders (thumb_*.jpg / view_*.png / spin.gif).
+
+## Request state (lifecycle standard, #1174, 2026-12-14)
+
+`status` is the pipeline record (queued / running / succeeded / failed) and no user act rewrites
+it. Each job view carries a **derived** `request`: `state` (received / running /
+`generated_unverified` / failed / achieved), `open`, `reason`, `owner`, `next_action`,
+`updated_at`, `acceptance`. A generated artifact stays `generated_unverified` (OPEN) until a
+named reader calls `POST /api/jobs/<id>/accept` — then it is `achieved`, closed. A user flag
+moves the request back to `failed` OPEN while keeping the measurements and any earlier
+acceptance (`accept.json`, `flag.json`). No timeout closes a request.
 
 One job runs at a time. Every status transition is written atomically to
 `<runs>/<id>/status.json`. A real run has a 30-minute timeout and its own process group.

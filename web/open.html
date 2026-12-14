@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dustbake — open work</title>
+<style>
+:root { color-scheme: dark; --bg:#111512; --panel:#1b211c; --ink:#eef4e9; --muted:#a5b2a3; --line:#354137; --accent:#9fe870; --warn:#ffd580; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui,-apple-system,sans-serif; }
+main { max-width:1080px; margin:auto; padding:28px 18px 60px; }
+header { display:flex; justify-content:space-between; align-items:end; gap:20px; border-bottom:1px solid var(--line); padding-bottom:22px; margin-bottom:22px; }
+h1 { margin:0; font-size:30px; letter-spacing:-.04em; }
+a { color:var(--accent); } .muted { color:var(--muted); font-size:14px; }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px 18px; margin-bottom:12px; }
+.head { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; }
+.state { display:inline-block; border:1px solid var(--line); border-radius:99px; padding:2px 8px; font-size:12px; color:var(--warn); }
+dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 14px; margin:10px 0 0; }
+dt { color:var(--muted); } dd { margin:0; overflow-wrap:anywhere; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div><h1>Dustbake — open work</h1><p class="muted">A request stays open until the user's intent is achieved (the lifecycle standard, #1174). Every row here is one request, not one attempt.</p></div>
+  <nav><a href="/">work surface ↗</a> · <a href="/renders">successful renders ↗</a></nav>
+</header>
+<p class="muted" id="count">reading…</p>
+<div id="open"></div>
+</main>
+<script type="module">
+const api = async (path, options = {}) => {
+  const response = await fetch(path, options);
+  const value = await response.json();
+  if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
+  return value;
+};
+const el = (tag, text) => { const node = document.createElement(tag); node.textContent = text; return node; };
+
+function age(iso) {
+  if (!iso) return 'unknown';
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return iso;
+  const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.round(s / 60)}m`;
+  if (s < 86400) return `${Math.round(s / 3600)}h`;
+  return `${Math.round(s / 86400)}d`;
+}
+
+function card(job) {
+  const req = job.request || {};
+  const box = document.createElement('article');
+  box.className = 'card';
+  box.dataset.job = job.id;
+  const head = document.createElement('div');
+  head.className = 'head';
+  head.append(el('strong', job.filename || job.id));
+  const state = el('span', req.state || job.status);
+  state.className = 'state';
+  head.append(state);
+  head.append(el('span', `job ${job.id} · ${job.created_at || ''}`));
+  box.append(head);
+  if (job.description) box.append(el('p', job.description));
+  const dl = document.createElement('dl');
+  const row = (k, v) => { dl.append(el('dt', k), el('dd', v == null ? '—' : String(v))); };
+  row('reason', req.reason);
+  row('owner', req.owner);
+  row('next action', req.next_action);
+  row('updated', req.updated_at ? `${req.updated_at} (${age(req.updated_at)} ago)` : '—');
+  box.append(dl);
+  const links = document.createElement('p');
+  links.className = 'muted';
+  const a = document.createElement('a');
+  a.href = `/viewer.html?id=${encodeURIComponent(job.id)}`;
+  a.textContent = 'open in the 3D viewer ↗';
+  links.append(a);
+  box.append(links);
+  return box;
+}
+
+async function load() {
+  const target = document.getElementById('open');
+  const count = document.getElementById('count');
+  try {
+    const result = await api('/api/open');
+    const rows = result.open || [];
+    count.textContent = `${rows.length} open request${rows.length === 1 ? '' : 's'}`;
+    target.replaceChildren();
+    if (!rows.length) { target.append(el('p', 'Nothing is open.')); return; }
+    for (const job of rows) target.append(card(job));
+    // refresh the ages every 30 s while the page is open
+    setTimeout(load, 30000);
+  } catch (error) {
+    count.textContent = `could not read /api/open: ${error.message}`;
+  }
+}
+load();
+</script>
+</body>
+</html>

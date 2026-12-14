@@ -11,6 +11,7 @@ import base64
 import io
 import zipfile
 import binascii
+import hashlib
 import json
 import mimetypes
 import os
@@ -96,6 +97,12 @@ def png_dimensions(path: Path) -> tuple[int, int]:
 
 def now() -> str:
     return datetime.now(ZoneInfo("America/Detroit")).isoformat(timespec="seconds")
+
+
+def now_us() -> str:
+    """Microsecond timestamps for user acts (flag, acceptance): two acts inside one second must
+    still order — 'which came last' decides whether a request is achieved or reopened."""
+    return datetime.now(ZoneInfo("America/Detroit")).isoformat(timespec="microseconds")
 
 
 _preflight = {"at": 0.0, "ok": False, "detail": "not checked yet"}
@@ -266,7 +273,7 @@ class JobStore:
         who = (by or "").strip()[:80] or None
         record = self.read_flag(job_id) or {"job": job_id, "flags": []}
         flags = record.get("flags") if isinstance(record.get("flags"), list) else []
-        entry = {"at": now(), "by": who, "whats_wrong": text}
+        entry = {"at": now_us(), "by": who, "whats_wrong": text}
         flags = flags + [entry]
         atomic_json(self.flag_path(job_id), {"job": job_id, "flags": flags})
         return {"job": job_id, "at": entry["at"], "by": who, "whats_wrong": text, "count": len(flags)}
@@ -287,15 +294,98 @@ class JobStore:
                 job = {"id": job_id}
             for entry in record.get("flags") or []:
                 rows.append({"job": job_id, "filename": job.get("filename"),
+                             "description": job.get("description"),
                              "status": job.get("status"), "at": entry.get("at"),
                              "by": entry.get("by"), "whats_wrong": entry.get("whats_wrong")})
         return sorted(rows, key=lambda row: row.get("at") or "", reverse=True)
 
+    # --- acceptance and the request state (lifecycle standard, #1174 / #1173) ---------------
+    # `status` is the pipeline's own record and no user act rewrites it. The REQUEST state is
+    # DERIVED from the files: a generated artifact is OPEN (`generated_unverified`) until a named
+    # reader accepts it (`achieved`); any user flag moves the request back to `failed` OPEN and
+    # the measurements and an earlier acceptance stay in the record.
+
+    def acceptance_path(self, job_id: str) -> Path:
+        if not SAFE_JOB_ID.fullmatch(job_id):
+            raise ValueError("Bad job id")
+        return self.root / job_id / "accept.json"
+
+    def read_acceptance(self, job_id: str) -> dict | None:
+        try:
+            with self.acceptance_path(job_id).open(encoding="utf-8") as handle:
+                value = json.load(handle)
+            return value if isinstance(value, dict) else None
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+
+    def add_acceptance(self, job_id: str, by: str, evidence: str) -> dict:
+        self._read(job_id)
+        who = (by or "").strip()[:80]
+        ev = (evidence or "").strip()[:2000]
+        if not who:
+            raise ValueError("an acceptance names the reader (by); it is a person's act, not a score")
+        if not ev:
+            raise ValueError("an acceptance names the evidence read (evidence)")
+        artifact = self.root / job_id / "out" / "model_textured.glb"
+        sha = hashlib.sha256(artifact.read_bytes()).hexdigest() if artifact.is_file() else None
+        record = self.read_acceptance(job_id) or {"job": job_id, "acceptances": []}
+        accepts = list(record.get("acceptances") or [])
+        entry = {"at": now_us(), "by": who, "evidence": ev,
+                 "artifact": "model_textured.glb", "artifact_sha256": sha}
+        accepts.append(entry)
+        atomic_json(self.acceptance_path(job_id), {"job": job_id, "acceptances": accepts})
+        return {"job": job_id, **entry, "count": len(accepts)}
+
+    def _request_state(self, job: dict) -> dict:
+        """The lifecycle state of the REQUEST, derived from status + flag + acceptance files."""
+        job_id = job.get("id", "")
+        flags = (self.read_flag(job_id) or {}).get("flags") or []
+        accepts = (self.read_acceptance(job_id) or {}).get("acceptances") or []
+        last_flag = flags[-1] if flags else None
+        last_accept = accepts[-1] if accepts else None
+        status = job.get("status")
+        updated = max([str(x) for x in (job.get("finished_at"), job.get("started_at"), job.get("created_at")) if x]
+                      + ([last_flag.get("at")] if last_flag and last_flag.get("at") else [])
+                      + ([last_accept.get("at")] if last_accept and last_accept.get("at") else [])
+                      + ([""]))
+        flagged_after = bool(last_flag) and (last_accept is None
+                                             or (last_flag.get("at") or "") > (last_accept.get("at") or ""))
+        if status == "queued":
+            state, is_open, reason, owner, next_action = (
+                "received", True, "queued; work has not started", "service", "start the attempt")
+        elif status == "running":
+            state, is_open, reason, owner, next_action = (
+                "running", True, "an attempt is running", "service", "wait for the attempt")
+        elif status == "failed":
+            reason = ("user report: " + (last_flag.get("whats_wrong") or "")) if flagged_after else (
+                job.get("error") or "failed with no reason recorded (a serving defect)")
+            state, is_open, owner, next_action = ("failed", True, "desk", "route a repair or a new attempt")
+        elif status == "succeeded":
+            if flagged_after:
+                state, is_open, owner, next_action = (
+                    "failed", True, "desk", "repair or a new attempt; the request stays open")
+                reason = "user report: " + (last_flag.get("whats_wrong") or "")
+            elif last_accept:
+                state, is_open = "achieved", False
+                reason = "accepted by " + str(last_accept.get("by"))
+                owner, next_action = last_accept.get("by"), None
+            else:
+                state, is_open = "generated_unverified", True
+                reason = "generated; no acceptance read yet"
+                owner, next_action = "requester", "read the artifact and accept or flag it"
+        else:
+            state, is_open, reason, owner, next_action = (
+                str(status), True, "state %r has no lifecycle mapping" % status, "desk", "inspect")
+        return {"state": state, "open": is_open, "reason": reason, "owner": owner,
+                "next_action": next_action, "updated_at": updated, "acceptance": last_accept,
+                "flag_count": len(flags)}
+
     def _decorate(self, job: dict) -> dict:
-        """Attach the last flag to a job view. It is a separate field, never merged in."""
+        """Attach the last flag and the derived request state. Separate fields, never merged in."""
         record = self.read_flag(job.get("id", ""))
         flags = (record or {}).get("flags") or []
         job["flag"] = dict(flags[-1], count=len(flags)) if flags else None
+        job["request"] = self._request_state(job)
         return job
 
     def list(self) -> list[dict]:
@@ -628,7 +718,8 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
                     "api": ["GET /api/health", "GET /api/info", "GET /api/jobs", "POST /api/jobs",
                             "POST /grade {\"job\": \"<run id>\"}",
                             "POST /api/jobs/<id>/flag {\"whats_wrong\": \"...\", \"by\": \"...\"}",
-                            "GET /api/flags", "GET /renders",
+                            "POST /api/jobs/<id>/accept {\"by\": \"...\", \"evidence\": \"...\"}",
+                            "GET /api/flags", "GET /api/open", "GET /renders", "GET /open",
                             "GET /api/jobs/<id>", "GET /api/jobs/<id>/files", "GET /api/jobs/<id>/files/<name>",
                             "GET /api/jobs/<id>/log"],
                 })
@@ -636,6 +727,14 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
                 return self._json({"jobs": store.list()})
             if path == "/api/flags":
                 return self._json({"flags": store.flags()})
+            if path == "/api/open":
+                return self._json({"open": [job for job in store.list()
+                                                if (job.get("request") or {}).get("open")]})
+            if path in ("/open", "/open.html"):
+                page = REPO / "web" / "open.html"
+                if not page.is_file():
+                    return self._json({"error": "open.html is not installed"}, HTTPStatus.NOT_FOUND)
+                return self._bytes(page.read_bytes(), "text/html; charset=utf-8")
             if path in ("/renders", "/renders.html"):
                 page = REPO / "web" / "renders.html"
                 if not page.is_file():
@@ -735,6 +834,25 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
                 return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
             return self._json(stored, HTTPStatus.CREATED)
 
+        def _accept(self, job_id: str) -> None:
+            """POST /api/jobs/<id>/accept {"by": "...", "evidence": "..."} -> 201 (lifecycle spec).
+
+            The only act that makes a request `achieved`: it names the reader and the evidence
+            read, and it records the artifact's sha256 as the identity that was accepted.
+            """
+            try:
+                value = self._read_json()
+            except (ValueError, json.JSONDecodeError) as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            try:
+                stored = store.add_acceptance(job_id, str(value.get("by") or ""),
+                                              str(value.get("evidence") or ""))
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            except OSError:
+                return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
+            return self._json(stored, HTTPStatus.CREATED)
+
         def do_POST(self) -> None:
             if not self._host_ok() or not self._origin_ok():
                 return self._json({"error": "origin not allowed"}, HTTPStatus.FORBIDDEN)
@@ -744,6 +862,9 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
             flag_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/flag", path)
             if flag_match:
                 return self._flag(flag_match.group(1))
+            accept_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/accept", path)
+            if accept_match:
+                return self._accept(accept_match.group(1))
             if path != "/api/jobs":
                 return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             try:

@@ -241,6 +241,54 @@ class DashboardTest(unittest.TestCase):
             self.assertIn(b"successful renders", body.lower())
             self.assertIn(b"<html", body.lower())
 
+    def test_request_state_lifecycle(self):
+        """#1174 standard: generated is OPEN until a named acceptance makes it achieved; a user
+        flag reopens it to failed and keeps the acceptance in the record."""
+        job = self.store.create("tiny.glb", "a tiny chair", 4, 512, b"glb")
+        self.wait(job["id"])
+        _, view = self.json_request(f"/api/jobs/{job['id']}")
+        self.assertEqual(view["request"]["state"], "generated_unverified")
+        self.assertTrue(view["request"]["open"])
+        self.assertEqual(view["request"]["owner"], "requester")
+        # only a named acceptance (reader + evidence) makes it achieved
+        status, err = self.json_request(f"/api/jobs/{job['id']}/accept", "POST",
+                                        {"by": "", "evidence": "read the views"})
+        self.assertEqual(status, 400)
+        self.assertIn("reader", err["error"])
+        status, acc = self.json_request(f"/api/jobs/{job['id']}/accept", "POST",
+                                        {"by": "studi", "evidence": "read the 4 views and the grader record"},
+                                        origin=self.base)
+        self.assertEqual(status, 201)
+        self.assertEqual(acc["by"], "studi")
+        self.assertIsNotNone(acc["artifact_sha256"])
+        _, view = self.json_request(f"/api/jobs/{job['id']}")
+        self.assertEqual(view["request"]["state"], "achieved")
+        self.assertFalse(view["request"]["open"])
+        # a later user flag reopens the request and keeps the acceptance (and the measurements)
+        status, _ = self.json_request(f"/api/jobs/{job['id']}/flag", "POST",
+                                      {"whats_wrong": "the chair is upside down", "by": "evans"})
+        self.assertEqual(status, 201)
+        _, view = self.json_request(f"/api/jobs/{job['id']}")
+        self.assertEqual(view["request"]["state"], "failed")
+        self.assertTrue(view["request"]["open"])
+        self.assertIn("upside down", view["request"]["reason"])
+        self.assertIsNotNone(view["request"]["acceptance"])
+        self.assertEqual(view["status"], "succeeded")   # the pipeline record is untouched
+        self.assertEqual(view["exit_code"], 0)
+        _, listing = self.json_request("/api/open")
+        self.assertEqual([j["id"] for j in listing["open"]], [job["id"]])
+        # unknown job -> 404
+        status, _ = self.json_request("/api/jobs/000000000000/accept", "POST",
+                                      {"by": "x", "evidence": "y"})
+        self.assertEqual(status, 404)
+
+    def test_open_page_is_served(self):
+        """#1174: the Open work view exists (every open request listed with owner and next action)."""
+        for path in ("/open", "/open.html"):
+            status, body = self.request(path)
+            self.assertEqual(status, 200, path)
+            self.assertIn(b"open work", body.lower())
+
 
 
 if __name__ == "__main__":

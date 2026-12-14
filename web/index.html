@@ -34,6 +34,8 @@ button:disabled { opacity:.55; cursor:wait; }
 #peek canvas { display:block; width:100%; height:100%; }
 #peek::after { content:attr(data-state); position:absolute; left:8px; bottom:6px; font-size:11px; color:var(--muted); }
 .files { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; } .files a { font-size:13px; }
+  var(--line); } .req-line { font-size:13px; color:var(--muted); }
+.req-line.open { color:var(--warn); }
 .flag-line { border-left:3px solid var(--warn); padding:4px 10px; margin:8px 0; color:var(--warn); overflow-wrap:anywhere; }
 details.flag-box { margin-top:10px; } details.flag-box summary { cursor:pointer; color:var(--muted); font-size:13px; }
 details.flag-box form { display:grid; gap:8px; margin-top:8px; max-width:560px; } details.flag-box textarea { min-height:64px; }
@@ -49,7 +51,7 @@ code, pre { font-family:ui-monospace,SFMono-Regular,monospace; font-size:13px; }
 <main>
 <header>
   <div><h1>Dustbake</h1><p class="muted">The executive work surface: bake, inspect, download, and call the API.</p></div>
-  <nav><a href="/renders">successful renders ↗</a> · <a href="http://100.64.0.1:3005/lark/dustbake">source repository ↗</a></nav>
+  <nav><a href="/open">open work ↗</a> · <a href="/renders">successful renders ↗</a> · <a href="http://100.64.0.1:3005/lark/dustbake">source repository ↗</a></nav>
 </header>
 
 <div class="grid">
@@ -100,8 +102,11 @@ GET  /api/jobs/&lt;id&gt;/files
 GET  /api/jobs/&lt;id&gt;/files/&lt;name&gt;
 GET  /api/jobs/&lt;id&gt;/log
 POST /api/jobs/&lt;id&gt;/flag   { whats_wrong, by }
+POST /api/jobs/&lt;id&gt;/accept  { by, evidence }
 GET  /api/flags
-GET  /renders</pre>
+GET  /api/open
+GET  /renders
+GET  /open</pre>
   <p class="muted">A successful POST returns <code>202</code> with a job id. Poll the job until <code>succeeded</code> or <code>failed</code>, then list its files.</p>
 </section>
 </main>
@@ -357,6 +362,15 @@ function renderJob(job) {
                    : 'no correspondence check on this job')
     : (job.error || '');
   body.append(title, document.createTextNode(' '), status);
+  const req = job.request || null;
+  if (req) {
+    // THE REQUEST STAYS OPEN UNTIL INTENT IS ACHIEVED (#1174 standard). The state is derived
+    // by the service from status + flag + acceptance files; the row only prints it.
+    const reqLine = el('span', ` request: ${req.state} · ${req.open ? 'OPEN' : 'closed'}${req.next_action ? ' — next: ' + req.next_action : ''}`);
+    reqLine.className = `req-line${req.open ? ' open' : ''}`;
+    reqLine.title = `${req.reason || ''}\nowner: ${req.owner || '—'}\nupdated: ${req.updated_at || ''}`;
+    body.append(reqLine);
+  }
   body.append(el('p', job.description));
   const meta = el('p', `${job.views} views · atlas ${job.atlas} · created ${job.created_at}`);
   meta.className = 'muted';
@@ -404,6 +418,55 @@ function renderJob(job) {
   });
   flagDetails.append(flagForm);
   body.append(flagDetails);
+  // ACCEPTANCE IS AN ACT BY A NAMED READER, not a score (#1174). Offered beside the record;
+  // it names the reader and the evidence read, and records the artifact's sha256.
+  if (job.status === 'succeeded') {
+    const accepts = (job.request || {}).acceptance;
+    if (accepts) {
+      const line = el('p', `✔ accepted by ${accepts.by} — ${accepts.evidence} (${accepts.at})`);
+      line.className = 'flag-line';
+      line.style.borderLeftColor = 'var(--accent)';
+      line.style.color = 'var(--ink)';
+      body.append(line);
+    }
+    const accDetails = document.createElement('details');
+    accDetails.className = 'flag-box';
+    const accSummary = document.createElement('summary');
+    accSummary.textContent = accepts ? 'Accept again' : 'Accept this generation';
+    accDetails.append(accSummary);
+    const accForm = document.createElement('form');
+    const accBy = document.createElement('input');
+    accBy.type = 'text';
+    accBy.placeholder = 'Your name (the reader who accepts)';
+    accBy.maxLength = 80;
+    accBy.required = true;
+    const accEvidence = document.createElement('textarea');
+    accEvidence.placeholder = 'What you read (the evidence: views, numbers, grader record)…';
+    accEvidence.maxLength = 2000;
+    accEvidence.required = true;
+    accEvidence.style.minHeight = '54px';
+    const accButton = el('button', 'Record acceptance');
+    accButton.type = 'submit';
+    accForm.append(accBy, accEvidence, accButton);
+    accForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      accButton.disabled = true;
+      try {
+        await api(`/api/jobs/${job.id}/accept`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+          body: JSON.stringify({ by: accBy.value, evidence: accEvidence.value }),
+        });
+        await refresh();
+      } catch (error) {
+        accButton.disabled = false;
+        accEvidence.setCustomValidity(String(error.message || error));
+        accEvidence.reportValidity();
+      }
+    });
+    accDetails.append(accForm);
+    body.append(accDetails);
+  }
   if (job.error) body.append(el('p', job.error));
   if (job.files && job.files.length) {
     const files = el('div', ''); files.className = 'files';
@@ -432,7 +495,7 @@ async function refresh() {
     // every row each time destroys the node under the pointer — which takes the hover preview
     // with it, and, worse, makes a row's identity a moving target: a click can land on the row
     // that replaced the one that was there. Compared on the fields the row actually renders.
-    const signature = result.jobs.map((job) => [job.id, job.status, job.error || '', (job.files || []).join(','), job.flag ? (job.flag.at + '#' + (job.flag.count || '')) : ''].join('|')).join(';');
+    const signature = result.jobs.map((job) => [job.id, job.status, job.error || '', (job.files || []).join(','), job.flag ? (job.flag.at + '#' + (job.flag.count || '')) : '', job.request ? (job.request.state + '#' + (job.request.updated_at || '') + '#' + (job.request.acceptance ? job.request.acceptance.at : '')) : ''].join('|')).join(';');
     if (signature === lastSignature) return;
     const rebuilt = lastSignature !== '';
     lastSignature = signature;

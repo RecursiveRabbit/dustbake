@@ -69,10 +69,20 @@ if [ -d "$RUN/blender" ] && [ -d "$RUN/pipeline" ]; then
   for f in "$RUN"/blender/prep.py "$RUN"/blender/finish.py; do
     [ -f "$f" ] && cp -f "$f" "$RUN/pipeline/$(basename "$f")" || true
   done
+  for f in "$RUN"/blender/build_layers.py "$RUN"/blender/moss_one.py "$RUN"/blender/make_gif.py; do
+    [ -f "$f" ] && cp -f "$f" "$RUN/tools/$(basename "$f")" || true
+  done
+fi
+# The service runs runner/dustbake, which nothing rebuilt: Rust fixes (run --bin, retry
+# loop, select) sat in git while the deployed binary stayed old. Rebuild when src moves.
+BIN_CHANGED=$(git diff --name-only "$OLD" "$NEW" -- src Cargo.toml | head -1)
+if [ -n "$BIN_CHANGED" ] && command -v cargo >/dev/null 2>&1; then
+  echo "building: $BIN_CHANGED changed"
+  ( cd "$RUN" && cargo build --release -q ) && cp -f "$RUN/target/release/dustbake" "$RUN/../runner/dustbake" && RESTARTED=yes
 fi
 CHANGED=$(git diff --name-only "$OLD" "$NEW" -- 'web/*.py' | head -1)
 
-if [ -n "$CHANGED" ]; then
+if [ -n "$CHANGED" ] || [ "${RESTARTED:-no}" = "yes" ]; then
   sudo -n systemctl restart dustbake-api
   RESTARTED=yes
 else

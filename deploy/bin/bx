@@ -1,0 +1,10 @@
+#!/bin/sh
+# bx shim (dova, 2026-12-13). The dustbake CLI calls `bx -c CODE` to run bpy code in
+# Lark's live Blender bridge. The API runner needs the SAME code run headless and in a
+# sexton-owned process: this runs it under the same bpy (4.5.9 LTS) venv. Only -c exists.
+if [ "$1" = "-c" ]; then
+  shift
+  exec /home/sexton/blender/venv/bin/python -c "$1"
+fi
+echo "bx shim: only -c CODE is supported" >&2
+exit 2

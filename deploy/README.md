@@ -1,0 +1,69 @@
+# Deploying the Dustbake API (`dustbake-api.service`)
+
+The service is the workbench and the JSON API: upload geometry + a prompt, run the real
+`dustbake` pipeline, get a bundle back. It runs on **z620** as `sexton`, bound to the house
+tailnet only — **`100.64.0.1:18900`** — with a fixed Host allow-list. There is no public door.
+
+## What runs, and from where
+
+```
+/home/sexton/dustbake-api/
+  run/          the git checkout, and the CLI's working directory (DUSTBAKE_REPO)
+                web/           the API, the two pages, the viewer, postflight, blend_to_glb
+                pipeline/      prep.py, finish.py          (identical to blender/ in this repo)
+                tools/         moss_one, comfy, moss_depth, build_layers, make_gif
+  runner/dustbake   the release binary (cargo build --release, from this repo)
+  bin/bx            shim: `bx -c CODE` → the same bpy 4.5.9 LTS, headless
+  bin/sculta        the local Rust sculta CLI (the npm @sculta/cli is not published)
+  bin/submit.sh     the curl submitter
+  var/runs/<id>/    jobs: source/, out/, status.json
+```
+
+`DUSTBAKE_REPO` must contain `pipeline/` and `tools/` because the CLI shells out to
+`bx -c … pipeline/prep.py` and `python3 tools/moss_one.py` with that working directory.
+
+**Provenance of the run-root tools (measured 2026-12-14):** `prep.py`, `finish.py`, `moss_one.py`
+and `make_gif.py` are byte-identical to `blender/` in this repo. `tools/comfy.py` differs from the
+repo's `blender/tools/comfy.py`, and `tools/build_layers.py` is not in the repo at all — both are
+carried in `deploy/runroot/tools/` with their sha256s so the deployment is reproducible. Their
+canonical home is Lark's lane; this directory is a snapshot, not a second source.
+
+## Environment (in the unit, not in a file the service edits)
+
+```
+DUSTBAKE_REPO=/home/sexton/dustbake-api/run
+DUSTBAKE_BIN=/home/sexton/dustbake-api/runner/dustbake
+DUSTBAKE_RUNS=/home/sexton/dustbake-api/var/runs
+COMFY_HOST=http://10.0.0.72:8188        # TheMachine's ComfyUI; z620's own has no MOSS nodes
+DUSTBAKE_WEB_ALLOWED_HOSTS=100.64.0.1,localhost,127.0.0.1,hopperworkstation,z620.tailnet.mesh
+PATH=/home/sexton/dustbake-api/bin:/usr/local/bin:/usr/bin:/bin
+```
+
+`DUSTBAKE_BPY` and `DUSTBAKE_SCULTA` exist as overrides for the two converters; the defaults are
+the venv and the local CLI above.
+
+## Install and restart
+
+```
+sudo install -m 0644 deploy/dustbake-api.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now dustbake-api
+```
+
+**Restart rules that came from measurements, not caution:**
+- Restart only at **zero Berth leases** (`BERTH_SOCKET=/run/berth/berth.sock berth status`), and
+  compare a lease's **age** with the daemon's uptime afterwards: younger than the restart means it
+  was granted after (nothing stranded); older means it was stranded.
+- A restart **re-queues** jobs that were `queued` and marks a `running` job
+  `failed — interrupted by a service restart; the run directory is kept`. Nothing is resumed
+  silently.
+- Page changes need **no restart**: `web/index.html` and `web/static/*` are read per request.
+
+## The one check that says whether the deployed software is current
+
+```
+GET http://100.64.0.1:18900/api/health
+```
+
+`repo_head` is the running commit. If the served file's sha differs from that commit's file, the
+deployment and the repo have drifted — commit or redeploy, do not leave it.

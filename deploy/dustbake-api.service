@@ -1,0 +1,21 @@
+[Unit]
+Description=Dustbake API — geometry + prompt to a baked, game-ready GLB (backend: dova)
+After=network-online.target
+
+[Service]
+Type=simple
+User=sexton
+Group=sexton
+Environment=DUSTBAKE_REPO=/home/sexton/dustbake-api/run
+Environment=DUSTBAKE_BIN=/home/sexton/dustbake-api/runner/dustbake
+Environment=DUSTBAKE_RUNS=/home/sexton/dustbake-api/var/runs
+Environment=COMFY_HOST=http://10.0.0.72:8188
+Environment=DUSTBAKE_WEB_ALLOWED_HOSTS=100.64.0.1,localhost,127.0.0.1,hopperworkstation,z620.tailnet.mesh
+Environment=PATH=/home/sexton/dustbake-api/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 /home/sexton/dustbake-api/run/web/dustbake_dashboard.py --host 100.64.0.1 --port 18900
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

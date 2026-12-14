@@ -53,3 +53,75 @@ refusals, unknown jobs/files, and bad views/empty models.
 compiled binary in Lark's persistent workspace, while job outputs go to Sexton's own runs
 directory, not to Lark's workspace. Caddy should expose the service only through the named,
 authenticated door; the service itself stays on loopback.
+
+## This deployment (dova, 2026-12-13)
+
+The service runs on z620 as `dustbake-api.service` (systemd, `User=sexton`), bound to the
+house tailnet only: **`http://100.64.0.1:18900/`**. `DUSTBAKE_WEB_ALLOWED_HOSTS` is an
+explicit list (`100.64.0.1,localhost,127.0.0.1,hopperworkstation,z620.tailnet.mesh`); the
+unit binds the tailnet address, so there is no public door and no LAN exposure.
+
+### Accepted inputs
+
+| format | what happens |
+|---|---|
+| `.glb` | passed straight to `dustbake run` (the interchange path) |
+| `.sculta` | compiled first with the real local CLI: `sculta eval --scene --out model.glb <file>` (the `@sculta/cli` npm package is not published — npm 404 — the Rust CLI at `tools/sculta` v0.4.6 is the engine) |
+| `.blend` | converted first with a real headless Blender import/export: `bpy.ops.wm.open_mainfile` → `export_scene.gltf` (`web/blend_to_glb.py`, bpy 4.5.9 LTS) |
+
+Every job keeps the file exactly as submitted under `source/`, and the conversion, when there
+is one, is written into `out/run.log` before the pipeline starts.
+
+### Generator preflight
+
+The generator that actually runs today is **MOSS through ComfyUI**, and only TheMachine's
+ComfyUI has the MOSS nodes: **`COMFY_HOST=http://10.0.0.72:8188`**. (z620's own 8188 refuses
+`TextEncodeMOSSImageEdit`.) `POST /api/jobs` is refused, naming the missing node, if the
+generator is unreachable or the required nodes are absent; `GET /api/health` carries the same
+check under `generator`. A missing generator is a refusal to start, never a job that fails
+minutes later.
+
+The Qwen-Image 2.1 path in `generators/` is wired but not installed (Taiga #1094). If it is
+enabled, its **research/non-commercial licence** boundary applies and must be stated on any
+result produced with it. The MOSS path in use carries its own model terms (the MOSS base and
+the feverdream LoRA are the installed weights); those terms travel with the model and are the
+operator's to state per product.
+
+### The bundle
+
+`GET /api/jobs/<id>/bundle.zip` returns one archive: `out/` (final `model_textured.glb`,
+`atlas.png`, `depth.png`, `moss.png`, `cams.json`, `run.json`, per-view stills, `spin.gif`,
+atlas diagnostics, `run.log`), `status.json`, and `source/` as submitted. Individual files
+remain available under `/api/jobs/<id>/files`.
+
+### Contract, errors, limits
+
+- One worker; a job is `queued → running → succeeded|failed`. `views` ∈ {4,8,16};
+  `atlas` ∈ {512,1024,2048}; model ≤ 32 MiB; description 1–1000 chars; JSON body, `X-Requested-With: XMLHttpRequest`.
+- Real runs have a 30-minute ceiling and their own process group.
+- **Restart behaviour:** jobs live on disk. On restart, `queued` jobs are re-queued; a job that
+  was `running` is marked `failed` with `interrupted by a service restart; the run directory is
+  kept` (its process group is terminated first). Job records and outputs survive.
+
+### Examples
+
+```sh
+HOST=http://100.64.0.1:18900
+
+# Sculta
+b64=$(base64 -w0 knob.sculta)
+curl -s -X POST "$HOST/api/jobs" -H 'Content-Type: application/json' \
+  -H 'X-Requested-With: XMLHttpRequest' \
+  -d "{\"filename\":\"knob.sculta\",\"description\":\"a machined brass control knob\",\"views\":8,\"atlas\":512,\"data_b64\":\"$b64\"}"
+
+# Blend
+b64=$(base64 -w0 ship_box.blend)
+curl -s -X POST "$HOST/api/jobs" -H 'Content-Type: application/json' \
+  -H 'X-Requested-With: XMLHttpRequest' \
+  -d "{\"filename\":\"ship_box.blend\",\"description\":\"a battered cargo hauler, warm ochre panels\",\"views\":8,\"atlas\":512,\"data_b64\":\"$b64\"}"
+
+# Poll, then take the bundle and one file
+curl -s "$HOST/api/jobs/<id>"
+curl -s -o bundle.zip "$HOST/api/jobs/<id>/bundle.zip"
+curl -s -o final.glb  "$HOST/api/jobs/<id>/files/model_textured.glb"
+```

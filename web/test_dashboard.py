@@ -92,7 +92,7 @@ class DashboardTest(unittest.TestCase):
             "data_b64": "Z2xi",
         })
         self.assertEqual(status, 400)
-        self.assertIn("Only .glb or .sculta", error["error"])
+        self.assertIn("Only .glb, .sculta or .blend", error["error"])
         status, _ = self.json_request("/api/jobs", "POST", {
             "filename": "tiny.glb", "description": "x", "views": 4, "atlas": 512, "data_b64": "Z2xi",
         }, origin="https://attacker.invalid")

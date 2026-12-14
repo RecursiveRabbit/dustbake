@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import io
+import zipfile
 import binascii
 import json
 import mimetypes
@@ -31,15 +33,23 @@ from zoneinfo import ZoneInfo
 REPO = Path(os.environ.get("DUSTBAKE_REPO", Path(__file__).resolve().parents[1])).resolve()
 DUSTBAKE_BIN = os.environ.get("DUSTBAKE_BIN", str(REPO / "target" / "release" / "dustbake"))
 COMFY_HOST = os.environ.get("COMFY_HOST", "")
+# The generator is MOSS through ComfyUI; these nodes must exist BEFORE a job is accepted.
+MOSS_REQUIRED_NODES = ("TextEncodeMOSSImageEdit",)
+MOSS_PREFLIGHT_TTL = 60.0
+BLEND_PY = os.environ.get("DUSTBAKE_BPY", "/home/sexton/blender/venv/bin/python")
+SCULTA_BIN = os.environ.get("DUSTBAKE_SCULTA", "/home/sexton/dustbake-api/bin/sculta")
 MAX_JSON = 70 * 1024 * 1024
 MAX_MODEL = 32 * 1024 * 1024
-ALLOWED_SUFFIXES = {".glb", ".sculta"}
+ALLOWED_SUFFIXES = {".glb", ".sculta", ".blend"}
 SAFE_INPUT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
 SAFE_JOB_ID = re.compile(r"^[0-9a-f]{12}$")
 OUTPUT_NAMES = {
     "atlas.png", "depth.png", "moss.png", "model_textured.glb", "spin.gif",
-    "run.log", "status.json", "cams.json", "groups.json", "model_uv.glb",
-    "hero_paint.png", "three_quarter_paint.png", "fill_paint.png", "bench.json",
+    "run.log", "status.json", "cams.json", "groups.json", "model_uv.glb", "model.glb",
+    "run.json", "atlas_counts.png", "atlas_coverage.png", "atlas_fallback.png",
+    "atlas_observability.png", "view_045.png", "view_135.png", "view_225.png",
+    "view_315.png", "hero_paint.png", "three_quarter_paint.png", "fill_paint.png",
+    "bench.json", "layers.ora",
 }
 PNG_1PX = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PzWvWQAAAABJRU5ErkJggg=="
@@ -48,6 +58,35 @@ PNG_1PX = base64.b64decode(
 
 def now() -> str:
     return datetime.now(ZoneInfo("America/Detroit")).isoformat(timespec="seconds")
+
+
+_preflight = {"at": 0.0, "ok": False, "detail": "not checked yet"}
+
+
+def moss_preflight(force: bool = False) -> tuple[bool, str]:
+    """The generator's required nodes must be present before a job is accepted.
+
+    A missing node is a refusal to start, never a queued job that fails minutes later.
+    """
+    if not COMFY_HOST:
+        return False, "COMFY_HOST is not set: no generator is configured"
+    now_s = time.time()
+    if not force and now_s - _preflight["at"] < MOSS_PREFLIGHT_TTL:
+        return _preflight["ok"], _preflight["detail"]
+    import urllib.request
+    url = COMFY_HOST.rstrip("/") + "/object_info"
+    try:
+        with urllib.request.urlopen(url, timeout=8) as response:
+            info = json.load(response)
+    except Exception as exc:
+        ok, detail = False, "generator unreachable at %s: %s: %s" % (COMFY_HOST, type(exc).__name__, exc)
+    else:
+        missing = [name for name in MOSS_REQUIRED_NODES if name not in info]
+        ok = not missing
+        detail = ("generator nodes present: " + ", ".join(MOSS_REQUIRED_NODES)) if ok else \
+                 ("generator is missing required nodes: " + ", ".join(missing))
+    _preflight.update(at=now_s, ok=ok, detail=detail)
+    return ok, detail
 
 
 def atomic_json(path: Path, value: dict) -> None:
@@ -71,13 +110,36 @@ class JobStore:
         self._queue: queue.Queue[str] = queue.Queue()
         self._worker = threading.Thread(target=self._drain, name="dustbake-worker", daemon=True)
         self._worker.start()
+        self._resume()
+
+    def _resume(self) -> None:
+        """Jobs live on disk: a restart must not orphan queued work or lie about a run it killed."""
+        for path in sorted(self.root.glob("*/status.json")):
+            try:
+                with path.open(encoding="utf-8") as handle:
+                    job = json.load(handle)
+            except (OSError, json.JSONDecodeError):
+                continue
+            if job.get("status") == "queued":
+                self._queue.put(job["id"])
+            elif job.get("status") == "running":
+                pid = job.get("pid")
+                if isinstance(pid, int) and pid > 0:
+                    try:
+                        os.killpg(pid, signal.SIGTERM)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                job.update(status="failed",
+                           error="interrupted by a service restart; the run directory is kept",
+                           finished_at=now())
+                atomic_json(path, job)
 
     def create(self, filename: str, description: str, views: int, atlas: int, payload: bytes) -> dict:
         if not SAFE_INPUT_NAME.fullmatch(filename or ""):
             raise ValueError("Use a simple filename with letters, digits, dot, underscore or dash")
         suffix = Path(filename).suffix.lower()
         if suffix not in ALLOWED_SUFFIXES:
-            raise ValueError("Only .glb or .sculta models are accepted")
+            raise ValueError("Only .glb, .sculta or .blend models are accepted")
         if not payload:
             raise ValueError("The uploaded model is empty")
         if len(payload) > MAX_MODEL:
@@ -89,6 +151,10 @@ class JobStore:
             raise ValueError("Views must be 4, 8 or 16")
         if atlas not in (512, 1024, 2048):
             raise ValueError("Atlas must be 512, 1024 or 2048")
+        if not self.mock:
+            ok, detail = moss_preflight()
+            if not ok:
+                raise ValueError("Generator unavailable: " + detail)
 
         job_id = uuid.uuid4().hex[:12]
         job_dir = self.root / job_id
@@ -162,6 +228,24 @@ class JobStore:
     def log_path(self, job_id: str) -> Path | None:
         return self.file_path(job_id, "run.log")
 
+    def bundle_bytes(self, job_id: str) -> bytes:
+        """The downloadable bundle: outputs, the manifest, and the source as submitted."""
+        self._read(job_id)
+        job_dir = self.root / job_id
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+            for path in sorted((job_dir / "out").iterdir()):
+                if path.is_file() and path.name in OUTPUT_NAMES:
+                    archive.write(path, arcname="out/" + path.name)
+            status = job_dir / "status.json"
+            if status.is_file():
+                archive.write(status, arcname="status.json")
+            source_dir = job_dir / "source"
+            if source_dir.is_dir():
+                for path in sorted(source_dir.iterdir()):
+                    archive.write(path, arcname="source/" + path.name)
+        return buf.getvalue()
+
     def _drain(self) -> None:
         while True:
             job_id = self._queue.get()
@@ -194,17 +278,48 @@ class JobStore:
         job_dir = self.root / job["id"]
         source = next((job_dir / "source").iterdir())
         out = job_dir / "out"
-        command = [
-            DUSTBAKE_BIN, "run", str(source), "--desc", job["description"],
-            "--out", str(out), "--views", str(job["views"]), "--atlas", str(job["atlas"]),
-        ]
-        if COMFY_HOST:
-            command += ["--comfy", COMFY_HOST]
+        model = source
         with (out / "run.log").open("w", encoding="utf-8") as log:
+            if source.suffix.lower() == ".sculta":
+                model = job_dir / "model.glb"
+                log.write("sculta: compiling %s -> %s with %s eval --scene\n"
+                          % (source.name, model.name, SCULTA_BIN))
+                log.flush()
+                conv = subprocess.run(
+                    [SCULTA_BIN, "eval", "--scene", "--out", str(model), str(source)],
+                    stdout=log, stderr=subprocess.STDOUT, text=True, timeout=600,
+                )
+                if conv.returncode != 0 or not model.is_file():
+                    log.write("sculta: compile failed (exit %s)\n" % conv.returncode)
+                    log.flush()
+                    return conv.returncode or 6
+            if source.suffix.lower() == ".blend":
+                model = job_dir / "model.glb"
+                converter = REPO / "web" / "blend_to_glb.py"
+                log.write("blend: converting %s -> %s with bpy (%s, headless)\n"
+                          % (source.name, model.name, BLEND_PY))
+                log.flush()
+                conv = subprocess.run(
+                    [BLEND_PY, str(converter), str(source), str(model)],
+                    stdout=log, stderr=subprocess.STDOUT, text=True, timeout=600,
+                )
+                if conv.returncode != 0 or not model.is_file():
+                    log.write("blend: conversion failed (exit %s)\n" % conv.returncode)
+                    log.flush()
+                    return conv.returncode or 4
+            # `dustbake run` takes OUT as a positional: run <model> --desc <d> <out>.
+            # The repo README says --out and the binary refuses it (measured 2026-12-13).
+            command = [
+                DUSTBAKE_BIN, "run", str(model), "--desc", job["description"],
+                str(out), "--views", str(job["views"]), "--atlas", str(job["atlas"]),
+            ]
+            if COMFY_HOST:
+                command += ["--comfy", COMFY_HOST]
             process = subprocess.Popen(
                 command, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, start_new_session=True,
             )
+            self._update(job["id"], pid=process.pid)
             try:
                 assert process.stdout is not None
                 for line in process.stdout:
@@ -289,9 +404,11 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
                 jobs = store.list()
                 counts = {state: sum(job["status"] == state for job in jobs)
                           for state in ("queued", "running", "succeeded", "failed")}
+                gen_ok, gen_detail = (True, "mock") if store.mock else moss_preflight()
                 return self._json({
                     "service": "dustbake-dashboard", "time": now(), "mock": store.mock,
                     "repo": str(REPO), "repo_head": repo_head(), "binary_present": os.path.isfile(DUSTBAKE_BIN),
+                    "generator": {"host": COMFY_HOST, "moss_nodes_ok": gen_ok, "detail": gen_detail},
                     "jobs": counts, "worker_alive": store._worker.is_alive(),
                 })
             if path == "/api/info":
@@ -306,6 +423,20 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
                 })
             if path == "/api/jobs":
                 return self._json({"jobs": store.list()})
+            bundle_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/bundle\.zip", path)
+            if bundle_match:
+                try:
+                    body = store.bundle_bytes(bundle_match.group(1))
+                except (OSError, ValueError):
+                    return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
+                self.send_response(HTTPStatus.OK)
+                self._headers("application/zip")
+                self.send_header("Content-Disposition",
+                                 f'attachment; filename="dustbake-{bundle_match.group(1)}.zip"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return None
             match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})(?:/(files)(?:/([^/]+))?|/(log))?", path)
             if match:
                 job_id, files_route, name, log_route = match.groups()

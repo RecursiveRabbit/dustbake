@@ -55,6 +55,20 @@ class DashboardTest(unittest.TestCase):
             time.sleep(0.03)
         self.fail("job did not finish")
 
+    def test_origin_with_port_is_same_origin(self):
+        """A browser Origin carries the port; refusing it was the NetworkError (#1158).
+
+        The Origin is compared with the request's own Host header, which carries the same port,
+        so a page served from this service can post to it; a foreign origin is still refused.
+        """
+        body = {"filename": "page.glb", "description": "origin check", "views": 4,
+                "atlas": 512, "data_b64": base64.b64encode(b"glb").decode()}
+        status, _ = self.json_request("/api/jobs", "POST", body, origin=self.base)
+        self.assertEqual(status, 202, "a same-origin POST from a browser was refused")
+        status, payload = self.json_request("/api/jobs", "POST", body, origin="http://evil.example:18900")
+        self.assertEqual(status, 403)
+        self.assertEqual(payload.get("error"), "origin not allowed")
+
     def test_mock_job_and_safe_download(self):
         job = self.store.create("tiny.glb", "a tiny chair", 4, 512, b"glb")
         result = self.wait(job["id"])
@@ -75,7 +89,7 @@ class DashboardTest(unittest.TestCase):
         status, job = self.json_request("/api/jobs", "POST", {
             "filename": "tiny.glb", "description": "worn red leather", "views": 4, "atlas": 512,
             "data_b64": payload,
-        }, origin="http://localhost")
+        }, origin=f"http://localhost:{self.server.server_port}")
         self.assertEqual(status, 202)
         result = self.wait(job["id"])
         _, listing = self.json_request("/api/jobs")

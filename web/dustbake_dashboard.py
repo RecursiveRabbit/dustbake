@@ -462,10 +462,31 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
             return not allowed_hosts or host in allowed_hosts
 
         def _origin_ok(self) -> bool:
-            origin = self.headers.get("Origin")
+            """The Origin must be one of the allowed hosts AND use this service's own port.
+
+            A browser Origin always carries the port when it is non-default, so comparing it to a
+            bare host refused every browser POST through the tailnet door — Firefox reports that
+            403 as "NetworkError when attempting to fetch resource" (#1158). Comparing hostnames
+            would allow any service on the same host to post; comparing ports too keeps it to
+            same-origin (same host family, same service port).
+            """
+            origin = (self.headers.get("Origin") or "").strip()
             if not origin:
                 return True
-            return any(origin.lower() in (f"http://{host}", f"https://{host}") for host in allowed_hosts)
+            host_header = self.headers.get("Host") or ""
+            if not host_header:
+                return False
+            request_host, _, request_port = host_header.partition(":")
+            try:
+                parts = urlsplit(origin)
+                origin_port = parts.port or (443 if parts.scheme == "https" else 80)
+            except ValueError:
+                return False
+            if (parts.hostname or "").lower() not in allowed_hosts:
+                return False
+            if request_port.isdigit():
+                return origin_port == int(request_port)
+            return origin_port == (443 if parts.scheme == "https" else 80)
 
         def _read_json(self) -> dict:
             if self.headers.get("Content-Type", "").split(";", 1)[0].lower() != "application/json":

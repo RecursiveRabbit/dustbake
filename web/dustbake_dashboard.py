@@ -91,6 +91,14 @@ def load_readers(path: Path | None = None) -> dict[str, str]:
             if isinstance(token, str) and token:
                 out[token] = str(name)
     return out
+
+
+class ClaimTaken(Exception):
+    """The job already has a requester; a claim on it is refused."""
+
+    def __init__(self, owner: str):
+        super().__init__(owner)
+        self.owner = owner
 OUTPUT_NAMES = {
     "atlas.png", "depth.png", "moss.png", "model_textured.glb", "spin.gif",
     "run.log", "status.json", "cams.json", "groups.json", "model_uv.glb", "model.glb",
@@ -393,6 +401,53 @@ class JobStore:
         atomic_json(self.delegates_path(job_id), {"job": job_id, "delegates": entries})
         return {"job": job_id, **entry, "already": False}
 
+    # --- claim: an authenticated reader claims an unowned job (#1176) -----------------------
+    # The 24 jobs that predate the bearer-token door have `requested_by: null`. A claim records
+    # who the requester is (reader + time, append-only `claim.json`); it is NOT an acceptance
+    # and does not move the derived request state. Once claimed, the normal delegate rules
+    # apply: only the requester may add a delegate, a delegate may accept.
+
+    def claim_path(self, job_id: str) -> Path:
+        if not SAFE_JOB_ID.fullmatch(job_id):
+            raise ValueError("Bad job id")
+        return self.root / job_id / "claim.json"
+
+    def read_claims(self, job_id: str) -> list[dict]:
+        try:
+            with self.claim_path(job_id).open(encoding="utf-8") as handle:
+                value = json.load(handle)
+            return list(value.get("claims") or []) if isinstance(value, dict) else []
+        except (OSError, ValueError, json.JSONDecodeError):
+            return []
+
+    def requester_of(self, job_id: str, job: dict | None = None) -> str | None:
+        """The requester: `requested_by` from the job, else the latest claim by a reader."""
+        if job is None:
+            try:
+                job = self._read(job_id)
+            except (OSError, ValueError, json.JSONDecodeError):
+                job = {}
+        if job.get("requested_by"):
+            return str(job["requested_by"])
+        claims = self.read_claims(job_id)
+        for entry in reversed(claims):
+            if isinstance(entry, dict) and entry.get("reader"):
+                return str(entry["reader"])
+        return None
+
+    def add_claim(self, job_id: str, reader: str) -> dict:
+        job = self._read(job_id)
+        who = (reader or "").strip()[:80]
+        if not who:
+            raise ValueError("a claim names a reader; identity comes from the token")
+        existing = self.requester_of(job_id, job)
+        if existing:
+            raise ClaimTaken(existing)
+        entry = {"at": now_us(), "reader": who}
+        claims = self.read_claims(job_id) + [entry]
+        atomic_json(self.claim_path(job_id), {"job": job_id, "claims": claims})
+        return {"job": job_id, **entry, "count": len(claims)}
+
     def _request_state(self, job: dict) -> dict:
         """The lifecycle state of the REQUEST, derived from status + flag + acceptance files."""
         job_id = job.get("id", "")
@@ -404,6 +459,7 @@ class JobStore:
         last_flag = flags[-1] if flags else None
         last_accept = accepts[-1] if accepts else None
         status = job.get("status")
+        requester = self.requester_of(job_id, job)
         updated = max([str(x) for x in (job.get("finished_at"), job.get("started_at"), job.get("created_at")) if x]
                       + ([last_flag.get("at")] if last_flag and last_flag.get("at") else [])
                       + ([last_accept.get("at")] if last_accept and last_accept.get("at") else [])
@@ -432,13 +488,13 @@ class JobStore:
             else:
                 state, is_open = "generated_unverified", True
                 reason = "generated; no acceptance read yet"
-                owner, next_action = "requester", "read the artifact and accept or flag it"
+                owner, next_action = requester or "requester", "read the artifact and accept or flag it"
         else:
             state, is_open, reason, owner, next_action = (
                 str(status), True, "state %r has no lifecycle mapping" % status, "desk", "inspect")
         return {"state": state, "open": is_open, "reason": reason, "owner": owner,
                 "next_action": next_action, "updated_at": updated, "acceptance": last_accept,
-                "flag_count": len(flags)}
+                "requester": requester, "flag_count": len(flags)}
 
     def _decorate(self, job: dict) -> dict:
         """Attach the last flag and the derived request state. Separate fields, never merged in."""
@@ -446,6 +502,9 @@ class JobStore:
         flags = (record or {}).get("flags") or []
         job["flag"] = dict(flags[-1], count=len(flags)) if flags else None
         job["request"] = self._request_state(job)
+        # the effective requester (requested_by or an authenticated claim) is visible on the row
+        job.setdefault("requested_by", None)
+        job["requester"] = self.requester_of(job.get("id", ""), job)
         return job
 
     def list(self) -> list[dict]:
@@ -799,6 +858,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                             "POST /api/jobs/<id>/flag {\"whats_wrong\": \"...\", \"by\": \"...\"}",
                             "POST /api/jobs/<id>/accept {\"evidence\": \"...\"} + Authorization: Bearer <reader token>",
                             "POST /api/jobs/<id>/delegate {\"delegate\": \"<reader>\"} + requester token",
+                            "POST /api/jobs/<id>/claim + reader token (claim an unowned job)",
                             "GET /api/flags", "GET /api/open", "GET /renders", "GET /open",
                             "GET /api/jobs/<id>/failure", "POST /repair {\"job\": \"<run id>\"}",
                             "GET /api/jobs/<id>", "GET /api/jobs/<id>/files", "GET /api/jobs/<id>/files/<name>",
@@ -968,7 +1028,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 job = store._read(job_id)
             except (OSError, ValueError):
                 return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
-            requester = job.get("requested_by")
+            requester = store.requester_of(job_id, job)
             if not requester:
                 return self._json({"error": "this job records no requester (requested_by is null); "
                                             "acceptance cannot be attributed - only the requester or a delegate may accept"},
@@ -1003,7 +1063,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 job = store._read(job_id)
             except (OSError, ValueError):
                 return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
-            requester = job.get("requested_by")
+            requester = store.requester_of(job_id, job)
             if reader != requester:
                 return self._json({"error": "only the requester (%r) may add a delegate; reader %r is not it"
                                             % (requester, reader)}, HTTPStatus.FORBIDDEN)
@@ -1014,6 +1074,33 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                                             % (delegate, ", ".join(sorted(known)) or "none")},
                                   HTTPStatus.BAD_REQUEST)
             stored = store.add_delegate(job_id, delegate, reader)
+            return self._json(stored, HTTPStatus.CREATED)
+
+        def _claim(self, job_id: str) -> None:
+            """POST /api/jobs/<id>/claim -> 201: an authenticated reader claims an unowned job (#1176).
+
+            A claim records who the requester is (reader + time, append-only `claim.json`). It is
+            NOT an acceptance and does not change the derived request state; once claimed, the
+            normal delegate rules apply. An already-owned job refuses with 409 naming the owner.
+            """
+            reader = self._reader()
+            if reader is None:
+                return self._json({"error": "claim requires an authenticated reader: send Authorization: Bearer <token>"},
+                                  HTTPStatus.UNAUTHORIZED)
+            if (self.headers.get("X-Requested-With") or "") != "XMLHttpRequest":
+                return self._json({"error": "POST requires X-Requested-With: XMLHttpRequest"}, HTTPStatus.BAD_REQUEST)
+            length = int(self.headers.get("Content-Length") or 0)
+            if 0 < length <= MAX_JSON:
+                self.rfile.read(length)   # body is optional and unused for a claim; drain it
+            try:
+                stored = store.add_claim(job_id, reader)
+            except ClaimTaken as exc:
+                return self._json({"error": "this job already has a requester (%r); claim refused" % exc.owner},
+                                  HTTPStatus.CONFLICT)
+            except ValueError:
+                return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
+            except OSError:
+                return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
             return self._json(stored, HTTPStatus.CREATED)
 
         def do_POST(self) -> None:
@@ -1033,6 +1120,9 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
             delegate_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/delegate", path)
             if delegate_match:
                 return self._delegate(delegate_match.group(1))
+            claim_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/claim", path)
+            if claim_match:
+                return self._claim(claim_match.group(1))
             if path != "/api/jobs":
                 return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             try:

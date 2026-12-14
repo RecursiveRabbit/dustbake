@@ -269,7 +269,7 @@ class DashboardTest(unittest.TestCase):
         _, view = self.json_request(f"/api/jobs/{jid}")
         self.assertEqual(view["request"]["state"], "generated_unverified")
         self.assertTrue(view["request"]["open"])
-        self.assertEqual(view["request"]["owner"], "requester")
+        self.assertEqual(view["request"]["owner"], "dova")   # the requester, by token
         status, acc = self.json_request(f"/api/jobs/{jid}/accept", "POST",
                                         {"evidence": "read the 4 views and the grader record"},
                                         origin=self.base, headers=self.auth("dova"))
@@ -368,6 +368,79 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(view["request"]["state"], "generated_unverified")
         status, _ = self.json_request(f"/api/jobs/{job['id']}/flag", "POST", {"whats_wrong": "wrong"})
         self.assertEqual(status, 201)
+
+    def test_claim_an_unowned_job_then_accept(self):
+        """#1176: an authenticated reader claims an unowned (requested_by null) job; a claim is
+        not an acceptance, and normal delegate rules apply afterwards."""
+        job = self.store.create("tiny.glb", "an unowned chair", 4, 512, b"glb")
+        self.wait(job["id"])
+        jid = job["id"]
+        self.assertIsNone(job.get("requested_by"))
+        # no token -> 401, nothing recorded
+        status, _ = self.json_request(f"/api/jobs/{jid}/claim", "POST", {})
+        self.assertEqual(status, 401)
+        status, claim = self.json_request(f"/api/jobs/{jid}/claim", "POST", {},
+                                          headers=self.auth("dova"))
+        self.assertEqual(status, 201)
+        self.assertEqual(claim["reader"], "dova")
+        _, view = self.json_request(f"/api/jobs/{jid}")
+        self.assertEqual(view["request"]["requester"], "dova")
+        self.assertEqual(view["request"]["state"], "generated_unverified")   # a claim is not an acceptance
+        self.assertTrue(view["request"]["open"])
+        # a second claim is refused with 409, naming the owner
+        status, err = self.json_request(f"/api/jobs/{jid}/claim", "POST", {},
+                                        headers=self.auth("studi"))
+        self.assertEqual(status, 409)
+        self.assertIn("dova", err["error"])
+        # after the claim the normal delegate rules apply: a non-requester cannot accept
+        status, _ = self.json_request(f"/api/jobs/{jid}/accept", "POST", {"evidence": "x"},
+                                      headers=self.auth("studi"))
+        self.assertEqual(status, 403)
+        # the requester can accept now
+        status, acc = self.json_request(f"/api/jobs/{jid}/accept", "POST",
+                                        {"evidence": "accepted after claim"},
+                                        headers=self.auth("dova"))
+        self.assertEqual(status, 201)
+        self.assertEqual(acc["reader"], "dova")
+        _, view = self.json_request(f"/api/jobs/{jid}")
+        self.assertEqual(view["request"]["state"], "achieved")
+        # a claim on an already-owned (requested_by) job is also 409
+        owned = self._new_job_as("studi")
+        status, err = self.json_request(f"/api/jobs/{owned['id']}/claim", "POST", {},
+                                        headers=self.auth("dova"))
+        self.assertEqual(status, 409)
+        self.assertIn("studi", err["error"])
+
+    def test_token_never_appears_in_records_bundles_logs_or_pages(self):
+        """#1176 guard: a bearer token is a credential, never job content (and never persisted)."""
+        result = self._new_job_as("dova")
+        jid = result["id"]
+        token = self.tokens["dova"]
+        self.assertNotIn(token, json.dumps(result))
+        # after flag + accept, every file the job wrote must be free of the token
+        status, _ = self.json_request(f"/api/jobs/{jid}/flag", "POST", {"whats_wrong": "x"})
+        self.assertEqual(status, 201)
+        status, _ = self.json_request(f"/api/jobs/{jid}/accept", "POST", {"evidence": "ok"},
+                                      headers=self.auth("dova"))
+        self.assertEqual(status, 201)
+        for path in (self.store.root / jid).rglob("*"):
+            if path.is_file():
+                self.assertNotIn(token.encode(), path.read_bytes(), f"token leaked into {path}")
+        # the bundle
+        status, body = self.request(f"/api/jobs/{jid}/bundle.zip")
+        self.assertEqual(status, 200)
+        self.assertNotIn(token.encode(), body)
+        # every JSON view the service serves
+        for path in ("/api/jobs", "/api/open", "/api/flags", "/api/health", "/api/info"):
+            st, raw = self.request(path)
+            self.assertEqual(st, 200, path)
+            self.assertNotIn(token.encode(), raw, path)
+        # the page: password-shaped token inputs, no browser storage
+        st, page = self.request("/")
+        self.assertEqual(st, 200)
+        self.assertIn(b'type="password"', page)
+        self.assertNotIn(b"localStorage", page)
+        self.assertNotIn(b"sessionStorage", page)
 
     def test_open_page_is_served(self):
         """#1174: the Open work view exists (every open request listed with owner and next action)."""

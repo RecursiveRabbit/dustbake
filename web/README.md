@@ -24,6 +24,11 @@ resulting atlas, GLB, depth sheet, spin and run log.
   and returns `201`: the authenticated reader's acceptance act (records `reader`, `evidence`, the
   artifact's sha256, `at`). Only this act makes a request `achieved`, and only the requesting
   user or a delegate they added can perform it (#1176).
+- `POST /api/jobs/<id>/claim` — with `Authorization: Bearer <token>`, an authenticated reader
+  claims an unowned job (`requested_by: null`): records reader/time in `<runs>/<id>/claim.json`
+  (append-only). A claim is **not** an acceptance and does not change the derived request
+  state; an already-owned job answers 409 naming the owner. After a claim the normal delegate
+  rules apply (only the requester may delegate; a delegate may accept).
 - `POST /api/jobs/<id>/delegate` — accepts JSON `{delegate}` with the requester's token: adds a
   named reader as an authorized delegate for that job (append-only `<runs>/<id>/delegates.json`).
 - `GET /api/open` — every request whose derived `request.open` is true (state, reason, owner,
@@ -52,6 +57,11 @@ operator's 0600 readers file (`DUSTBAKE_READERS`, default `/home/sexton/dustbake
   the readers file.
 - `POST /api/jobs/<id>/accept` needs a valid token (401 otherwise), and a reader who is the
   requester or a delegate (403 by name otherwise). `achieved` comes only from such an acceptance.
+
+**Token containment:** a bearer token is read only from the `Authorization` header and is never
+written to job records (`status.json`, `run.json`, `flag.json`, `accept.json`, `claim.json`),
+bundles, logs, URLs or browser storage. The UI's token inputs are password-shaped and are not
+persisted (`localStorage`/`sessionStorage` unused).
 
 One job runs at a time. Every status transition is written atomically to
 `<runs>/<id>/status.json`. A real run has a 30-minute timeout and its own process group.

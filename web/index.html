@@ -106,6 +106,7 @@ GET  /api/jobs/&lt;id&gt;/log
 POST /api/jobs/&lt;id&gt;/flag   { whats_wrong, by }
 POST /api/jobs/&lt;id&gt;/accept  { evidence } + Authorization: Bearer &lt;reader token&gt;
 POST /api/jobs/&lt;id&gt;/delegate { delegate } + requester token
+POST /api/jobs/&lt;id&gt;/claim + reader token (claim an unowned job)
 GET  /api/flags
 GET  /api/open
 GET  /renders
@@ -471,6 +472,42 @@ function renderJob(job) {
     accDetails.append(accForm);
     body.append(accDetails);
   }
+  // CLAIM (#1176): an authenticated reader can claim an unowned request; a claim records the
+  // requester (reader + time) and is NOT an acceptance — the request stays open until accepted.
+  if (job.request && !job.request.requester && job.request.open) {
+    const claimDetails = document.createElement('details');
+    claimDetails.className = 'flag-box';
+    const claimSummary = document.createElement('summary');
+    claimSummary.textContent = 'Claim this request (become its requester)';
+    claimDetails.append(claimSummary);
+    const claimForm = document.createElement('form');
+    const claimToken = document.createElement('input');
+    claimToken.type = 'password';
+    claimToken.autocomplete = 'off';
+    claimToken.placeholder = 'Reader token (Authorization: Bearer …)';
+    claimToken.required = true;
+    const claimButton = el('button', 'Claim');
+    claimButton.type = 'submit';
+    claimForm.append(claimToken, claimButton);
+    claimForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      claimButton.disabled = true;
+      try {
+        await api(`/api/jobs/${job.id}/claim`, {
+          method: 'POST',
+          headers: { 'X-Requested-With': 'XMLHttpRequest',
+                     'Authorization': 'Bearer ' + claimToken.value.trim() },
+        });
+        await refresh();
+      } catch (error) {
+        claimButton.disabled = false;
+        claimToken.setCustomValidity(String(error.message || error));
+        claimToken.reportValidity();
+      }
+    });
+    claimDetails.append(claimForm);
+    body.append(claimDetails);
+  }
   if (job.error) body.append(el('p', job.error));
   if (job.files && job.files.length) {
     const files = el('div', ''); files.className = 'files';
@@ -499,7 +536,7 @@ async function refresh() {
     // every row each time destroys the node under the pointer — which takes the hover preview
     // with it, and, worse, makes a row's identity a moving target: a click can land on the row
     // that replaced the one that was there. Compared on the fields the row actually renders.
-    const signature = result.jobs.map((job) => [job.id, job.status, job.error || '', (job.files || []).join(','), job.flag ? (job.flag.at + '#' + (job.flag.count || '')) : '', job.request ? (job.request.state + '#' + (job.request.updated_at || '') + '#' + (job.request.acceptance ? job.request.acceptance.at : '')) : ''].join('|')).join(';');
+    const signature = result.jobs.map((job) => [job.id, job.status, job.error || '', (job.files || []).join(','), job.flag ? (job.flag.at + '#' + (job.flag.count || '')) : '', job.request ? (job.request.state + '#' + (job.request.updated_at || '') + '#' + (job.request.acceptance ? job.request.acceptance.at : '') + '#' + (job.request.requester || '')) : ''].join('|')).join(';');
     if (signature === lastSignature) return;
     const rebuilt = lastSignature !== '';
     lastSignature = signature;

@@ -330,14 +330,42 @@ impl Bake {
         // (the pin's end faces were filled from the dark case and read as a black dot).
         let mut fallback = vec![0u8; a * a];
         if !raw {
-            let painted_cols: Vec<[f32; 3]> = atlas.iter().zip(painted.iter())
-                .filter(|(_, p)| **p == 1).map(|(c, _)| *c).collect();
-            if !painted_cols.is_empty() {
-                let m = median(painted_cols.clone()).unwrap_or([0.5, 0.5, 0.5]);
-                for i in 0..a * a {
-                    if painted[i] == 0 && inside[i] == 1 { atlas[i] = m; fallback[i] = 1; }
+            // Unknown means no camera was pointed at it, which in practice means occluded.
+            // So: take the DARKEST painted pixel nearby, darken it further and add grain.
+            // A global median produced plausible-but-wrong surfaces (a red blotch under the
+            // rocker that no camera could see); an honest shadow reads as shadow.
+            let rad = std::env::var("DUSTBAKE_FALLBACK_RADIUS").ok()
+                .and_then(|v| v.parse().ok()).unwrap_or(8usize);
+            let darken = std::env::var("DUSTBAKE_FALLBACK_DARKEN").ok()
+                .and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.55);
+            let mut order: Vec<(usize, f32)> = Vec::new();
+            for i in 0..a * a { if painted[i] == 1 {
+                let l = atlas[i][0] + atlas[i][1] + atlas[i][2];
+                order.push((i, l));
+            }}
+            order.sort_by(|x, y| x.1.total_cmp(&y.1));
+            let global_dark = order.first().map(|(i, _)| atlas[*i]).unwrap_or([0.05, 0.05, 0.05]);
+            for y in 0..a { for x in 0..a {
+                let i = y * a + x;
+                if painted[i] == 1 || inside[i] == 0 { continue; }
+                let mut best: Option<(f32, [f32; 3])> = None;
+                for dy in -(rad as i32)..=(rad as i32) {
+                    for dx in -(rad as i32)..=(rad as i32) {
+                        let nx = x as i32 + dx; let ny = y as i32 + dy;
+                        if nx < 0 || ny < 0 || nx >= a as i32 || ny >= a as i32 { continue; }
+                        let j = ny as usize * a + nx as usize;
+                        if painted[j] == 0 { continue; }
+                        let l = atlas[j][0] + atlas[j][1] + atlas[j][2];
+                        if best.map_or(true, |(bl, _)| l < bl) { best = Some((l, atlas[j])); }
+                    }
                 }
-            }
+                let base = best.map(|(_, c)| c).unwrap_or(global_dark);
+                // deterministic grain so a large unknown region does not read as flat paint
+                let hsh = ((x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663)) % 1000;
+                let g = (hsh as f32 / 1000.0 - 0.5) * 0.10;
+                for k in 0..3 { atlas[i][k] = (base[k] * darken + g).clamp(0.0, 1.0); }
+                fallback[i] = 1;
+            }}
         }
         if let Some(path) = dump {
             let mut out = String::from("tx,ty,px,py,pz,cam,u,v,ud,vd,z,sr,sg,sb,stage\n");

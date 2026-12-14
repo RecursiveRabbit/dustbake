@@ -24,9 +24,10 @@ button:disabled { opacity:.55; cursor:wait; }
 .status.succeeded { color:var(--accent); } .status.failed { color:#ff9b9b; }
 .job { border-top:1px solid var(--line); padding:14px 0; display:flex; gap:14px; align-items:flex-start; } .job:first-child { border-top:0; }
 .job-body { min-width:0; flex:1; }
-.preview { margin:0; flex:0 0 84px; width:84px; height:84px; border:1px solid var(--line); border-radius:10px; overflow:hidden; background:#0d100e; display:grid; place-items:center; }
+.preview { position:relative; margin:0; flex:0 0 84px; width:84px; height:84px; border:1px solid var(--line); border-radius:10px; overflow:hidden; background:#0d100e; display:grid; place-items:center; }
 .preview img { width:100%; height:100%; object-fit:cover; display:block; }
 .preview.missing::after { content:"no preview"; color:var(--muted); font-size:11px; }
+.preview[data-fallback]::after { content:attr(data-fallback); position:absolute; left:0; right:0; bottom:0; padding:2px 3px; font-size:9px; line-height:1.15; color:#ffd580; background:#000a; text-align:center; }
 .preview.live img { opacity:0; }
 #peek { position:fixed; z-index:40; width:250px; height:190px; border:1px solid var(--line); border-radius:12px; overflow:hidden; background:#111512; box-shadow:0 12px 32px #0008; pointer-events:none; }
 #peek[hidden] { display:none; }
@@ -124,7 +125,12 @@ let viewerUnavailable = false;
 let currentRow = null;
 let wanted = '';
 let instances = 0;
+const opens = [];
 const SELFTEST = new URLSearchParams(location.search).get('selftest') === '1';
+// Same escape hatch as the inspector page: without a way to reach the fallback deliberately, the
+// only reader who ever sees it is the one with a broken GPU — the person least able to report what
+// it did. It was missing here until a ?nogl=1 run quietly used WebGL and proved it.
+const FORCE_NO_GL = new URLSearchParams(location.search).get('nogl') === '1';
 
 /** With ?selftest=1 the page reports on itself into the DOM, so a browser run can be read back
  *  as numbers instead of a picture: how many viewers exist, whether the peek is open, which
@@ -141,9 +147,12 @@ function measure(extra = {}) {
     peekCanvases: document.querySelectorAll('#peek canvas').length,
     peekHidden: peek.hidden,
     peekState: peek.dataset.state || '',
+    fallback: document.querySelector('.preview[data-fallback]')?.dataset.fallback || '',
+    poster: currentRow?.querySelector('.preview img')?.getAttribute('src') || '',
     canvas: viewer ? viewer.report.canvas : null,
     drawingBuffer: viewer ? (() => { try { const gl = document.getElementById('peek-canvas').getContext('webgl2') || document.getElementById('peek-canvas').getContext('webgl'); return gl ? [gl.drawingBufferWidth, gl.drawingBufferHeight] : null; } catch { return null; } })() : null,
     wanted,
+    opens,
     pixels,
     ...extra,
   });
@@ -165,11 +174,25 @@ async function open(row) {
   const id = row.dataset.job;
   if (!id) return;
   if (currentRow === row) return;
+  opens.push(id);
   currentRow = row;
-  if (viewerUnavailable) return;
+  const figure = row.querySelector('.preview');
+  // NO WEBGL IS NOT NOTHING. A hover that silently does nothing is the deceptive state: the page
+  // looks healthy and the preview simply never appears. Fall back to the job's own turntable and
+  // say why, so the row answers instead of shrugging.
+  const useGif = (reason) => {
+    if (figure?.dataset.gif) {
+      const img = figure.querySelector('img');
+      if (img) { img.src = figure.dataset.gif; figure.dataset.fallback = reason; }
+      return true;
+    }
+    if (figure) figure.dataset.fallback = `${reason}, and the job has no spin.gif`;
+    return false;
+  };
+  if (viewerUnavailable || FORCE_NO_GL) { useGif('no WebGL'); measure({ unavailable: true }); return; }
   if (!viewer) {
     viewer = createViewer({ canvas: document.getElementById('peek-canvas'), compact: true });
-    if (!viewer) { viewerUnavailable = true; measure({ unavailable: true }); return; }
+    if (!viewer) { viewerUnavailable = true; useGif('no WebGL'); measure({ unavailable: true }); return; }
     viewer.start();
     instances += 1;
   }
@@ -191,8 +214,14 @@ async function open(row) {
     measure();
   } catch (error) {
     if (wanted !== url) return;
-    peek.dataset.state = `no preview (${String(error.message || error).slice(0, 40)})`;
-    measure({ error: String(error.message || error) });
+    // A MODEL THAT FAILED TO LOAD MUST NOT LOOK HEALTHY. The peek says what happened and the row
+    // falls back to the turntable if the job has one; the canvas is NOT left holding whatever the
+    // last row showed, which is what would happen if clearModel() ran and then we said nothing.
+    const why = String(error.message || error).slice(0, 60);
+    peek.dataset.state = `could not load this model (${why})`;
+    peek.hidden = true;
+    useGif('model failed to load');
+    measure({ error: why });
   }
 }
 
@@ -217,6 +246,9 @@ jobs.addEventListener('focusin', (event) => {
 jobs.addEventListener('focusout', () => close(currentRow));
 window.addEventListener('scroll', () => { if (currentRow) place(currentRow); }, { passive: true });
 window.addEventListener('keydown', (event) => { if (event.key === 'Escape') close(currentRow); });
+// The list is rebuilt by a plain (non-module) script that cannot see this scope, so the one thing
+// it needs is a way to close the peek before it throws its rows away.
+window.__peek = { close: () => close(currentRow), open: (id) => { const row = document.querySelector(`.job[data-job="${id}"]`); if (row) open(row); } };
 </script>
 <script>
 const $ = id => document.getElementById(id);
@@ -242,23 +274,45 @@ function renderJob(job) {
   // A STILL poster on every row. The animated turntable is 2.2 MB — fine once, wrong on every
   // row at rest — so the row shows one fixed view (already produced by the pipeline) and only
   // moves when somebody points at it. `loading=lazy` means a long list decodes what is on screen.
-  const figure = el('figure', 'preview');
+  const figure = el('figure');
+  figure.className = 'preview';
+  const shots = (job.files || []).filter((n) => /^view_\d{3}\.png$/i.test(n)).sort();
+  // Do NOT hardcode view_045: a job's renders are named for their bearing and the set depends on
+  // what the pipeline emitted. Use the FIRST one the job actually lists, and keep the rest as a
+  // fallback, so "every eligible row has a real preview" is answered from the job rather than
+  // from an assumption about its filenames.
+  if (shots.length) figure.dataset.shots = shots.join(' ');
+  if ((job.files || []).includes('spin.gif')) figure.dataset.gif = `/api/jobs/${job.id}/files/spin.gif`;
   const shot = document.createElement('img');
   shot.loading = 'lazy';
   shot.alt = '';
-  // Cheapest poster first: the 256px thumb when the run produced one, else the full view.
-  // And gate on the job's own verdict: a FAILED bake keeps its artifacts (the postflight fails
-  // after the pipeline has written them), so "the file exists" would show a grey poster for an
-  // honest failure — the deceptive healthy render this ticket forbids.
-  const thumb = (job.files || []).find((name) => /^thumb_\d{3}\.jpg$/.test(name));
+  // Two serving-side facts from the API (dova, 2026-12-14):
+  //  * a 256px thumb exists for every finished view — ~5 KB instead of ~1 MB, so a long list is
+  //    cheap for real and not only for its first screen;
+  //  * a FAILED bake keeps its views and its gif (the postflight fails after the pipeline has
+  //    written them), so the poster must be gated on the job's own verdict, never on "the file
+  //    exists" — otherwise an honest failure shows a grey frame, the deceptive render this
+  //    ticket forbids.
+  const thumb = (job.files || []).find((n) => /^thumb_\d{3}\.jpg$/i.test(n));
   const healthy = job.status === 'succeeded' && !(job.postflight && job.postflight.ok === false);
-  if (healthy) shot.src = `/api/jobs/${job.id}/files/${thumb || 'view_045.png'}`;
+  const candidates = [];
+  if (thumb) candidates.push(thumb);
+  for (const name of shots) candidates.push(name);
+  let at = 0;
+  if (healthy && candidates.length) shot.src = `/api/jobs/${job.id}/files/${encodeURIComponent(candidates[at])}`;
   else figure.classList.add('missing');
-  shot.addEventListener('error', () => { figure.classList.add('missing'); shot.remove(); });
+  shot.addEventListener('error', () => {
+    // One poster failed — try the next the job listed before giving up on the row.
+    at += 1;
+    if (at < candidates.length) { shot.src = `/api/jobs/${job.id}/files/${encodeURIComponent(candidates[at])}`; return; }
+    figure.classList.add('missing');
+    shot.remove();
+  });
   figure.append(shot);
   box.append(figure);
 
-  const body = el('div', 'job-body');
+  const body = el('div');
+  body.className = 'job-body';
   const title = el('strong', job.filename);
   const status = el('span', job.status);
   status.className = `status ${job.status}`;
@@ -279,6 +333,7 @@ function renderJob(job) {
   box.append(body);
   return box;
 }
+let lastSignature = '';
 async function refresh() {
   try {
     const health = await api('/api/health');
@@ -288,9 +343,19 @@ async function refresh() {
     setText('job-counts', Object.entries(health.jobs).map(([k,v]) => `${k} ${v}`).join(' · '));
     setText('mode', health.mock ? 'mock executor (no model)' : 'real pipeline');
     const result = await api('/api/jobs');
-    const jobs = $('jobs'); jobs.replaceChildren();
-    if (!result.jobs.length) { jobs.append(el('p', 'No runs yet. Queue the first model above.')); return; }
+    const jobs = $('jobs');
+    if (!result.jobs.length) { jobs.replaceChildren(); jobs.append(el('p', 'No runs yet. Queue the first model above.')); lastSignature = ''; return; }
+    // DO NOT REBUILD ROWS THAT HAVE NOT CHANGED. This list refreshes every 4 s, and replacing
+    // every row each time destroys the node under the pointer — which takes the hover preview
+    // with it, and, worse, makes a row's identity a moving target: a click can land on the row
+    // that replaced the one that was there. Compared on the fields the row actually renders.
+    const signature = result.jobs.map((job) => [job.id, job.status, job.error || '', (job.files || []).join(',')].join('|')).join(';');
+    if (signature === lastSignature) return;
+    const rebuilt = lastSignature !== '';
+    lastSignature = signature;
+    jobs.replaceChildren();
     for (const job of result.jobs) jobs.append(renderJob(job));
+    if (rebuilt) window.__peek?.close();   // the node it described is gone; say so rather than pointing at a ghost
   } catch (error) { setText('notice', error.message); }
 }
 $('bake-form').addEventListener('submit', async event => {

@@ -67,6 +67,30 @@ STATIC_TYPES = {
     ".map": "application/json; charset=utf-8",
 }
 SAFE_JOB_ID = re.compile(r"^[0-9a-f]{12}$")
+
+# READER TOKENS (#1176). The operator's 0600 file maps reader name -> token; the only way to BE a
+# reader is to hold a token (`Authorization: Bearer <token>`). A name in a request body is a
+# string, not an identity, and is never read as one.
+READERS_FILE = Path(os.environ.get("DUSTBAKE_READERS", "/home/sexton/dustbake-api/readers.json"))
+
+
+def load_readers(path: Path | None = None) -> dict[str, str]:
+    """token -> reader name; empty when the file is absent or unreadable (then nobody is an
+    authenticated reader, and acceptance is refused by name rather than trusted)."""
+    path = Path(path) if path else READERS_FILE
+    try:
+        with path.open(encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return {}
+    readers = doc.get("readers") if isinstance(doc, dict) else None
+    out: dict[str, str] = {}
+    if isinstance(readers, dict):
+        for name, entry in readers.items():
+            token = entry.get("token") if isinstance(entry, dict) else entry
+            if isinstance(token, str) and token:
+                out[token] = str(name)
+    return out
 OUTPUT_NAMES = {
     "atlas.png", "depth.png", "moss.png", "model_textured.glb", "spin.gif",
     "run.log", "status.json", "cams.json", "groups.json", "model_uv.glb", "model.glb",
@@ -181,7 +205,8 @@ class JobStore:
                            finished_at=now())
                 atomic_json(path, job)
 
-    def create(self, filename: str, description: str, views: int, atlas: int, payload: bytes, extra: dict | None = None) -> dict:
+    def create(self, filename: str, description: str, views: int, atlas: int, payload: bytes, extra: dict | None = None,
+               requested_by: str | None = None) -> dict:
         if not SAFE_INPUT_NAME.fullmatch(filename or ""):
             raise ValueError("Use a simple filename with letters, digits, dot, underscore or dash")
         suffix = Path(filename).suffix.lower()
@@ -224,6 +249,7 @@ class JobStore:
             "exit_code": None,
             "error": None,
             "files": [],
+            "requested_by": requested_by,
         }
         if extra:
             job.update(extra)
@@ -322,29 +348,59 @@ class JobStore:
         except (OSError, ValueError, json.JSONDecodeError):
             return None
 
-    def add_acceptance(self, job_id: str, by: str, evidence: str) -> dict:
+    def add_acceptance(self, job_id: str, reader: str, evidence: str) -> dict:
+        """Append a reader's acceptance. `reader` is the token-derived identity, never a body field."""
         self._read(job_id)
-        who = (by or "").strip()[:80]
+        who = (reader or "").strip()[:80]
         ev = (evidence or "").strip()[:2000]
         if not who:
-            raise ValueError("an acceptance names the reader (by); it is a person's act, not a score")
+            raise ValueError("an acceptance has a reader; identity comes from the token, never from a name field")
         if not ev:
             raise ValueError("an acceptance names the evidence read (evidence)")
         artifact = self.root / job_id / "out" / "model_textured.glb"
         sha = hashlib.sha256(artifact.read_bytes()).hexdigest() if artifact.is_file() else None
         record = self.read_acceptance(job_id) or {"job": job_id, "acceptances": []}
         accepts = list(record.get("acceptances") or [])
-        entry = {"at": now_us(), "by": who, "evidence": ev,
+        entry = {"at": now_us(), "reader": who, "evidence": ev,
                  "artifact": "model_textured.glb", "artifact_sha256": sha}
         accepts.append(entry)
         atomic_json(self.acceptance_path(job_id), {"job": job_id, "acceptances": accepts})
         return {"job": job_id, **entry, "count": len(accepts)}
 
+    def delegates_path(self, job_id: str) -> Path:
+        if not SAFE_JOB_ID.fullmatch(job_id):
+            raise ValueError("Bad job id")
+        return self.root / job_id / "delegates.json"
+
+    def read_delegates(self, job_id: str) -> list[dict]:
+        try:
+            with self.delegates_path(job_id).open(encoding="utf-8") as handle:
+                value = json.load(handle)
+            return list(value.get("delegates") or []) if isinstance(value, dict) else []
+        except (OSError, ValueError, json.JSONDecodeError):
+            return []
+
+    def add_delegate(self, job_id: str, delegate: str, by: str) -> dict:
+        self._read(job_id)
+        who = (delegate or "").strip()[:80]
+        if not who:
+            raise ValueError("delegate must name a reader")
+        entries = self.read_delegates(job_id)
+        if any(e.get("delegate") == who for e in entries):
+            return {"job": job_id, "delegate": who, "already": True}
+        entry = {"at": now_us(), "delegate": who, "by": by}
+        entries.append(entry)
+        atomic_json(self.delegates_path(job_id), {"job": job_id, "delegates": entries})
+        return {"job": job_id, **entry, "already": False}
+
     def _request_state(self, job: dict) -> dict:
         """The lifecycle state of the REQUEST, derived from status + flag + acceptance files."""
         job_id = job.get("id", "")
         flags = (self.read_flag(job_id) or {}).get("flags") or []
-        accepts = (self.read_acceptance(job_id) or {}).get("acceptances") or []
+        # Only an acceptance that carries a token-derived `reader` counts toward `achieved`
+        # (#1176): a record made by a free-text name is not an acceptance.
+        accepts = [a for a in ((self.read_acceptance(job_id) or {}).get("acceptances") or [])
+                   if isinstance(a, dict) and a.get("reader")]
         last_flag = flags[-1] if flags else None
         last_accept = accepts[-1] if accepts else None
         status = job.get("status")
@@ -371,8 +427,8 @@ class JobStore:
                 reason = "user report: " + (last_flag.get("whats_wrong") or "")
             elif last_accept:
                 state, is_open = "achieved", False
-                reason = "accepted by " + str(last_accept.get("by"))
-                owner, next_action = last_accept.get("by"), None
+                reason = "accepted by " + str(last_accept.get("reader"))
+                owner, next_action = last_accept.get("reader"), None
             else:
                 state, is_open = "generated_unverified", True
                 reason = "generated; no acceptance read yet"
@@ -570,7 +626,9 @@ def repo_head() -> str:
         return "unknown"
 
 
-def make_handler(store: JobStore, allowed_hosts: set[str]):
+def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | None = None):
+    readers_path = Path(readers_file) if readers_file else None
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "DustbakeDashboard/0.1"
 
@@ -633,6 +691,23 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
             if target.suffix.lower() not in STATIC_TYPES or not target.is_file():
                 return self._json({"error": "not a static asset"}, HTTPStatus.NOT_FOUND)
             return self._bytes(target.read_bytes(), STATIC_TYPES[target.suffix.lower()])
+
+        def _readers(self) -> dict[str, str]:
+            return load_readers(readers_path)
+
+        def _reader(self) -> str | None:
+            """The authenticated reader from `Authorization: Bearer <token>` (#1176).
+
+            Identity is derived from the operator's readers file only — never from `by` or any
+            other field the caller writes into a body. Unknown or absent token -> None.
+            """
+            header = (self.headers.get("Authorization") or "").strip()
+            if not header.lower().startswith("bearer "):
+                return None
+            token = header[7:].strip()
+            if not token:
+                return None
+            return self._readers().get(token)
 
         def _host_ok(self) -> bool:
             host = self.headers.get("Host", "").split(":", 1)[0].lower()
@@ -722,7 +797,8 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
                     "api": ["GET /api/health", "GET /api/info", "GET /api/jobs", "POST /api/jobs",
                             "POST /grade {\"job\": \"<run id>\"}",
                             "POST /api/jobs/<id>/flag {\"whats_wrong\": \"...\", \"by\": \"...\"}",
-                            "POST /api/jobs/<id>/accept {\"by\": \"...\", \"evidence\": \"...\"}",
+                            "POST /api/jobs/<id>/accept {\"evidence\": \"...\"} + Authorization: Bearer <reader token>",
+                            "POST /api/jobs/<id>/delegate {\"delegate\": \"<reader>\"} + requester token",
                             "GET /api/flags", "GET /api/open", "GET /renders", "GET /open",
                             "GET /api/jobs/<id>/failure", "POST /repair {\"job\": \"<run id>\"}",
                             "GET /api/jobs/<id>", "GET /api/jobs/<id>/files", "GET /api/jobs/<id>/files/<name>",
@@ -873,22 +949,71 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
             return self._json(stored, HTTPStatus.CREATED)
 
         def _accept(self, job_id: str) -> None:
-            """POST /api/jobs/<id>/accept {"by": "...", "evidence": "..."} -> 201 (lifecycle spec).
+            """POST /api/jobs/<id>/accept {"evidence": "..."} -> 201 (lifecycle spec / #1176).
 
-            The only act that makes a request `achieved`: it names the reader and the evidence
-            read, and it records the artifact's sha256 as the identity that was accepted.
+            The reader comes from `Authorization: Bearer <token>` (the operator's readers file),
+            never from a body field. Only the requesting user or a delegate they explicitly added
+            may accept; anyone else is refused by name and the derived state does not move.
             """
+            reader = self._reader()
+            if reader is None:
+                return self._json({"error": "acceptance requires an authenticated reader: send "
+                                            "Authorization: Bearer <token>; a name typed in the body is not a reader"},
+                                  HTTPStatus.UNAUTHORIZED)
             try:
                 value = self._read_json()
             except (ValueError, json.JSONDecodeError) as exc:
                 return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             try:
-                stored = store.add_acceptance(job_id, str(value.get("by") or ""),
-                                              str(value.get("evidence") or ""))
+                job = store._read(job_id)
+            except (OSError, ValueError):
+                return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
+            requester = job.get("requested_by")
+            if not requester:
+                return self._json({"error": "this job records no requester (requested_by is null); "
+                                            "acceptance cannot be attributed - only the requester or a delegate may accept"},
+                                  HTTPStatus.FORBIDDEN)
+            delegates = {d.get("delegate") for d in store.read_delegates(job_id)}
+            if reader != requester and reader not in delegates:
+                return self._json({"error": "reader %r is not the requester (%r) and is not a delegate for this job"
+                                            % (reader, requester)}, HTTPStatus.FORBIDDEN)
+            try:
+                stored = store.add_acceptance(job_id, reader, str(value.get("evidence") or ""))
             except ValueError as exc:
                 return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except OSError:
                 return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
+            return self._json(stored, HTTPStatus.CREATED)
+
+        def _delegate(self, job_id: str) -> None:
+            """POST /api/jobs/<id>/delegate {"delegate": "<reader>"} -> 201 (#1176).
+
+            Only the authenticated requester may add a delegate; the delegate must be a reader
+            in the readers file. The grant is append-only in <runs>/<id>/delegates.json.
+            """
+            reader = self._reader()
+            if reader is None:
+                return self._json({"error": "delegation requires an authenticated reader: send Authorization: Bearer <token>"},
+                                  HTTPStatus.UNAUTHORIZED)
+            try:
+                value = self._read_json()
+            except (ValueError, json.JSONDecodeError) as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            try:
+                job = store._read(job_id)
+            except (OSError, ValueError):
+                return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
+            requester = job.get("requested_by")
+            if reader != requester:
+                return self._json({"error": "only the requester (%r) may add a delegate; reader %r is not it"
+                                            % (requester, reader)}, HTTPStatus.FORBIDDEN)
+            delegate = str(value.get("delegate") or "").strip()
+            known = set(self._readers().values())
+            if delegate not in known:
+                return self._json({"error": "delegate %r is not a known reader (readers file: %s)"
+                                            % (delegate, ", ".join(sorted(known)) or "none")},
+                                  HTTPStatus.BAD_REQUEST)
+            stored = store.add_delegate(job_id, delegate, reader)
             return self._json(stored, HTTPStatus.CREATED)
 
         def do_POST(self) -> None:
@@ -905,13 +1030,22 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
             accept_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/accept", path)
             if accept_match:
                 return self._accept(accept_match.group(1))
+            delegate_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/delegate", path)
+            if delegate_match:
+                return self._delegate(delegate_match.group(1))
             if path != "/api/jobs":
                 return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             try:
                 value = self._read_json()
                 payload = base64.b64decode(value.get("data_b64", ""), validate=True)
+                had_auth = bool((self.headers.get("Authorization") or "").strip())
+                reader = self._reader()
+                if had_auth and reader is None:
+                    return self._json({"error": "invalid reader token (Authorization: Bearer)"},
+                                      HTTPStatus.UNAUTHORIZED)
                 job = store.create(str(value.get("filename", "")), str(value.get("description", "")),
-                                   int(value.get("views", 16)), int(value.get("atlas", 1024)), payload)
+                                   int(value.get("views", 16)), int(value.get("atlas", 1024)), payload,
+                                   requested_by=reader)
                 return self._json(job, HTTPStatus.ACCEPTED)
             except (ValueError, binascii.Error, json.JSONDecodeError) as exc:
                 return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)

@@ -16,10 +16,19 @@ class DashboardTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = JobStore(Path(self.tmp.name), mock=True)
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.store, {"localhost", "127.0.0.1"}))
+        # #1176: reader tokens — a name in a body is a string, not an identity.
+        self.tokens = {"dova": "tok-dova-9f3c1a", "studi": "tok-studi-4b2e7d",
+                       "munu": "tok-munu-7c9a01", "evans": "tok-evans-1d5b8e"}
+        self.readers_file = Path(self.tmp.name) / "readers.json"
+        self.readers_file.write_text(json.dumps({"readers": {n: {"token": t} for n, t in self.tokens.items()}}))
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(
+            self.store, {"localhost", "127.0.0.1"}, readers_file=self.readers_file))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def auth(self, name):
+        return {"Authorization": "Bearer " + self.tokens[name]}
 
     def tearDown(self):
         self.server.shutdown()
@@ -27,7 +36,7 @@ class DashboardTest(unittest.TestCase):
         self.thread.join(timeout=2)
         self.tmp.cleanup()
 
-    def request(self, path, method="GET", value=None, origin=None):
+    def request(self, path, method="GET", value=None, origin=None, headers=None):
         data = None if value is None else json.dumps(value).encode()
         request = urllib.request.Request(self.base + path, data=data, method=method)
         if value is not None:
@@ -35,14 +44,16 @@ class DashboardTest(unittest.TestCase):
             request.add_header("X-Requested-With", "XMLHttpRequest")
         if origin:
             request.add_header("Origin", origin)
+        for key, val in (headers or {}).items():
+            request.add_header(key, val)
         try:
             with urllib.request.urlopen(request, timeout=5) as response:
                 return response.status, response.read()
         except urllib.error.HTTPError as error:
             return error.code, error.read()
 
-    def json_request(self, path, method="GET", value=None, origin=None):
-        status, body = self.request(path, method, value, origin)
+    def json_request(self, path, method="GET", value=None, origin=None, headers=None):
+        status, body = self.request(path, method, value, origin, headers)
         return status, json.loads(body)
 
     def wait(self, job_id, wanted="succeeded"):
@@ -241,34 +252,39 @@ class DashboardTest(unittest.TestCase):
             self.assertIn(b"successful renders", body.lower())
             self.assertIn(b"<html", body.lower())
 
+    def _new_job_as(self, name):
+        payload = base64.b64encode(b"glb").decode()
+        status, job = self.json_request("/api/jobs", "POST", {
+            "filename": "tiny.glb", "description": "a tiny chair", "views": 4, "atlas": 512,
+            "data_b64": payload}, headers=self.auth(name))
+        self.assertEqual(status, 202)
+        return self.wait(job["id"])
+
     def test_request_state_lifecycle(self):
-        """#1174 standard: generated is OPEN until a named acceptance makes it achieved; a user
-        flag reopens it to failed and keeps the acceptance in the record."""
-        job = self.store.create("tiny.glb", "a tiny chair", 4, 512, b"glb")
-        self.wait(job["id"])
-        _, view = self.json_request(f"/api/jobs/{job['id']}")
+        """#1174 standard with #1176 identity: generated is OPEN until the requester accepts; a
+        user flag reopens it to failed and keeps the acceptance in the record."""
+        result = self._new_job_as("dova")
+        jid = result["id"]
+        self.assertEqual(result["requested_by"], "dova")
+        _, view = self.json_request(f"/api/jobs/{jid}")
         self.assertEqual(view["request"]["state"], "generated_unverified")
         self.assertTrue(view["request"]["open"])
         self.assertEqual(view["request"]["owner"], "requester")
-        # only a named acceptance (reader + evidence) makes it achieved
-        status, err = self.json_request(f"/api/jobs/{job['id']}/accept", "POST",
-                                        {"by": "", "evidence": "read the views"})
-        self.assertEqual(status, 400)
-        self.assertIn("reader", err["error"])
-        status, acc = self.json_request(f"/api/jobs/{job['id']}/accept", "POST",
-                                        {"by": "studi", "evidence": "read the 4 views and the grader record"},
-                                        origin=self.base)
+        status, acc = self.json_request(f"/api/jobs/{jid}/accept", "POST",
+                                        {"evidence": "read the 4 views and the grader record"},
+                                        origin=self.base, headers=self.auth("dova"))
         self.assertEqual(status, 201)
-        self.assertEqual(acc["by"], "studi")
+        self.assertEqual(acc["reader"], "dova")
+        self.assertNotIn("by", acc)
         self.assertIsNotNone(acc["artifact_sha256"])
-        _, view = self.json_request(f"/api/jobs/{job['id']}")
+        _, view = self.json_request(f"/api/jobs/{jid}")
         self.assertEqual(view["request"]["state"], "achieved")
         self.assertFalse(view["request"]["open"])
         # a later user flag reopens the request and keeps the acceptance (and the measurements)
-        status, _ = self.json_request(f"/api/jobs/{job['id']}/flag", "POST",
+        status, _ = self.json_request(f"/api/jobs/{jid}/flag", "POST",
                                       {"whats_wrong": "the chair is upside down", "by": "evans"})
         self.assertEqual(status, 201)
-        _, view = self.json_request(f"/api/jobs/{job['id']}")
+        _, view = self.json_request(f"/api/jobs/{jid}")
         self.assertEqual(view["request"]["state"], "failed")
         self.assertTrue(view["request"]["open"])
         self.assertIn("upside down", view["request"]["reason"])
@@ -276,11 +292,82 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(view["status"], "succeeded")   # the pipeline record is untouched
         self.assertEqual(view["exit_code"], 0)
         _, listing = self.json_request("/api/open")
-        self.assertEqual([j["id"] for j in listing["open"]], [job["id"]])
-        # unknown job -> 404
+        self.assertEqual([j["id"] for j in listing["open"]], [jid])
+        # unknown job -> 404 (with a valid token)
         status, _ = self.json_request("/api/jobs/000000000000/accept", "POST",
-                                      {"by": "x", "evidence": "y"})
+                                      {"evidence": "x"}, headers=self.auth("dova"))
         self.assertEqual(status, 404)
+
+    def test_acceptance_requires_an_authenticated_reader(self):
+        """#1176: no token (naming anyone in the body) and an unknown token are refused; the
+        derived state stays open and no acceptance record is written."""
+        result = self._new_job_as("dova")
+        jid = result["id"]
+        status, err = self.json_request(f"/api/jobs/{jid}/accept", "POST",
+                                        {"by": "evans", "evidence": "looked at it"}, origin=self.base)
+        self.assertEqual(status, 401)
+        self.assertIn("authenticated reader", err["error"])
+        status, _ = self.json_request(f"/api/jobs/{jid}/accept", "POST", {"evidence": "x"},
+                                      headers={"Authorization": "Bearer not-a-token"})
+        self.assertEqual(status, 401)
+        _, view = self.json_request(f"/api/jobs/{jid}")
+        self.assertEqual(view["request"]["state"], "generated_unverified")
+        self.assertTrue(view["request"]["open"])
+        self.assertIsNone(view["request"]["acceptance"])
+        self.assertFalse((self.store.root / jid / "accept.json").exists())
+
+    def test_delegate_and_wrong_face_authority(self):
+        """#1176: the requester and an explicitly authorized delegate accept as themselves; a
+        non-delegate, and anyone naming a name in the body, cannot close the request."""
+        result = self._new_job_as("dova")
+        jid = result["id"]
+        status, err = self.json_request(f"/api/jobs/{jid}/accept", "POST", {"evidence": "I looked"},
+                                        headers=self.auth("studi"))
+        self.assertEqual(status, 403)
+        self.assertIn("not the requester", err["error"])
+        _, view = self.json_request(f"/api/jobs/{jid}")
+        self.assertEqual(view["request"]["state"], "generated_unverified")
+        # only the requester may add a delegate; unknown delegate refused by name
+        status, err = self.json_request(f"/api/jobs/{jid}/delegate", "POST",
+                                        {"delegate": "munu"}, headers=self.auth("studi"))
+        self.assertEqual(status, 403)
+        self.assertIn("only the requester", err["error"])
+        status, err = self.json_request(f"/api/jobs/{jid}/delegate", "POST",
+                                        {"delegate": "ghost"}, headers=self.auth("dova"))
+        self.assertEqual(status, 400)
+        self.assertIn("not a known reader", err["error"])
+        status, grant = self.json_request(f"/api/jobs/{jid}/delegate", "POST",
+                                          {"delegate": "munu"}, headers=self.auth("dova"))
+        self.assertEqual(status, 201)
+        self.assertEqual(grant["delegate"], "munu")
+        # the delegate accepts as herself; a body `by` cannot rename her
+        status, acc = self.json_request(f"/api/jobs/{jid}/accept", "POST",
+                                        {"by": "evans", "evidence": "read the views"},
+                                        headers=self.auth("munu"))
+        self.assertEqual(status, 201)
+        self.assertEqual(acc["reader"], "munu")
+        self.assertNotIn("evans", json.dumps(acc))
+        _, view = self.json_request(f"/api/jobs/{jid}")
+        self.assertEqual(view["request"]["state"], "achieved")
+        self.assertEqual(view["request"]["owner"], "munu")
+        # evans, not a delegate, cannot accept
+        status, _ = self.json_request(f"/api/jobs/{jid}/accept", "POST", {"evidence": "also look"},
+                                      headers=self.auth("evans"))
+        self.assertEqual(status, 403)
+
+    def test_job_without_requester_cannot_be_accepted(self):
+        """#1176: an anonymous job has requested_by null — any accept is refused; a flag still works."""
+        job = self.store.create("tiny.glb", "anonymous chair", 4, 512, b"glb")
+        self.wait(job["id"])
+        self.assertIsNone(job.get("requested_by"))
+        status, err = self.json_request(f"/api/jobs/{job['id']}/accept", "POST", {"evidence": "x"},
+                                        headers=self.auth("dova"))
+        self.assertEqual(status, 403)
+        self.assertIn("no requester", err["error"])
+        _, view = self.json_request(f"/api/jobs/{job['id']}")
+        self.assertEqual(view["request"]["state"], "generated_unverified")
+        status, _ = self.json_request(f"/api/jobs/{job['id']}/flag", "POST", {"whats_wrong": "wrong"})
+        self.assertEqual(status, 201)
 
     def test_open_page_is_served(self):
         """#1174: the Open work view exists (every open request listed with owner and next action)."""

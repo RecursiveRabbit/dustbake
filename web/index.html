@@ -62,6 +62,8 @@ code, pre { font-family:ui-monospace,SFMono-Regular,monospace; font-size:13px; }
     <label for="model">Model file</label><input id="model" type="file" accept=".glb,.sculta" required>
     <label for="description">Material and structure description</label>
     <textarea id="description" maxlength="1000" required placeholder="Worn red leather, brass rivets, matte hand-painted finish"></textarea>
+    <label for="bake-token">Reader token (optional — makes you the requester of this job; without it the job is anonymous and cannot be accepted)</label>
+    <input id="bake-token" type="password" autocomplete="off" placeholder="leave empty for an anonymous job">
     <label for="views">Depth views</label><select id="views"><option>4</option><option>8</option><option selected>16</option></select>
     <label for="atlas">Atlas size</label><select id="atlas"><option>512</option><option selected>1024</option><option>2048</option></select>
     <button id="bake-button" type="submit">Queue bake</button>
@@ -102,7 +104,8 @@ GET  /api/jobs/&lt;id&gt;/files
 GET  /api/jobs/&lt;id&gt;/files/&lt;name&gt;
 GET  /api/jobs/&lt;id&gt;/log
 POST /api/jobs/&lt;id&gt;/flag   { whats_wrong, by }
-POST /api/jobs/&lt;id&gt;/accept  { by, evidence }
+POST /api/jobs/&lt;id&gt;/accept  { evidence } + Authorization: Bearer &lt;reader token&gt;
+POST /api/jobs/&lt;id&gt;/delegate { delegate } + requester token
 GET  /api/flags
 GET  /api/open
 GET  /renders
@@ -423,7 +426,7 @@ function renderJob(job) {
   if (job.status === 'succeeded') {
     const accepts = (job.request || {}).acceptance;
     if (accepts) {
-      const line = el('p', `✔ accepted by ${accepts.by} — ${accepts.evidence} (${accepts.at})`);
+      const line = el('p', `✔ accepted by ${accepts.reader} — ${accepts.evidence} (${accepts.at})`);
       line.className = 'flag-line';
       line.style.borderLeftColor = 'var(--accent)';
       line.style.color = 'var(--ink)';
@@ -435,11 +438,11 @@ function renderJob(job) {
     accSummary.textContent = accepts ? 'Accept again' : 'Accept this generation';
     accDetails.append(accSummary);
     const accForm = document.createElement('form');
-    const accBy = document.createElement('input');
-    accBy.type = 'text';
-    accBy.placeholder = 'Your name (the reader who accepts)';
-    accBy.maxLength = 80;
-    accBy.required = true;
+    const accToken = document.createElement('input');
+    accToken.type = 'password';
+    accToken.autocomplete = 'off';
+    accToken.placeholder = 'Reader token (Authorization: Bearer …)';
+    accToken.required = true;
     const accEvidence = document.createElement('textarea');
     accEvidence.placeholder = 'What you read (the evidence: views, numbers, grader record)…';
     accEvidence.maxLength = 2000;
@@ -447,15 +450,16 @@ function renderJob(job) {
     accEvidence.style.minHeight = '54px';
     const accButton = el('button', 'Record acceptance');
     accButton.type = 'submit';
-    accForm.append(accBy, accEvidence, accButton);
+    accForm.append(accToken, accEvidence, accButton);
     accForm.addEventListener('submit', async (event) => {
       event.preventDefault();
       accButton.disabled = true;
       try {
         await api(`/api/jobs/${job.id}/accept`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-          body: JSON.stringify({ by: accBy.value, evidence: accEvidence.value }),
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest',
+                     'Authorization': 'Bearer ' + accToken.value.trim() },
+          body: JSON.stringify({ evidence: accEvidence.value }),
         });
         await refresh();
       } catch (error) {
@@ -517,9 +521,12 @@ $('bake-form').addEventListener('submit', async event => {
       reader.onerror = reject;
       reader.readAsDataURL(file);
     });
+    const bakeHeaders = {'Content-Type':'application/json', 'X-Requested-With':'XMLHttpRequest'};
+    const bakeToken = ($('bake-token')?.value || '').trim();
+    if (bakeToken) bakeHeaders['Authorization'] = 'Bearer ' + bakeToken;
     const job = await api('/api/jobs', {
       method: 'POST',
-      headers: {'Content-Type':'application/json', 'X-Requested-With':'XMLHttpRequest'},
+      headers: bakeHeaders,
       body: JSON.stringify({filename:file.name, description:$('description').value,
         views:Number($('views').value), atlas:Number($('atlas').value), data_b64:data})
     });

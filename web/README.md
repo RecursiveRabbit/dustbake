@@ -20,8 +20,12 @@ resulting atlas, GLB, depth sheet, spin and run log.
   with its own time and hand). A flag never changes `status`, `exit_code`, `postflight` or the
   `/grade` record, and deletes nothing. `GET /api/jobs` carries the last flag as `job.flag`.
 - `GET /api/flags` — every flag across all jobs, newest first (ticket #1173: one request for the survey).
-- `POST /api/jobs/<id>/accept` — accepts JSON `{by, evidence}` and returns `201`: the named reader's
-  acceptance act (it records the artifact's sha256). Only this act makes a request `achieved`.
+- `POST /api/jobs/<id>/accept` — accepts JSON `{evidence}` with `Authorization: Bearer <reader token>`
+  and returns `201`: the authenticated reader's acceptance act (records `reader`, `evidence`, the
+  artifact's sha256, `at`). Only this act makes a request `achieved`, and only the requesting
+  user or a delegate they added can perform it (#1176).
+- `POST /api/jobs/<id>/delegate` — accepts JSON `{delegate}` with the requester's token: adds a
+  named reader as an authorized delegate for that job (append-only `<runs>/<id>/delegates.json`).
 - `GET /api/open` — every request whose derived `request.open` is true (state, reason, owner,
   next_action, updated_at); `GET /open` is the Open work page.
 - `GET /renders` — the page of successful generations shown as renders (thumb_*.jpg / view_*.png / spin.gif).
@@ -32,9 +36,22 @@ resulting atlas, GLB, depth sheet, spin and run log.
 it. Each job view carries a **derived** `request`: `state` (received / running /
 `generated_unverified` / failed / achieved), `open`, `reason`, `owner`, `next_action`,
 `updated_at`, `acceptance`. A generated artifact stays `generated_unverified` (OPEN) until a
-named reader calls `POST /api/jobs/<id>/accept` — then it is `achieved`, closed. A user flag
+authorized reader calls `POST /api/jobs/<id>/accept` — then it is `achieved`, closed. A user flag
 moves the request back to `failed` OPEN while keeping the measurements and any earlier
 acceptance (`accept.json`, `flag.json`). No timeout closes a request.
+
+## Acceptance identity (#1176)
+
+An acceptance names a reader only through a token: `Authorization: Bearer <token>` against the
+operator's 0600 readers file (`DUSTBAKE_READERS`, default `/home/sexton/dustbake-api/readers.json`,
+`{"readers": {"<name>": {"token": "…"}}}`). A name typed in a request body is ignored.
+
+- `POST /api/jobs` with a Bearer token records `requested_by` = the authenticated reader; without a
+  token the job is anonymous (`requested_by: null`) and cannot be accepted (it can still be flagged).
+- Only the requester (token) may `POST /api/jobs/<id>/delegate`; the delegate must be a reader in
+  the readers file.
+- `POST /api/jobs/<id>/accept` needs a valid token (401 otherwise), and a reader who is the
+  requester or a delegate (403 by name otherwise). `achieved` comes only from such an acceptance.
 
 One job runs at a time. Every status transition is written atomically to
 `<runs>/<id>/status.json`. A real run has a 30-minute timeout and its own process group.

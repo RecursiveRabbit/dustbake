@@ -32,7 +32,9 @@ from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 import asset_facts
+import failure_classifier
 import grading
+import repairs
 
 REPO = Path(os.environ.get("DUSTBAKE_REPO", Path(__file__).resolve().parents[1])).resolve()
 DUSTBAKE_BIN = os.environ.get("DUSTBAKE_BIN", str(REPO / "target" / "release" / "dustbake"))
@@ -172,7 +174,7 @@ class JobStore:
                            finished_at=now())
                 atomic_json(path, job)
 
-    def create(self, filename: str, description: str, views: int, atlas: int, payload: bytes) -> dict:
+    def create(self, filename: str, description: str, views: int, atlas: int, payload: bytes, extra: dict | None = None) -> dict:
         if not SAFE_INPUT_NAME.fullmatch(filename or ""):
             raise ValueError("Use a simple filename with letters, digits, dot, underscore or dash")
         suffix = Path(filename).suffix.lower()
@@ -216,6 +218,8 @@ class JobStore:
             "error": None,
             "files": [],
         }
+        if extra:
+            job.update(extra)
         self._write(job_id, job)
         self._queue.put(job_id)
         return job
@@ -629,6 +633,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
                             "POST /grade {\"job\": \"<run id>\"}",
                             "POST /api/jobs/<id>/flag {\"whats_wrong\": \"...\", \"by\": \"...\"}",
                             "GET /api/flags", "GET /renders",
+                            "GET /api/jobs/<id>/failure", "POST /repair {\"job\": \"<run id>\"}",
                             "GET /api/jobs/<id>", "GET /api/jobs/<id>/files", "GET /api/jobs/<id>/files/<name>",
                             "GET /api/jobs/<id>/log"],
                 })
@@ -656,6 +661,16 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
                 if self.command != "HEAD":
                     self.wfile.write(body)
                 return None
+            fmatch = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/failure", path)
+            if fmatch:
+                run_dir = store.root / fmatch.group(1)
+                if not (run_dir / "status.json").is_file():
+                    return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
+                try:
+                    return self._json(failure_classifier.classify(run_dir))
+                except Exception as exc:
+                    return self._json({"error": "classify failed: %s: %s" % (type(exc).__name__, exc)},
+                                      HTTPStatus.INTERNAL_SERVER_ERROR)
             match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})(?:/(files)(?:/([^/]+))?|/(log))?", path)
             if match:
                 job_id, files_route, name, log_route = match.groups()
@@ -686,6 +701,29 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
                 except (OSError, ValueError):
                     return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
             return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+
+        def _repair(self) -> None:
+            """POST /repair {"job": "<run id>"} -> what was attempted (ticket #1175).
+
+            A repair is a NEW run with a pointer (repair_of) to the run it tried
+            to fix; the original record is never rewritten.  A class with no
+            mechanical repair answers 200 with attempted:false and a reason.
+            """
+            try:
+                value = self._read_json()
+            except (ValueError, json.JSONDecodeError) as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            job_id = str(value.get("job", "")).strip()
+            if not SAFE_JOB_ID.fullmatch(job_id):
+                return self._json({"error": "POST /repair takes {\"job\": \"<run id>\"}"}, HTTPStatus.BAD_REQUEST)
+            run_dir = store.root / job_id
+            if not (run_dir / "status.json").is_file():
+                return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
+            try:
+                return self._json(repairs.attempt(store, job_id))
+            except Exception as exc:
+                return self._json({"error": "repair failed: %s: %s" % (type(exc).__name__, exc)},
+                                  HTTPStatus.INTERNAL_SERVER_ERROR)
 
         def _grade(self) -> None:
             """POST /grade {"job": "<run id>"} -> one record (ticket #1161).
@@ -741,6 +779,8 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
             path = urlsplit(self.path).path
             if path == "/grade":
                 return self._grade()
+            if path == "/repair":
+                return self._repair()
             flag_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/flag", path)
             if flag_match:
                 return self._flag(flag_match.group(1))

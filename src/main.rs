@@ -136,7 +136,7 @@ fn angle_list(n: usize, layout: &str, elev: f32) -> Vec<(f32, f32)> {
 
 fn cams(glb: &PathBuf, n: usize, layout: &str, elev: f32) -> Result<(Vec<views::Camera>, f32, usize)> {
     let meshes = geom::load(glb)?;
-    let (mn, mx) = geom::bounds(&meshes);
+    let (mn, mx) = geom::robust_bounds(&meshes);
     let center = [(mn[0] + mx[0]) / 2.0, (mn[1] + mx[1]) / 2.0, (mn[2] + mx[2]) / 2.0];
     let size = (mx[0] - mn[0]).max(mx[1] - mn[1]).max(mx[2] - mn[2]);
     let list = angle_list(n, layout, elev);
@@ -631,16 +631,28 @@ fn main() -> Result<()> {
                 None => "2048x2048".to_string(),
             };
             let desc_arg = if desc.trim().is_empty() || desc.trim() == "-" { "-".to_string() } else { desc.clone() };
-            let st = std::process::Command::new("python3")
-                .args(["tools/moss_one.py"]).arg(&depth).arg(&moss).arg(&desc_arg).arg(&res)
-                .env("COMFY_HOST", &comfy).status().context("moss_one.py")?;
-            if !st.success() { return Err(anyhow::anyhow!("moss generation failed")); }
+            // A job is not over when the server answers; it is over when there is a
+            // textured object. Keep asking until the generation succeeds.
+            let retries: usize = std::env::var("DUSTBAKE_MOSS_RETRIES").ok()
+                .and_then(|v| v.parse().ok()).unwrap_or(6);
+            let mut ok = false;
+            for attempt in 1..=retries {
+                let st = std::process::Command::new("python3")
+                    .args(["tools/moss_one.py"]).arg(&depth).arg(&moss).arg(&desc_arg).arg(&res)
+                    .env("COMFY_HOST", &comfy).status().context("moss_one.py")?;
+                if st.success() { ok = true; break; }
+                if attempt < retries {
+                    eprintln!("run: moss attempt {attempt}/{retries} failed; waiting 20s");
+                    std::thread::sleep(std::time::Duration::from_secs(20));
+                }
+            }
+            if !ok { return Err(anyhow::anyhow!("moss generation failed after {retries} attempts")); }
 
             let atlasp = out.join("atlas.png");
             let st = std::process::Command::new(&exe)
                 .args(["bake"]).arg(&model).arg(&moss).arg(&atlasp)
                 .args(["--views", &n.to_string(), "--layout", "golden", "--cols", "4",
-                       "--atlas", &atlas.to_string(), "--vote", "median"])
+                       "--atlas", &atlas.to_string(), "--vote", "wmedian"])
                 .env("DUSTBAKE_MANIFEST", &cams).status()?;
             if !st.success() { return Err(anyhow::anyhow!("bake failed")); }
 

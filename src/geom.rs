@@ -161,3 +161,40 @@ pub fn bounds(meshes: &[Mesh]) -> ([f32; 3], [f32; 3]) {
     }
     (mn, mx)
 }
+
+/// Bounds of the dense core of the model. A stray part far from the rest (an aerial
+/// model with an outlier, a forgotten helper object) inflates the plain bbox so much
+/// that the object itself covers 0% of the frame ("object out of frame").
+pub fn robust_bounds(meshes: &[Mesh]) -> ([f32; 3], [f32; 3]) {
+    let mut pts: Vec<[f32; 3]> = Vec::new();
+    let total: usize = meshes.iter().map(|m| m.positions.len()).sum();
+    let stride = (total / 200_000).max(1);
+    for m in meshes {
+        for (i, p) in m.positions.iter().enumerate() {
+            if i % stride == 0 { pts.push(*p); }
+        }
+    }
+    if pts.len() < 16 { return bounds(meshes); }
+    let mut med = [0f32; 3];
+    for a in 0..3 {
+        let mut v: Vec<f32> = pts.iter().map(|p| p[a]).collect();
+        v.sort_by(|x, y| x.total_cmp(y));
+        med[a] = v[v.len() / 2];
+    }
+    let mut d: Vec<f32> = pts.iter().map(|p| ((p[0]-med[0]).powi(2)+(p[1]-med[1]).powi(2)+(p[2]-med[2]).powi(2)).sqrt()).collect();
+    d.sort_by(|x, y| x.total_cmp(y));
+    let md = d[d.len() / 2];
+    if !(md > 0.0) { return bounds(meshes); }
+    let keep_r = md * 8.0;
+    let mut mn = [f32::INFINITY; 3];
+    let mut mx = [f32::NEG_INFINITY; 3];
+    let mut kept = 0usize;
+    for p in &pts {
+        let dist = ((p[0]-med[0]).powi(2)+(p[1]-med[1]).powi(2)+(p[2]-med[2]).powi(2)).sqrt();
+        if dist > keep_r { continue; }
+        kept += 1;
+        for a in 0..3 { mn[a] = mn[a].min(p[a]); mx[a] = mx[a].max(p[a]); }
+    }
+    if kept < 8 { return bounds(meshes); }
+    (mn, mx)
+}

@@ -1,0 +1,4 @@
+# The deployed copies, taken from the run root on z620 2026-12-14.
+# Source: Lark workspace pipeline/tools; canonical home TBD (her lane).
+71e3eb02806b03b6c6725af63c3d91f82ac0949db97114c2c618e9e059b8cf26  tools/comfy.py
+c69140c5d3479e6351990547c8f94279c1f5b7d0de0d3f6d538edd058040df9c  tools/build_layers.py

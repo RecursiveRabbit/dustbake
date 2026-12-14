@@ -335,8 +335,19 @@ function renderJob(job) {
   const body = el('div');
   body.className = 'job-body';
   const title = el('strong', job.filename);
-  const status = el('span', job.status);
+  // THE WORD IS A CLAIM, SO IT NAMES ONLY WHAT WAS MEASURED (#1160, nime's ruling):
+  // `succeeded` means the pipeline exited and the files exist — it does NOT mean the bake
+  // corresponds to the sheet. "correspondence checked" is appended only when the postflight
+  // passed, and the QR regression is the release gate above this, not a per-row word.
+  const statusLabel = job.status === 'succeeded'
+    ? (pf && pf.ok ? 'generated · correspondence checked' : 'generated · files ready')
+    : job.status;
+  const status = el('span', statusLabel);
   status.className = `status ${job.status}`;
+  status.title = job.status === 'succeeded'
+    ? (pf && pf.ok ? `postflight passed: ${(pf.views || []).length} views compared to the MOSS sheet`
+                   : 'no correspondence check on this job')
+    : (job.error || '');
   body.append(title, document.createTextNode(' '), status);
   body.append(el('p', job.description));
   const meta = el('p', `${job.views} views · atlas ${job.atlas} · created ${job.created_at}`);

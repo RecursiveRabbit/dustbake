@@ -29,7 +29,7 @@ def main():
     ap.add_argument('--glb',required=True); ap.add_argument('--sheet',required=True)
     ap.add_argument('--cams',required=True); ap.add_argument('--atlas',required=True)
     ap.add_argument('--out',required=True); ap.add_argument('--layer-size',type=int,default=1024)
-    ap.add_argument('--bin',default='dustbake/target/release/dustbake')
+    ap.add_argument('--bin',default=os.environ.get('DUSTBAKE_BIN','dustbake'))
     a=ap.parse_args()
     size=min(a.layer_size, Image.open(a.atlas).size[0])
     cs=json.load(open(a.cams))

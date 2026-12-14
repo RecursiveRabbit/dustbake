@@ -23,6 +23,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Choose n cameras that maximise texel coverage from many candidates.
+    Select {
+        glb: PathBuf,
+        out: PathBuf,
+        #[arg(long, default_value_t = 1000)] candidates: usize,
+        #[arg(long, default_value_t = 16)] pick: usize,
+        #[arg(long, default_value_t = 512)] atlas: usize,
+        #[arg(long, default_value_t = 128)] probe: usize,
+        #[arg(long, default_value_t = 0.15)] min_cos: f32,
+    },
     /// Rasterise golden-angle depth views into one sheet.
     Views {
         glb: PathBuf,
@@ -532,6 +542,64 @@ fn main() -> Result<()> {
                          v.view, v.iou, v.corr, v.mean_abs_diff, v.covered);
             }
             if !rep.ok { std::process::exit(2); }
+        }
+        Cmd::Select { glb, out, candidates, pick, atlas, probe, min_cos } => {
+            let meshes = geom::load(&glb)?;
+            let (mn, mx) = geom::robust_bounds(&meshes);
+            let center = [(mn[0]+mx[0])/2.0, (mn[1]+mx[1])/2.0, (mn[2]+mx[2])/2.0];
+            let size = (mx[0]-mn[0]).max(mx[1]-mn[1]).max(mx[2]-mn[2]);
+            let tex = bake::texels(&meshes, atlas);
+            println!("select: {} texels at {}^2, {} candidate cameras, pick {}", tex.len(), atlas, candidates, pick);
+            // candidate directions: golden spiral over the whole sphere (az sets), elevation from asin
+            let mut sets: Vec<Vec<u32>> = Vec::with_capacity(candidates);
+            let mut cams: Vec<views::Camera> = Vec::with_capacity(candidates);
+            for i in 0..candidates {
+                let z = 1.0 - 2.0 * (i as f32 + 0.5) / candidates as f32;
+                let el = z.clamp(-1.0, 1.0).asin().to_degrees();
+                let az = (i as f32 * 137.507) % 360.0;
+                let cam = views::camera(az, el, center, size * 4.0, size * 1.08);
+                let d = views::render(&meshes, &cam, probe);
+                let tol = cam.scale / probe as f32 * 1.5;
+                let mut vis: Vec<u32> = Vec::new();
+                for (ti, t) in tex.iter().enumerate() {
+                    let facing = -(t.n[0]*cam.fwd[0] + t.n[1]*cam.fwd[1] + t.n[2]*cam.fwd[2]);
+                    if facing < min_cos { continue; }
+                    let (x, y, zz) = cam.project(t.p);
+                    let u = 0.5 + x / cam.scale; let v = 0.5 + y / cam.scale;
+                    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { continue; }
+                    let px = ((u * probe as f32) as usize).min(probe - 1);
+                    let py = (((1.0 - v) * probe as f32) as usize).min(probe - 1);
+                    let idx = py * probe + px;
+                    if d.mask[idx] == 0 { continue; }
+                    if zz > d.z[idx] + tol { continue; }
+                    vis.push(ti as u32);
+                }
+                sets.push(vis); cams.push(cam);
+            }
+            let mut covered = vec![false; tex.len()];
+            let mut chosen: Vec<usize> = Vec::new();
+            for _ in 0..pick {
+                let mut best = (usize::MAX, 0usize);
+                for (ci, s) in sets.iter().enumerate() {
+                    if chosen.contains(&ci) { continue; }
+                    let gain = s.iter().filter(|&&ti| !covered[ti as usize]).count();
+                    if gain > best.1 { best = (ci, gain); }
+                }
+                if best.0 == usize::MAX { break; }
+                for &ti in &sets[best.0] { covered[ti as usize] = true; }
+                chosen.push(best.0);
+                println!("  pick {:2}: candidate {:4}  +{} texels  (union {}/{})",
+                         chosen.len(), best.0, best.1, covered.iter().filter(|c| **c).count(), tex.len());
+            }
+            let rows: Vec<String> = chosen.iter().map(|&ci| {
+                let c = &cams[ci];
+                format!("{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6}}}",
+                    c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2], c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], c.scale)
+            }).collect();
+            std::fs::write(&out, format!("[{}]", rows.join(",")))?;
+            println!("select: wrote {} cameras -> {}; union coverage {:.1}% of texels",
+                     chosen.len(), out.display(),
+                     100.0 * covered.iter().filter(|c| **c).count() as f32 / tex.len() as f32);
         }
         Cmd::Selftest => {
             // one quad, UVs 0..1, four coloured quadrants in the sheet

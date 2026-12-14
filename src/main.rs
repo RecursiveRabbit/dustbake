@@ -616,10 +616,22 @@ fn main() -> Result<()> {
                          chosen.len(), best.0, az, el, best.1,
                          covered.iter().filter(|c| **c).count(), tex.len());
             }
+            let pad: f32 = std::env::var("DUSTBAKE_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1.75);
+            // Tighten each chosen camera's frame to the bbox of what it actually sees:
+            // fixed square frames left the LastToll ship filling 25% of each panel (75% green).
             let rows: Vec<String> = chosen.iter().map(|&ci| {
                 let c = &cams[ci];
+                let (mut u0, mut u1, mut v0, mut v1) = (1f32, 0f32, 1f32, 0f32);
+                for (ti, tx) in tex.iter().enumerate() {
+                    if !covered[ti] { continue; }
+                    let (x, y, _) = c.project(tx.p);
+                    let u = 0.5 + x / c.scale; let v = 0.5 + y / c.scale;
+                    u0 = u0.min(u); u1 = u1.max(u); v0 = v0.min(v); v1 = v1.max(v);
+                }
+                let ext = (u1 - u0).max(v1 - v0).max(0.05);
+                let scale = c.scale * ext * 1.10;   // 10% margin
                 format!("{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6}}}",
-                    c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2], c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], c.scale)
+                    c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2], c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], scale)
             }).collect();
             std::fs::write(&out, format!("[{}]", rows.join(",")))?;
             let mut allcov = vec![false; tex.len()];
@@ -687,6 +699,32 @@ fn main() -> Result<()> {
                     println!("select: debug best cam {} facing {:.2} u {:.3} v {:.3} px {} py {} mask {} d.z {:.4} z {:.4} tol {:.4}",
                              bi, bf, u, v, px, py, d.mask[idx], d.z[idx], zz, tol);
                 }
+            }
+            {
+                // how much of each square panel the model actually uses, and what aspect
+                // would fit it: this is the wasted-green problem
+                let mut tot_area = 0f32;
+                for (k, &ci) in chosen.iter().enumerate() {
+                    let cam = &cams[ci];
+                    let (mut u0, mut u1, mut v0, mut v1) = (1f32, 0f32, 1f32, 0f32);
+                    for (ti, tx) in tex.iter().enumerate() {
+                        if !allcov[ti] { continue; }
+                        let _ = ti;
+                        let (x, y, _) = cam.project(tx.p);
+                        let u = 0.5 + x / cam.scale; let v = 0.5 + y / cam.scale;
+                        u0 = u0.min(u); u1 = u1.max(u); v0 = v0.min(v); v1 = v1.max(v);
+                    }
+                    let (du, dv) = (u1 - u0, v1 - v0);
+                    tot_area += du * dv;
+                    if k < 16 {
+                        println!("  cam {:2} az {:5.1} el {:+5.1}: bbox {:.2} x {:.2} of frame (aspect {:.2}:1), fills {:.0}%",
+                                 k, (ci as f32 * 137.507) % 360.0,
+                                 (1.0 - 2.0*(ci as f32 + 0.5)/candidates as f32).clamp(-1.0,1.0).asin().to_degrees(),
+                                 du, dv, du.max(dv)/du.min(dv).max(1e-3), 100.0*du*dv);
+                    }
+                }
+                println!("select: mean panel fill {:.1}% -> a tight re-frame would cut sheet area by ~{:.1}x",
+                         100.0*tot_area/chosen.len().max(1) as f32, chosen.len() as f32/tot_area.max(1e-3));
             }
             println!("select: wrote {} cameras -> {}; union coverage {:.1}% of texels",
                      chosen.len(), out.display(),

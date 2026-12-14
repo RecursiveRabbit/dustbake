@@ -13,16 +13,36 @@ def main():
             prompt = PREFIX + prompt  # let the graph use its own default; a long prompt steers the palette
     w, h = [int(v) for v in res.lower().split('x')]
     name = comfy.upload(src)
-    g = graph(name, prompt=(prompt if prompt else None), res=w, res_h=h, seed=7)
-    pid = comfy._post('/prompt', {"prompt": g, "client_id": "dustbake-run"})['prompt_id']
-    print('moss: submitted', pid[:8], res)
+    def submit(w, h):
+        g = graph(name, prompt=(prompt if prompt else None), res=w, res_h=h, seed=7)
+        pid = comfy._post('/prompt', {"prompt": g, "client_id": "dustbake-run"})['prompt_id']
+        print('moss: submitted', pid[:8], f'{w}x{h}')
+        return pid
+
+    pid = submit(w, h)
     t0 = time.time()
+    resets = 0
     while time.time() - t0 < 900:
-        hist = json.loads(comfy._get('/history/' + pid).decode())
+        try:
+            hist = json.loads(comfy._get('/history/' + pid).decode())
+        except Exception as ex:
+            # ComfyUI restarts itself after a CUDA OOM; give it a moment and resubmit once
+            resets += 1
+            if resets > 2:
+                print('moss: server connection failed twice:', ex); return 3
+            print('moss: connection lost, waiting 20s and resubmitting (attempt', resets, ')')
+            time.sleep(20)
+            pid = submit(w, h); t0 = time.time(); continue
         if pid in hist:
             e = hist[pid]
             if e.get('status', {}).get('status_str') == 'error':
-                print('moss: ERROR', json.dumps(e.get('status'))[:400]); return 2
+                blob = json.dumps(e.get('status'))
+                if 'out of memory' in blob.lower() and w > 512:
+                    # another job is holding VRAM; halve and try once
+                    w, h = w // 2, h // 2
+                    print('moss: out of memory at', f'{w*2}x{h*2}', '-> retrying at', f'{w}x{h}')
+                    pid = submit(w, h); t0 = time.time(); continue
+                print('moss: ERROR', blob[:400]); return 2
             imgs = [im for n in e.get('outputs', {}).values() for im in n.get('images', [])]
             if imgs:
                 comfy.download(imgs[0], out)

@@ -76,7 +76,7 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Vote { Median, Min, Best, Weighted, HeadOn }
+pub enum Vote { Median, Min, Best, Weighted, HeadOn, WMedian }
 
 pub struct BakeReport {
     pub atlas: Vec<[f32; 3]>,
@@ -84,6 +84,10 @@ pub struct BakeReport {
     pub direct: Vec<u8>,
     /// number of cameras that voted for each texel
     pub counts: Vec<u32>,
+    /// 1 where the colour came from neighbour propagation
+    pub filled: Vec<u8>,
+    /// 1 where the colour came from the global fallback (no connected observation)
+    pub fallback: Vec<u8>,
 }
 
 pub struct Sheet {
@@ -146,16 +150,40 @@ impl Bake {
         let mut counts = vec![0u32; self.atlas * self.atlas];
         let (mut r_proj, mut r_mask, mut r_depth, mut r_key, mut r_back, mut r_auto) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
         let (mut n_att, mut n_acc) = (0usize, 0usize);
+        let mut r_vis = 0usize;
+        let mut r_unc = 0usize;
         let dump = std::env::var("DUSTBAKE_SAMPLES").ok();
         let mut recs: Vec<String> = Vec::new();
         let stride: usize = std::env::var("DUSTBAKE_SAMPLE_STRIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(997);
+
+        // Read once, not per texel or per sample: these were millions of locked
+        // environment reads and a fresh Vec allocation for every accepted sample.
+        let only: Option<usize> = std::env::var("DUSTBAKE_ONLY_CAM").ok().and_then(|v| v.parse().ok());
+        let noback = std::env::var("DUSTBAKE_NOBACK").ok().as_deref() == Some("1");
+        let noreg = std::env::var("DUSTBAKE_NOREG").ok().as_deref() == Some("1");
+        let flipu = std::env::var("DUSTBAKE_SHEETFLIPU").ok().as_deref() == Some("1");
+        let flipv = std::env::var("DUSTBAKE_SHEETFLIP").ok().as_deref() == Some("1");
+        let nomask = std::env::var("DUSTBAKE_NOMASKR").ok().as_deref() == Some("1");
+        let cweights: Vec<f32> = std::env::var("DUSTBAKE_CAM_WEIGHTS").ok()
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_default();
+        // per-view vote-count maps: a texel a view never voted on does not accept that
+        // view's sample. This is visibility without a threshold or a light rig.
+        let gate: Option<Vec<Vec<u8>>> = std::env::var("DUSTBAKE_GATE_DIR").ok().map(|dir| {
+            (0..self.views.len()).map(|i| {
+                let p = format!("{}/lit_{}_counts.png", dir, i);
+                let im = image::open(&p).unwrap_or_else(|e| panic!("gate map {}: {}", p, e)).to_luma8();
+                assert_eq!(im.width() as usize, self.atlas, "gate map {} has wrong size", p);
+                im.into_raw()
+            }).collect()
+        });
+        if gate.is_some() { eprintln!("gate: {} count maps at {}^2", self.views.len(), self.atlas); }
         let a = self.atlas;
         let mut atlas = vec![[0.0f32; 3]; a * a];
         let mut painted = vec![0u8; a * a];
         for (ti, t) in texels.iter().enumerate() {
             let mut votes: Vec<[f32; 3]> = Vec::with_capacity(self.views.len());
             let mut weights: Vec<f32> = Vec::with_capacity(self.views.len());
-            let only: Option<usize> = std::env::var("DUSTBAKE_ONLY_CAM").ok().and_then(|v| v.parse().ok());
             for (i, vr) in self.views.iter().enumerate() {
                 if let Some(k) = only { if i != k { continue; } }
                 let cam = &vr.cam;
@@ -164,7 +192,9 @@ impl Bake {
                 let cell_w = sh.w / sh.cols;
                 let cell_h = sh.h / sh.rows;
                 n_att += 1;
-                let noback = std::env::var("DUSTBAKE_NOBACK").ok().as_deref() == Some("1");
+                if let Some(g) = &gate {
+                    if g[i][t.y as usize * a + t.x as usize] == 0 { r_unc += 1; continue; }
+                }
                 if !noback && t.n[0] * cam.fwd[0] + t.n[1] * cam.fwd[1] + t.n[2] * cam.fwd[2] > 0.0 {
                     r_back += 1; continue;
                 }
@@ -173,7 +203,6 @@ impl Bake {
                 let (ud, vd) = (0.5 + x / cam.scale, 0.5 + y / cam.scale);
                 // generated frame (where the generator drew it)
                 let mut u = ud; let mut v = vd;
-                let noreg = std::env::var("DUSTBAKE_NOREG").ok().as_deref() == Some("1");
                 let r = &vr.reg;
                 if !noreg && r[1] - r[0] > 1e-4 && r[3] - r[2] > 1e-4 {
                     u = (ud - r[0]) / (r[1] - r[0]) * (r[5] - r[4]) + r[4];
@@ -185,22 +214,25 @@ impl Bake {
                 let py = (((1.0 - vd) * d.size as f32) as usize).min(d.size - 1);
                 let idx = py * d.size + px;
                 if d.mask[idx] == 0 { r_mask += 1; continue; }
-                if z > d.z[idx] + self.depth_tol { r_depth += 1; continue; } // hidden behind what this camera saw
+                // Visibility tolerance. A fixed metric value is meaningless: at 512 px an
+                // ortho frame of 106 mm makes one pixel 0.2 mm, so a 20 mm tolerance let a
+                // surface nearly 2 cm behind the front-most one take its colour (85% of all
+                // observed disagreements). Default is scale-aware: ~1.5 pixel widths.
+                let tol = if self.depth_tol > 0.0 { self.depth_tol }
+                          else { cam.scale / d.size as f32 * 1.5 };
+                if z > d.z[idx] + tol { r_depth += 1; continue; }
                 // deterministic per-view offset: disagreement becomes grime, not error
                 let (jx, jy) = if self.jitter > 0.0 {
                     let a = (i as f32 * 12.9898 + 78.233).sin() * 43758.5453;
                     let b = (i as f32 * 39.3467 + 11.135).sin() * 24634.6345;
                     ((a.fract() - 0.5) * 2.0 * self.jitter, (b.fract() - 0.5) * 2.0 * self.jitter)
                 } else { (0.0, 0.0) };
-                let flipu = std::env::var("DUSTBAKE_SHEETFLIPU").ok().as_deref() == Some("1");
                 let ux0 = if flipu { 1.0 - u } else { u };
                 let ux = ((ux0 * cell_w as f32) + jx).max(0.0).min(cell_w as f32 - 1.0) as usize;
-                let flipv = std::env::var("DUSTBAKE_SHEETFLIP").ok().as_deref() == Some("1");
                 let vy = if flipv { v } else { 1.0 - v };
                 let uy = (((vy * cell_h as f32) + jy).max(0.0).min(cell_h as f32 - 1.0)) as usize;
                 let sx = (vr.panel % sh.cols) * cell_w + ux;
                 let sy = (vr.panel / sh.cols) * cell_h + uy;
-                let nomask = std::env::var("DUSTBAKE_NOMASKR").ok().as_deref() == Some("1");
                 if let Some(m) = &sh.mask {
                     if !nomask && m[sy * sh.w + sx] == 0 { r_auto += 1; continue; }
                 }
@@ -223,12 +255,12 @@ impl Bake {
                     let kd = ((c[0] - sh.key[0]).powi(2) + (c[1] - sh.key[1]).powi(2) + (c[2] - sh.key[2]).powi(2)).sqrt();
                     if kd < sh.key_tol { r_key += 1; continue; }
                 }
-                // per-camera weight: set by the operator, not derived from geometry
-                let cweights: Vec<f32> = std::env::var("DUSTBAKE_CAM_WEIGHTS").ok()
-                    .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
-                    .unwrap_or_default();
-                let wt = cweights.get(i).copied().unwrap_or(1.0);
-                if wt <= 0.0 { continue; }
+                let cw_ = cweights.get(i).copied().unwrap_or(1.0);
+                if cw_ <= 0.0 { continue; }
+                // pixels this polygon occupies in this view scale with |cos| under
+                // orthographic projection: that is the vote's information content
+                let face = -(t.n[0]*cam.fwd[0] + t.n[1]*cam.fwd[1] + t.n[2]*cam.fwd[2]);
+                let wt = cw_ * face.max(0.05);
                 votes.push(c); weights.push(wt); n_acc += 1;
             }
             let in_region = self.region.map(|r| {
@@ -245,6 +277,21 @@ impl Bake {
                     }
                 }
                 Vote::Best => votes.first().copied(),
+                Vote::WMedian => {
+                    if votes.is_empty() { None } else {
+                        let tot: f32 = weights.iter().sum();
+                        let mut out = [0f32; 3];
+                        for k in 0..3 {
+                            let mut pairs: Vec<(f32, f32)> =
+                                votes.iter().zip(weights.iter()).map(|(c, w)| (c[k], *w)).collect();
+                            pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                            let mut acc = 0.0f32; let mut val = pairs[0].0;
+                            for (v, w) in &pairs { acc += *w; if acc >= tot * 0.5 { val = *v; break; } }
+                            out[k] = val;
+                        }
+                        Some(out)
+                    }
+                }
                 Vote::HeadOn => {
                     let mut bi = 0usize; let mut bw = -1.0f32;
                     for (k, w) in weights.iter().enumerate() { if *w > bw { bw = *w; bi = k; } }
@@ -266,30 +313,86 @@ impl Bake {
                 atlas[i] = m; painted[i] = 1; direct[i] = 1; counts[i] = votes.len() as u32;
             }
         }
-        self.fill(&mut atlas, &mut painted);
+        // fill only through texels inside a UV island: crossing the island margin is
+        // how one part's colour bleeds onto another's unseen surfaces
+        let mut inside = vec![0u8; a * a];
+        for t in texels { inside[t.y as usize * a + t.x as usize] = 1; }
+        let raw = std::env::var("DUSTBAKE_NOFILL").ok().as_deref() == Some("1");
+        // Bound propagation: unbounded dilation turns a large unobserved region into
+        // triangles and starbursts where four colour fronts meet along diagonals.
+        let max_passes: usize = std::env::var("DUSTBAKE_FILL_PASSES").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(12);
+        if !raw { self.fill(&mut atlas, &mut painted, &inside, max_passes); }
+        let filled: Vec<u8> = atlas.iter().zip(direct.iter())
+            .map(|(_, d)| if *d == 1 { 0 } else { 1 }).collect();
+        // Anything still unpainted after convergence gets the median of the painted
+        // texels, not the nearest neighbour: nearest can be a different material
+        // (the pin's end faces were filled from the dark case and read as a black dot).
+        let mut fallback = vec![0u8; a * a];
+        if !raw {
+            // Unknown means no camera was pointed at it, which in practice means occluded.
+            // So: take the DARKEST painted pixel nearby, darken it further and add grain.
+            // A global median produced plausible-but-wrong surfaces (a red blotch under the
+            // rocker that no camera could see); an honest shadow reads as shadow.
+            let rad = std::env::var("DUSTBAKE_FALLBACK_RADIUS").ok()
+                .and_then(|v| v.parse().ok()).unwrap_or(8usize);
+            let darken = std::env::var("DUSTBAKE_FALLBACK_DARKEN").ok()
+                .and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.55);
+            let mut order: Vec<(usize, f32)> = Vec::new();
+            for i in 0..a * a { if painted[i] == 1 {
+                let l = atlas[i][0] + atlas[i][1] + atlas[i][2];
+                order.push((i, l));
+            }}
+            order.sort_by(|x, y| x.1.total_cmp(&y.1));
+            let global_dark = order.first().map(|(i, _)| atlas[*i]).unwrap_or([0.05, 0.05, 0.05]);
+            for y in 0..a { for x in 0..a {
+                let i = y * a + x;
+                if painted[i] == 1 || inside[i] == 0 { continue; }
+                let mut best: Option<(f32, [f32; 3])> = None;
+                for dy in -(rad as i32)..=(rad as i32) {
+                    for dx in -(rad as i32)..=(rad as i32) {
+                        let nx = x as i32 + dx; let ny = y as i32 + dy;
+                        if nx < 0 || ny < 0 || nx >= a as i32 || ny >= a as i32 { continue; }
+                        let j = ny as usize * a + nx as usize;
+                        if painted[j] == 0 { continue; }
+                        let l = atlas[j][0] + atlas[j][1] + atlas[j][2];
+                        if best.map_or(true, |(bl, _)| l < bl) { best = Some((l, atlas[j])); }
+                    }
+                }
+                let base = best.map(|(_, c)| c).unwrap_or(global_dark);
+                // deterministic grain so a large unknown region does not read as flat paint
+                let hsh = ((x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663)) % 1000;
+                let g = (hsh as f32 / 1000.0 - 0.5) * 0.10;
+                for k in 0..3 { atlas[i][k] = (base[k] * darken + g).clamp(0.0, 1.0); }
+                fallback[i] = 1;
+            }}
+        }
         if let Some(path) = dump {
             let mut out = String::from("tx,ty,px,py,pz,cam,u,v,ud,vd,z,sr,sg,sb,stage\n");
             for r in &recs { out.push_str(r); out.push_str(",accept\n"); }
             let _ = std::fs::write(path, out);
         }
         let sum = r_proj + r_mask + r_back + r_depth + r_key + r_auto;
-        eprintln!("attempts {} = accept {} + proj {} + mask {} + back {} + depth {} + key {} + automask {}  conserved {}",
-                  n_att, n_acc, r_proj, r_mask, r_back, r_depth, r_key, r_auto, n_att == n_acc + sum);
-        BakeReport { atlas, direct, counts }
+        eprintln!("attempts {} = accept {} + proj {} + mask {} + back {} + depth {} + key {} + automask {} + shadow {} + ungated {}  conserved {}",
+                  n_att, n_acc, r_proj, r_mask, r_back, r_depth, r_key, r_auto, r_vis, r_unc, n_att == n_acc + sum);
+        BakeReport { atlas, direct, counts, filled, fallback }
     }
 
     /// Dilate colour into texels no camera saw. Counted, never hidden.
-    fn fill(&self, atlas: &mut [[f32; 3]], painted: &mut [u8]) {
+    fn fill(&self, atlas: &mut [[f32; 3]], painted: &mut [u8], inside: &[u8], max_passes: usize) {
         let a = (atlas.len() as f64).sqrt() as usize;
-        // Fill until nothing changes: a bounded number of passes leaves holes in the
-        // atlas, and holes break both the model and any layered document built on it.
-        for _ in 0..1024 {
+        // Propagation is bounded (DUSTBAKE_FILL_PASSES, default 12): unbounded dilation
+        // turns a large unobserved region into triangular fronts and starbursts where four
+        // colours meet along diagonals. Whatever stays unpainted here becomes the explicit
+        // global fallback, which is reported separately rather than disguised as data.
+        for _ in 0..max_passes {
             let mut changed = false;
             let src = atlas.to_vec();
         let src_painted = painted.to_vec();
             for y in 0..a {
                 for x in 0..a {
                     let i = y * a + x;
+                    if inside[i] == 0 { continue; }
                     if painted[i] == 1 { continue; }
                     let mut acc = [0.0; 3];
                     let mut n = 0.0;
@@ -318,6 +421,7 @@ pub fn auto_mask(sheet: &[u8], w: usize, h: usize, cols: usize, rows: usize, tol
     use std::collections::HashMap;
     let (cw, ch) = (w / cols, h / rows);
     let mut bg = vec![0u8; w * h];
+    let mut seen = vec![0u8; w * h];
     for r in 0..rows {
         for c in 0..cols {
             let (x0, y0) = (c * cw, r * ch);
@@ -345,6 +449,10 @@ pub fn auto_mask(sheet: &[u8], w: usize, h: usize, cols: usize, rows: usize, tol
             let mut stack: Vec<(usize, usize)> = Vec::new();
             for x in x0..x0 + cw { stack.push((x, y0)); stack.push((x, y0 + ch - 1)); }
             for y in y0..y0 + ch { stack.push((x0, y)); stack.push((x0 + cw - 1, y)); }
+            // Mark on push, not on pop: the naive version pushed every neighbour and
+            // re-tested the same rejected pixels thousands of times.
+            seen.fill(0);
+            for &(x, y) in stack.iter() { if x < w && y < h { seen[y * w + x] = 1; } }
             while let Some((x, y)) = stack.pop() {
                 if x < x0 || y < y0 || x >= x0 + cw || y >= y0 + ch { continue; }
                 let i = y * w + x;
@@ -355,10 +463,14 @@ pub fn auto_mask(sheet: &[u8], w: usize, h: usize, cols: usize, rows: usize, tol
                        + (sheet[o + 2] as f32 / 255.0 - key[2]).powi(2)).sqrt();
                 if d > tol { continue; }
                 bg[i] = 1;
-                if x > 0 { stack.push((x - 1, y)); }
-                if x + 1 < w { stack.push((x + 1, y)); }
-                if y > 0 { stack.push((x, y - 1)); }
-                if y + 1 < h { stack.push((x, y + 1)); }
+                let mut push = |x: usize, y: usize, st: &mut Vec<(usize, usize)>| {
+                    let j = y * w + x;
+                    if seen[j] == 0 { seen[j] = 1; st.push((x, y)); }
+                };
+                if x > 0 { push(x - 1, y, &mut stack); }
+                if x + 1 < w { push(x + 1, y, &mut stack); }
+                if y > 0 { push(x, y - 1, &mut stack); }
+                if y + 1 < h { push(x, y + 1, &mut stack); }
             }
         }
     }

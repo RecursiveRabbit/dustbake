@@ -183,7 +183,7 @@ fn finish_atlas(atlas: usize, report: bake::BakeReport, covered: usize, out: &Pa
         let mx = *report.counts.iter().max().unwrap_or(&1) as f32;
         for y in 0..a { for x in 0..a {
             let i = y * a + x;
-            let o = ((a - 1 - y) * a + x) * 3;             // one frame for both diagnostics
+            let o = (y * a + x) * 3;                        // same frame as the atlas
             let j = o;
             let direct = report.direct[i] == 1;
             cov[j] = if direct { 255 } else if at[i].iter().sum::<f32>() > 0.0 { 90 } else { 0 };
@@ -193,16 +193,41 @@ fn finish_atlas(atlas: usize, report: bake::BakeReport, covered: usize, out: &Pa
         }}
         let _ = image::save_buffer(out.with_file_name(format!("{}_coverage.png", out.file_stem().unwrap().to_string_lossy())), &cov, a as u32, a as u32, image::ColorType::Rgb8);
         let _ = image::save_buffer(out.with_file_name(format!("{}_counts.png", out.file_stem().unwrap().to_string_lossy())), &cnt, a as u32, a as u32, image::ColorType::Rgb8);
+        {
+            // observability is a first-class output: observed / propagated / fallback
+            let stem = out.file_stem().unwrap().to_string_lossy().to_string();
+            let mut fmap = vec![0u8; a * a * 3];
+            for y in 0..a { for x in 0..a {
+                let i = y * a + x; let o = (y * a + x) * 3;
+                let v = if report.direct[i] == 1 { 255 }
+                        else if report.filled[i] == 1 && report.fallback[i] == 0 { 128 }
+                        else { 40 };
+                fmap[o] = v; fmap[o + 1] = v; fmap[o + 2] = v;
+            }}
+            let _ = image::save_buffer(out.with_file_name(format!("{}_observability.png", stem)), &fmap, a as u32, a as u32, image::ColorType::Rgb8);
+            let fb: Vec<u8> = report.fallback.iter().map(|v| if *v == 1 { 255 } else { 0 }).collect();
+            let _ = image::save_buffer(out.with_file_name(format!("{}_fallback.png", stem)), &fb, a as u32, a as u32, image::ColorType::L8);
+            let d = report.direct.iter().filter(|v| **v == 1).count();
+            let fl = report.filled.iter().zip(report.fallback.iter()).filter(|(f, b)| **f == 1 && **b == 0).count();
+            let fb2 = report.fallback.iter().filter(|v| **v == 1).count();
+            println!("observability: direct {} ({:.1}%) propagated {} fallback {} of {} occupied",
+                     d, 100.0 * d as f32 / (a * a) as f32, fl, fb2, d + fl + fb2);
+        }
         let nd = report.direct.iter().filter(|v| **v == 1).count();
         let mut hist = [0usize; 17];
         for &c in &report.counts { if c > 0 { hist[(c.min(16)) as usize] += 1; } }
         println!("coverage: {} direct texels ({:.1}%), max {} votes; histogram {:?}",
                  nd, 100.0 * nd as f32 / (a * a) as f32, mx as u32, &hist[1..9]);
     }
-    // despill, matching the Blender oracle: knock green back to the max of r/b
-    for c in at.iter_mut() {
-        let rb = c[0].max(c[2]);
-        if c[1] > rb + 0.05 { c[1] = rb + 0.05; }
+    // despill, matching the Blender oracle: knock green back to the max of r/b.
+    // OFF by default: it rewrites legitimate greens (a pure (0,255,0) plane exports as
+    // (0,12,0)) and it invalidated the face-colour reproduction test. Enable with
+    // DUSTBAKE_DESPILL=1 when the sheet really does have a green fringe.
+    if std::env::var("DUSTBAKE_DESPILL").ok().as_deref() == Some("1") {
+        for c in at.iter_mut() {
+            let rb = c[0].max(c[2]);
+            if c[1] > rb + 0.05 { c[1] = rb + 0.05; }
+        }
     }
     // look knobs: preset overrides, then explicit ones
     let (mut jit, mut mot, mut dit, mut fill) = (jitter, mottle, dither, 96usize);
@@ -381,9 +406,9 @@ fn main() -> Result<()> {
                 sheet: 0, panel: i, cam: cs[i], depth: depths[i].clone(), reg: reg[i],
             }).collect();
             let b = bake::Bake {
-                region, vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, "weighted" => bake::Vote::Weighted, "headon" => bake::Vote::HeadOn, _ => bake::Vote::Median },
+                region, vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, "weighted" => bake::Vote::Weighted, "headon" => bake::Vote::HeadOn, "wmedian" => bake::Vote::WMedian, _ => bake::Vote::Median },
                 jitter, sheets: vec![sheet_obj], views, atlas,
-                depth_tol: std::env::var("DUSTBAKE_DEPTH_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.02),
+                depth_tol: std::env::var("DUSTBAKE_DEPTH_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             };
             let tx = bake::texels(&meshes, atlas);
             let report = b.run_report(&tx);
@@ -399,7 +424,7 @@ fn main() -> Result<()> {
             let kv: Vec<f32> = key.split(',').map(|s| s.trim().parse().unwrap_or(0.0)).collect();
             let key3 = [kv[0], kv[1], kv[2]];
             let ktol = std::env::var("DUSTBAKE_KEY_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(key_tol);
-            let dtol = std::env::var("DUSTBAKE_DEPTH_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.02);
+            let dtol = std::env::var("DUSTBAKE_DEPTH_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
             let mut sheets: Vec<bake::Sheet> = Vec::new();
             let mut views: Vec<bake::ViewRef> = Vec::new();
             let mut total_views = 0usize;
@@ -618,6 +643,16 @@ fn main() -> Result<()> {
                        "--atlas", &atlas.to_string(), "--vote", "median"])
                 .env("DUSTBAKE_MANIFEST", &cams).status()?;
             if !st.success() { return Err(anyhow::anyhow!("bake failed")); }
+
+            // layered document: consensus + one full atlas per camera, for hand repair
+            if std::env::var("DUSTBAKE_LAYERS").ok().as_deref() != Some("0") {
+                let st = std::process::Command::new("python3")
+                    .args(["tools/build_layers.py"]).arg("--glb").arg(&model)
+                    .arg("--sheet").arg(&moss).arg("--cams").arg(&cams)
+                    .arg("--atlas").arg(&atlasp).arg("--out").arg(out.join("layers.ora"))
+                    .status();
+                match st { Ok(s) if s.success() => {}, _ => eprintln!("run: layer document failed (stills still produced)") }
+            }
 
             // finish: textured GLB, four 3/4 stills, turntable
             let st = std::process::Command::new("bx")

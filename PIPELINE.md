@@ -32,6 +32,14 @@ These were each discovered by breaking them. A change that violates one is a bug
    border colour per panel, flood-filled inward, eroded 2 px. A green object on a green
    field keeps its paint because paint is not reachable from the border.
 
+   This looks optimisable and is not. A chromatic test against the measured border
+   colour costs O(n) instead of a flood fill, and on a sample of five assets it rejects
+   exactly the same samples. It is still wrong: green is a legal object colour — green
+   buttons, green panels, painted trim — and proximity to the field colour cannot tell
+   "field" from "painted green surface". The connected version costs ~0 wall clock at
+   production size (fixed per view, while the sampler scales with texels), so there is
+   nothing to win and a whole class of objects to lose.
+
 6. **Everyone renders the mesh the baker used.** If `prep` re-unwraps, the depth
    views, the bake and every still must load that same prepared mesh. A renderer
    holding the original applies the atlas to a different UV layout, which presents as
@@ -43,7 +51,8 @@ These were each discovered by breaking them. A change that violates one is a bug
 
 | mode | rule | character |
 |---|---|---|
-| `median` (default) | per-channel median across views | suppresses inconsistent highlights, produces the "weathering"; softens fine detail |
+| `wmedian` (**default**) | median weighted by projected polygon area (\|cos θ\|) | same robustness as median, but the view that resolved the polygon most densely decides; +10-15 % local detail measured on three assets, and confirmed by eye: "edge detailing is much nicer, the surface has depth that's lacking, small detail is surviving" (dish and jukebox) |
+| `median` | per-channel median across views | suppresses inconsistent highlights, produces the "weathering"; softens fine detail |
 | `best` | first accepted sample | sharper, one camera's opinion everywhere |
 | `min` | darkest sample per channel | mutted, suppresses specular hard |
 | `weighted` | weighted mean, weights from `DUSTBAKE_CAM_WEIGHTS` | operator-controlled blend; a camera can be made to win |
@@ -62,6 +71,26 @@ camera) gives a document where erasing a layer reveals another complete image. W
 it as OpenRaster (`.ora`) — a zip with `mimetype` (stored, first), `stack.xml`,
 `data/layerNN.png`, `mergedimage.png`, `Thumbnails/thumbnail.png`. Krita opens it and
 saves `.kra`. Layers must be **full images** (no alpha masks) or erasing reveals holes.
+
+## Layered document (hand repair)
+
+Every run also writes `out/<name>/layers.ora`, an **OpenRaster** document (Krita opens
+it; save as `.kra` if preferred). It holds n+1 layers:
+
+- bottom: `consensus (median)`
+- above: one layer per camera, named with its azimuth and elevation, each a *complete*
+  atlas in which that camera won every vote it could
+
+Layers are deliberately **not masked**. The workflow is: find a region on the consensus
+that is blurred or wrong, erase it on that layer, and a whole alternative atlas is
+revealed underneath — then repeat until the best camera has supplied each area. Masking
+each layer to its own confident pixels defeats this, because erasing then reveals holes
+rather than another version.
+
+Cost: one bake per camera, so 16 extra bakes (~20 s each at 1024). `DUSTBAKE_LAYERS=0`
+skips it. `tools/build_layers.py` can also be run standalone against an existing
+`atlas.png` + `cams.json` + sheet. `--layer-size` caps the layer resolution (default
+1024) independently of the atlas.
 
 ## Tests
 
@@ -153,15 +182,44 @@ Describe materials, colour, wear and structure. Do **not** ask for legible text,
 numbers, dials or lettering — the generator cannot place them and they smear. If a
 marking must be crisp, it has to exist in geometry and show in the depth sheet.
 
+**Never ask for anything behind a transparent surface.** "Behind the glass, shelves of
+records and a red platter" produced a smeared mess: the geometry is a flat panel, so the
+interior existed only in the generated pixels, and each of the sixteen views invented its
+own parallax. The bake assumes every sample is a point on a surface; anything with depth
+depicted behind a transparent layer breaks that assumption and no vote mode can repair it.
+
+Describe glazing as opaque: tinted, frosted, dusty, reflective, scratched. If the object
+genuinely has a cavity, it has to exist in the geometry — otherwise the depth sheet shows
+a flat face and the generator is being asked to hallucinate depth that cannot align.
+
+**Mind the framing-to-description ratio.** The task framing is 69 characters; a
+description of "A jukebox." makes it 89, so the strongest signal in the prompt becomes
+"unlit textured game asset against a flat green background" and the model returns a
+neutral clay cabinet. Two or three sentences put the description at 200+ characters and
+it becomes the subject again. Short is good; *shorter than the boilerplate* is not.
+
+**Keep it to a few sentences.** A twelve-clause materials spec is counter-productive at
+512 px per view: the generator cannot honour that much surface detail, so the clauses add
+noise for the vote to average rather than detail. Three sentences naming the object, its
+main materials, two or three structural features, and one overall mood give a cleaner
+result than an exhaustive description. Measured example, same mesh and cameras: the long
+prompt scored higher on gradient energy (0.0053 vs 0.0048) and looked worse — the metric
+rewards grime, the eye rewards coherence. Short prompts also *add* structure the geometry
+lacks (a speaker grille appeared that the long prompt never got drawn).
+
 ## Cost and throughput
 
 Measured per model on this pod: prep ~3 s, 16 depth views ~5 s, **MOSS 94-110 s**,
 bake 15-30 s, finish (4 stills + 48-frame turntable) ~25 s. Roughly **2.5 min
 serial**, of which the generation is ~70 %.
 
-One GPU therefore caps out near **860 generations/day** if nothing else runs, and
-**550-650 finished assets/day** allowing for overhead and retries. Past that needs a
-second GPU or a smaller sheet — the generation size, not the bake, is the lever.
+The layered document (`layers.ora`, on by default) adds one bake per camera: ~16 x
+20 s at 1024, so **~4 min per asset** with layers against ~2.5 without. Set
+`DUSTBAKE_LAYERS=0` for bulk runs that do not need hand repair.
+
+One GPU therefore caps out near **860 generations/day** if nothing else runs:
+**550-650 finished assets/day** without layers, **350-400 with them**. Past that needs
+a second GPU or a smaller sheet — the generation size, not the bake, is the lever.
 
 Scaling is not a compute problem first. The failures in this project were
 *object-specific* (a box-projected UV layout, a single-mesh assumption, a display-only
@@ -177,13 +235,66 @@ bug), so at batch scale the acceptance gates have to do the judging:
 Any asset failing a gate should be flagged, not silently shipped. A thousand assets a
 day is worthless if 5 % are mis-mapped and nobody looked.
 
+## Per-view vote gate (visibility without a threshold)
+
+`DUSTBAKE_GATE_DIR=<dir>` loads `lit_<i>_counts.png` — the `_counts.png` written by a
+per-camera bake (`DUSTBAKE_ONLY_CAM=i`) — and refuses a view's sample for any texel that
+view never voted on. That is visibility per texel, from data the baker already produced:
+no light rig, no threshold, no mask sheet.
+
+Measured on the switch at atlas 512: accepts fall from 1,010,185 to 449,950 and direct
+coverage from 59.8 % to 39.1 % — the gate rejects 72 % of sample attempts that the depth
+test was allowing.
+
+Two things I got wrong, recorded so they are not repeated:
+
+- **The rejection telemetry does not conserve with the gate on.** `attempts` was
+  2,672,000 while accept + rejects summed to 2,812,000, which is impossible. The gate's
+  counter is being incremented on a path that does not also increment `n_att`; until
+  that is fixed, "ungated" in the telemetry line is not a rate.
+- **It did not reduce the red bleed under the rocker** (16.1 % → 16.4 % of atlas texels).
+  So that bleed is not caused by views voting on texels they could not see — it survives
+  gating, which points at fill or at the UV island of the recess itself.
+
+## Open defect: the bake does not reproduce its own input (2026-12-13)
+
+**SOLVED 2026-12-13 — the dominant cause was the visibility tolerance.** A fixed 20 mm
+depth tolerance on a 39 mm object is ~96 sheet pixels: a surface nearly 2 cm behind the
+front-most one still received the foreground's colour. 85 % of all observed disagreements
+were occluded samples.
+
+Depth tolerance is now **scale-aware by default** (`cam.scale / depth.size * 1.5`, about
+1.5 pixel widths); `DUSTBAKE_DEPTH_TOL` overrides it. Two other faults were found and fixed
+in the same pass: the `_coverage`/`_counts` diagnostics were still written with the pre-fix
+V flip, and the green despill ran unconditionally, rewriting legitimate greens (a (0,255,0)
+plane exported as (0,12,0)). Despill is now opt-in (`DUSTBAKE_DESPILL=1`).
+
+Face-colour test, atlas 512, per-texel comparison against the Blender-baked input atlas:
+
+| depth tolerance | sampled texels | identical (<8) | close (<40) | mean diff |
+|---|---|---|---|---|
+| 0.02 m (old default) | 156,754 | 28.2 % | 36.8 % | 116 |
+| 0.02 m, after the two fixes | 156,754 | 62.2 % | 64.7 % | 72 |
+| 0.002 m | 115,572 | 84.1 % | 85.2 % | 26 |
+| 0.0002 m | 106,979 | 90.4 % | 91.5 % | 13 |
+| scale-aware (now default) | 107,927 | 89.9 % | 91.1 % | 14 |
+
+Residual error is boundary sampling: with visibility correct, samples at least 2 px inside a
+UV island agree 92–99 %; the 32 px+ interiors that scored 42 % overall score 98 % once
+occlusion is removed. Correspondence mathematics was sound; the predicate was not.
+
 ## Known limits
 
-- Detail is limited by how many views see a surface and at what angle. A small emblem
-  on the far side of the object will be soft under `median`; that is the vote, not a
-  bug. Use `--region-best` or a per-camera layer.
-- Surfaces no camera sees are filled by dilation. 6 passes is the default halo;
-  report it (`filled` share) rather than hiding it.
+- **Detail can be lost in two different places, and they need different fixes.**
+  Measure first: gradient energy in the sheet panel, then in the bake of it.
+  - *Not in the sheet.* The generator did not draw it. The chair's cushion ribbing was
+    in the prompt and absent from the panels; no vote mode can recover what was never
+    drawn. This was misdiagnosed for several versions as a median artefact.
+  - *In the sheet, lost in the bake.* One camera resolved it at a glancing angle and the
+    vote outvoted it — the wolf emblem measured 0.0094 in the sheet, 0.0028 under median
+    and 0.0041 with one camera winning. `--region-best` or a per-camera layer fixes this.
+- Surfaces no camera sees are filled by dilation until nothing changes; report the
+  `filled` share rather than hiding it.
 - The baker assumes orthographic cameras and known framing. Perspective would need a
   different projection path.
 

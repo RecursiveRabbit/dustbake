@@ -517,6 +517,13 @@ function renderJob(job) {
     const log = fileLink(job, 'run.log'); log.textContent = 'run log';
     body.append(log);
   }
+  { // #1188: the persisted grade record — graded or not, said plainly
+    const g = job.grade || { graded: false };
+    const line = el('div', ''); line.className = 'files';
+    if (g.graded) { const a = el('a', 'grade record'); a.href = g.url || `/api/jobs/${job.id}/grade`; line.append('graded: ', a); }
+    else line.append('not graded');
+    body.append(line);
+  }
   box.append(body);
   return box;
 }

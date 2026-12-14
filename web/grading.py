@@ -29,6 +29,7 @@ Refusals are by name: `GradeRefused` for anything we could not measure, and
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -166,6 +167,69 @@ def _first_image(out_dir):
     return None
 
 
+def artifact_identity(run_dir, facts=None):
+    """The GLB that was graded: its name, sha256 and bytes (#1188).
+
+    A record says WHICH artifact it measured, so a second grade on a changed
+    file cannot masquerade as the first one."""
+    out = Path(run_dir) / "out"
+    name = (facts or {}).get("file") or "model_textured.glb"
+    path = out / name
+    if not path.is_file():
+        path = out / "model.glb"
+    h = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            h.update(chunk)
+    return {"glb": path.name, "sha256": h.hexdigest(), "bytes": path.stat().st_size}
+
+
+def _atomic_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(value, handle, indent=1, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def persist(run_dir, record):
+    """Write the record to out/grade.json; archive a DIFFERENT artifact's record first.
+
+    Returns the record as persisted (with `supersedes` when it replaced a record
+    made on another artifact).  History is preserved under out/grades/, never
+    silently overwritten."""
+    out = Path(run_dir) / "out"
+    path = out / "grade.json"
+    new_sha = (record.get("artifact") or {}).get("sha256")
+    old = None
+    if path.is_file():
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            old = None
+    supersedes = None
+    if isinstance(old, dict):
+        old_sha = (old.get("artifact") or {}).get("sha256")
+        if old_sha and new_sha and old_sha != new_sha:
+            at = old.get("at") if isinstance(old.get("at"), dict) else {}
+            stamp = str(at.get("value", "unknown")).replace(":", "").replace("-", "").replace("T", "-")[:18]
+            arch = out / "grades" / ("%s-%s.json" % (stamp or "unknown", old_sha[:12]))
+            _atomic_json(arch, old)
+            supersedes = {"archived": "grades/" + arch.name, "sha256": old_sha, "at": old.get("at")}
+    if supersedes:
+        record = dict(record)
+        record["supersedes"] = supersedes
+    _atomic_json(path, record)
+    return record
+
+
 def grade(run_dir):
     """One finished run directory -> one record. Raises GradeRefused / asset_facts.NoAtlas."""
     run_dir = Path(run_dir)
@@ -211,4 +275,5 @@ def grade(run_dir):
         "alignment": align,
         "says": says,
     }
+    record["artifact"] = artifact_identity(run_dir, facts)
     return assert_no_verdict(record)

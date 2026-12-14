@@ -108,6 +108,8 @@ OUTPUT_NAMES = {
     # consumes. Listed rather than globbed so a new output is a deliberate act.
     "atlas_counts.png", "atlas_coverage.png", "atlas_fallback.png", "atlas_observability.png",
     "contact_sheet.png", "metrics.json", "validator.json",
+    # the persisted grade record (#1188) — an explicit POST /grade writes it
+    "grade.json",
 }
 # Per-camera renders are named for their bearing, so they cannot be a literal list. Three digits
 # and a fixed prefix/suffix: an output name cannot escape the job's own out/ directory through this.
@@ -861,6 +863,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                             "POST /api/jobs/<id>/claim + reader token (claim an unowned job)",
                             "GET /api/flags", "GET /api/open", "GET /renders", "GET /open",
                             "GET /api/jobs/<id>/failure", "POST /repair {\"job\": \"<run id>\"}",
+                            "GET /api/jobs/<id>/grade",
                             "GET /api/jobs/<id>", "GET /api/jobs/<id>/files", "GET /api/jobs/<id>/files/<name>",
                             "GET /api/jobs/<id>/log"],
                 })
@@ -896,6 +899,21 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 if self.command != "HEAD":
                     self.wfile.write(body)
                 return None
+            gmatch = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/grade", path)
+            if gmatch:
+                run_dir = store.root / gmatch.group(1)
+                if not (run_dir / "status.json").is_file():
+                    return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
+                gpath = run_dir / "out" / "grade.json"
+                if not gpath.is_file():
+                    return self._json({"error": "not graded", "job": gmatch.group(1),
+                                       "grade_url": "/api/jobs/%s/grade" % gmatch.group(1)},
+                                      HTTPStatus.NOT_FOUND)
+                try:
+                    return self._json(json.loads(gpath.read_text(encoding="utf-8")))
+                except (OSError, json.JSONDecodeError) as exc:
+                    return self._json({"error": "grade record unreadable: %s" % exc},
+                                      HTTPStatus.INTERNAL_SERVER_ERROR)
             fmatch = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/failure", path)
             if fmatch:
                 run_dir = store.root / fmatch.group(1)
@@ -932,7 +950,19 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                         if log_path is None:
                             return self._json({"error": "log not found"}, HTTPStatus.NOT_FOUND)
                         return self._bytes(log_path.read_bytes(), "text/plain; charset=utf-8")
-                    return self._json(store.get(job_id))
+                    job = store.get(job_id)
+                    gpath = store.root / job_id / "out" / "grade.json"
+                    if gpath.is_file():
+                        try:
+                            g = json.loads(gpath.read_text(encoding="utf-8"))
+                        except (OSError, json.JSONDecodeError):
+                            g = {}
+                        job["grade"] = {"graded": True, "url": "/api/jobs/%s/grade" % job_id,
+                                        "graded_at": (g.get("at") or {}).get("value"),
+                                        "artifact_sha256": (g.get("artifact") or {}).get("sha256")}
+                    else:
+                        job["grade"] = {"graded": False, "url": "/api/jobs/%s/grade" % job_id}
+                    return self._json(job)
                 except (OSError, ValueError):
                     return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
             return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
@@ -979,7 +1009,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
             if not (run_dir / "status.json").is_file():
                 return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
             try:
-                record = grading.grade(run_dir)
+                record = grading.persist(run_dir, grading.grade(run_dir))
             except asset_facts.NoAtlas as exc:
                 return self._json({"error": "refused by name: %s" % exc}, HTTPStatus.UNPROCESSABLE_ENTITY)
             except grading.GradeRefused as exc:

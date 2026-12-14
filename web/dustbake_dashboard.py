@@ -17,6 +17,7 @@ import os
 import queue
 import re
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -80,6 +81,14 @@ def is_output_name(name: str) -> bool:
 PNG_1PX = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PzWvWQAAAABJRU5ErkJggg=="
 )
+
+
+def png_dimensions(path: Path) -> tuple[int, int]:
+    with path.open("rb") as handle:
+        data = handle.read(24)
+    if len(data) != 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        raise ValueError(f"not a readable PNG: {path}")
+    return struct.unpack(">II", data[16:24])
 
 
 def now() -> str:
@@ -333,11 +342,20 @@ class JobStore:
                     log.write("blend: conversion failed (exit %s)\n" % conv.returncode)
                     log.flush()
                     return conv.returncode or 4
+            # The core run path defaults MOSS to 2048x2048 even when the depth sheet is
+            # rectangular (#1148). Pass its resolution-input file explicitly until the core
+            # derives it itself: views uses four 512px columns and ceil(views/4) rows.
+            moss_rows = (int(job["views"]) + 3) // 4
+            moss_resolution = job_dir / "moss_resolution.txt"
+            moss_resolution.write_text(f"2048x{moss_rows * 512}", encoding="utf-8")
+            log.write("moss: explicit sheet resolution %s (depth grid 4x%d tiles)\n"
+                      % (moss_resolution.read_text(), moss_rows))
             # `dustbake run` takes OUT as a positional: run <model> --desc <d> <out>.
             # The repo README says --out and the binary refuses it (measured 2026-12-13).
             command = [
                 DUSTBAKE_BIN, "run", str(model), "--desc", job["description"],
                 str(out), "--views", str(job["views"]), "--atlas", str(job["atlas"]),
+                "--graph", str(moss_resolution),
             ]
             if COMFY_HOST:
                 command += ["--comfy", COMFY_HOST]
@@ -351,7 +369,16 @@ class JobStore:
                 for line in process.stdout:
                     log.write(line)
                     log.flush()
-                return process.wait(timeout=1800)
+                code = process.wait(timeout=1800)
+                if code == 0:
+                    depth_size = png_dimensions(out / "depth.png")
+                    moss_size = png_dimensions(out / "moss.png")
+                    if depth_size != moss_size:
+                        message = (f"postflight correspondence failure: depth sheet {depth_size} "
+                                   f"but MOSS sheet {moss_size}; the GLB is retained but not accepted")
+                        log.write(message + "\n")
+                        raise RuntimeError(message)
+                return code
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGTERM)
                 process.wait(timeout=15)

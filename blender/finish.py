@@ -40,6 +40,7 @@ light((ctr.x+2*size, ctr.y-2*size, ctr.z+2*size), 55*size*size, size)
 light((ctr.x-2*size, ctr.y-size, ctr.z+size), 18*size*size, size*1.5)
 cam_d=bpy.data.cameras.new('c'); cam=bpy.data.objects.new('c',cam_d); bpy.context.collection.objects.link(cam); sc.camera=cam
 cam_d.type='ORTHO'; cam_d.ortho_scale=size*1.45
+cam_d.clip_start=size*0.01; cam_d.clip_end=size*40   # default clip_end=100m clips any object bigger than ~25m
 for az in (45,135,225,315):
     a=math.radians(az); e=math.radians(18)
     d=Vector((math.cos(e)*math.cos(a), math.sin(e), math.cos(e)*math.sin(a)))

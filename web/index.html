@@ -190,6 +190,16 @@ async function open(row) {
     return false;
   };
   if (viewerUnavailable || FORCE_NO_GL) { useGif('no WebGL'); measure({ unavailable: true }); return; }
+  // A FAILED BAKE HAS A MODEL, AND IT MUST NOT BE PREVIEWED AS IF IT WERE GOOD. The row already says
+  // "no preview"; the peek says why, visibly, rather than doing nothing (silence is the deceptive
+  // state) and rather than loading a model the postflight rejected.
+  if (row.dataset.healthy === '0') {
+    place(row);
+    peek.hidden = false;
+    peek.dataset.state = 'bake FAILED — no model preview; the reason is on the row';
+    measure({ blockedByVerdict: true });
+    return;
+  }
   if (!viewer) {
     viewer = createViewer({ canvas: document.getElementById('peek-canvas'), compact: true });
     if (!viewer) { viewerUnavailable = true; useGif('no WebGL'); measure({ unavailable: true }); return; }
@@ -270,6 +280,11 @@ function renderJob(job) {
   const box = el('div', '');
   box.className = 'job';
   box.dataset.job = job.id;
+  // The job's own verdict travels with the row, because the PEEK needs it too: a failed bake keeps
+  // its model_textured.glb and `files` will serve it, so gating the poster alone leaves the hover
+  // rendering a healthy-looking model for an honest failure — measured on the live page 2026-12-14
+  // on job 3560208c6cdb, whose postflight says every view is empty and whose peek drew 1024 pixels.
+  box.dataset.healthy = (job.status === 'succeeded' && !(job.postflight && job.postflight.ok === false)) ? '1' : '0';
   box.tabIndex = 0;
   // A STILL poster on every row. The animated turntable is 2.2 MB — fine once, wrong on every
   // row at rest — so the row shows one fixed view (already produced by the pipeline) and only
@@ -286,12 +301,25 @@ function renderJob(job) {
   const shot = document.createElement('img');
   shot.loading = 'lazy';
   shot.alt = '';
-  if (shots.length) shot.src = `/api/jobs/${job.id}/files/${encodeURIComponent(shots[0])}`;
+  // Two serving-side facts from the API (dova, 2026-12-14):
+  //  * a 256px thumb exists for every finished view — ~5 KB instead of ~1 MB, so a long list is
+  //    cheap for real and not only for its first screen;
+  //  * a FAILED bake keeps its views and its gif (the postflight fails after the pipeline has
+  //    written them), so the poster must be gated on the job's own verdict, never on "the file
+  //    exists" — otherwise an honest failure shows a grey frame, the deceptive render this
+  //    ticket forbids.
+  const thumb = (job.files || []).find((n) => /^thumb_\d{3}\.jpg$/i.test(n));
+  const healthy = job.status === 'succeeded' && !(job.postflight && job.postflight.ok === false);
+  const candidates = [];
+  if (thumb) candidates.push(thumb);
+  for (const name of shots) candidates.push(name);
+  let at = 0;
+  if (healthy && candidates.length) shot.src = `/api/jobs/${job.id}/files/${encodeURIComponent(candidates[at])}`;
   else figure.classList.add('missing');
   shot.addEventListener('error', () => {
-    // One render failed — try the next the job listed before giving up on the row.
-    const rest = shots.slice(1);
-    if (rest.length) { shot.src = `/api/jobs/${job.id}/files/${encodeURIComponent(rest[0])}`; shots.shift(); return; }
+    // One poster failed — try the next the job listed before giving up on the row.
+    at += 1;
+    if (at < candidates.length) { shot.src = `/api/jobs/${job.id}/files/${encodeURIComponent(candidates[at])}`; return; }
     figure.classList.add('missing');
     shot.remove();
   });

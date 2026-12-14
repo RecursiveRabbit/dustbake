@@ -378,6 +378,15 @@ class JobStore:
                                    f"but MOSS sheet {moss_size}; the GLB is retained but not accepted")
                         log.write(message + "\n")
                         raise RuntimeError(message)
+                    # A render is not a success until it has been compared to the sheet MOSS
+                    # handed us. The module's numbers and floors are in web/postflight.py.
+                    from postflight import correspondence
+                    metrics = correspondence(out)
+                    log.write("postflight: " + json.dumps(metrics, sort_keys=True) + "\n")
+                    log.flush()
+                    self._update(job["id"], postflight=metrics)
+                    if not metrics["ok"]:
+                        raise RuntimeError("correspondence failure: " + "; ".join(metrics["failures"][:3]))
                 return code
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGTERM)

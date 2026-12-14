@@ -190,6 +190,16 @@ async function open(row) {
     return false;
   };
   if (viewerUnavailable || FORCE_NO_GL) { useGif('no WebGL'); measure({ unavailable: true }); return; }
+  // A FAILED BAKE HAS A MODEL, AND IT MUST NOT BE PREVIEWED AS IF IT WERE GOOD. The row already says
+  // "no preview"; the peek says why, visibly, rather than doing nothing (silence is the deceptive
+  // state) and rather than loading a model the postflight rejected.
+  if (row.dataset.healthy === '0') {
+    place(row);
+    peek.hidden = false;
+    peek.dataset.state = 'bake FAILED — no model preview; the reason is on the row';
+    measure({ blockedByVerdict: true });
+    return;
+  }
   if (!viewer) {
     viewer = createViewer({ canvas: document.getElementById('peek-canvas'), compact: true });
     if (!viewer) { viewerUnavailable = true; useGif('no WebGL'); measure({ unavailable: true }); return; }
@@ -270,6 +280,11 @@ function renderJob(job) {
   const box = el('div', '');
   box.className = 'job';
   box.dataset.job = job.id;
+  // The job's own verdict travels with the row, because the PEEK needs it too: a failed bake keeps
+  // its model_textured.glb and `files` will serve it, so gating the poster alone leaves the hover
+  // rendering a healthy-looking model for an honest failure — measured on the live page 2026-12-14
+  // on job 3560208c6cdb, whose postflight says every view is empty and whose peek drew 1024 pixels.
+  box.dataset.healthy = (job.status === 'succeeded' && !(job.postflight && job.postflight.ok === false)) ? '1' : '0';
   box.tabIndex = 0;
   // A STILL poster on every row. The animated turntable is 2.2 MB — fine once, wrong on every
   // row at rest — so the row shows one fixed view (already produced by the pipeline) and only

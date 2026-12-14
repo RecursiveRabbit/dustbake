@@ -820,6 +820,7 @@ fn main() -> Result<()> {
                     .args(["tools/build_layers.py"]).arg("--glb").arg(&model)
                     .arg("--sheet").arg(&moss).arg("--cams").arg(&cams)
                     .arg("--atlas").arg(&atlasp).arg("--out").arg(out.join("layers.ora"))
+                    .arg("--bin").arg(&exe)
                     .status();
                 match st { Ok(s) if s.success() => {}, _ => eprintln!("run: layer document failed (stills still produced)") }
             }

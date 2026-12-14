@@ -194,6 +194,52 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(head_status, 200)
         self.assertEqual(head_body, b"")
         self.assertIn(b"<html", page.lower())
+    def test_flag_records_the_users_verdict_beside_the_job(self):
+        """#1173: a flag is the user's verdict, stored per job and beside the record, never in it."""
+        job = self.store.create("tiny.glb", "a tiny chair", 4, 512, b"glb")
+        self.wait(job["id"])
+        status, stored = self.json_request(f"/api/jobs/{job['id']}/flag", "POST",
+                                           {"whats_wrong": "the arms are wrong", "by": "dova"},
+                                           origin=self.base)
+        self.assertEqual(status, 201)
+        self.assertEqual(stored["whats_wrong"], "the arms are wrong")
+        self.assertEqual(stored["by"], "dova")
+        self.assertEqual(stored["count"], 1)
+        # the measured record is untouched: status, exit_code, files stay
+        _, after = self.json_request(f"/api/jobs/{job['id']}")
+        self.assertEqual(after["status"], "succeeded")
+        self.assertEqual(after["exit_code"], 0)
+        self.assertEqual(after["flag"]["whats_wrong"], "the arms are wrong")
+        self.assertEqual(after["flag"]["count"], 1)
+        # every flag across jobs is one request away (the survey's read)
+        status, listing = self.json_request("/api/flags")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(listing["flags"]), 1)
+        self.assertEqual(listing["flags"][0]["job"], job["id"])
+        self.assertEqual(listing["flags"][0]["whats_wrong"], "the arms are wrong")
+        # a second flag appends (nothing overwritten)
+        status, again = self.json_request(f"/api/jobs/{job['id']}/flag", "POST",
+                                          {"whats_wrong": "still wrong"})
+        self.assertEqual(status, 201)
+        self.assertEqual(again["count"], 2)
+        self.assertIsNone(again["by"])
+        # an empty what's-wrong is refused by name; unknown job -> 404; foreign origin refused
+        status, err = self.json_request(f"/api/jobs/{job['id']}/flag", "POST", {"whats_wrong": "   "})
+        self.assertEqual(status, 400)
+        self.assertIn("whats_wrong", err["error"])
+        status, _ = self.json_request("/api/jobs/000000000000/flag", "POST", {"whats_wrong": "x"})
+        self.assertEqual(status, 404)
+        status, _ = self.json_request(f"/api/jobs/{job['id']}/flag", "POST", {"whats_wrong": "x"},
+                                      origin="https://attacker.invalid")
+        self.assertEqual(status, 403)
+
+    def test_renders_page_is_served(self):
+        """#1173: the page of successful renders exists and is HTML from this host."""
+        for path in ("/renders", "/renders.html"):
+            status, body = self.request(path)
+            self.assertEqual(status, 200, path)
+            self.assertIn(b"successful renders", body.lower())
+            self.assertIn(b"<html", body.lower())
 
 
 

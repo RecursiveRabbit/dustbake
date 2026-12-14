@@ -15,6 +15,12 @@ resulting atlas, GLB, depth sheet, spin and run log.
 - `POST /api/jobs` — accepts JSON `{filename, description, views, atlas, data_b64}` and
   returns `202` plus a job id. Models are limited to 32 MiB and filenames to a safe form.
 - `GET /api/jobs/<id>`, `/files`, `/files/<name>`, and `/log` — status and safe output reads.
+- `POST /api/jobs/<id>/flag` — accepts JSON `{whats_wrong, by?}` and returns `201`: the user's
+  verdict on a generation, stored **beside** the record in `<runs>/<id>/flag.json` (append-only,
+  with its own time and hand). A flag never changes `status`, `exit_code`, `postflight` or the
+  `/grade` record, and deletes nothing. `GET /api/jobs` carries the last flag as `job.flag`.
+- `GET /api/flags` — every flag across all jobs, newest first (ticket #1173: one request for the survey).
+- `GET /renders` — the page of successful generations shown as renders (thumb_*.jpg / view_*.png / spin.gif).
 
 One job runs at a time. Every status transition is written atomically to
 `<runs>/<id>/status.json`. A real run has a 30-minute timeout and its own process group.

@@ -238,18 +238,78 @@ class JobStore:
         self._write(job_id, job)
         return job
 
+    # --- flags (ticket #1173) -------------------------------------------------------------
+    # A flag is the USER'S verdict on a generation, and it lives BESIDE the record, never in
+    # it: its own file `flag.json` in the job directory. status, exit_code, postflight and the
+    # /grade record are untouched by a flag. Append-only: every flag keeps its time and hand.
+
+    def flag_path(self, job_id: str) -> Path:
+        if not SAFE_JOB_ID.fullmatch(job_id):
+            raise ValueError("Bad job id")
+        return self.root / job_id / "flag.json"
+
+    def read_flag(self, job_id: str) -> dict | None:
+        try:
+            with self.flag_path(job_id).open(encoding="utf-8") as handle:
+                value = json.load(handle)
+            return value if isinstance(value, dict) else None
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+
+    def add_flag(self, job_id: str, whats_wrong: str, by: str | None = None) -> dict:
+        self._read(job_id)   # ValueError on a bad id, OSError if there is no such job
+        text = (whats_wrong or "").strip()
+        if not text:
+            raise ValueError("whats_wrong must say what is wrong with the generation")
+        if len(text) > 2000:
+            raise ValueError("whats_wrong is limited to 2000 characters")
+        who = (by or "").strip()[:80] or None
+        record = self.read_flag(job_id) or {"job": job_id, "flags": []}
+        flags = record.get("flags") if isinstance(record.get("flags"), list) else []
+        entry = {"at": now(), "by": who, "whats_wrong": text}
+        flags = flags + [entry]
+        atomic_json(self.flag_path(job_id), {"job": job_id, "flags": flags})
+        return {"job": job_id, "at": entry["at"], "by": who, "whats_wrong": text, "count": len(flags)}
+
+    def flags(self) -> list[dict]:
+        """Every flag across every job, newest first: the survey's one-request read."""
+        rows = []
+        for path in self.root.glob("*/flag.json"):
+            try:
+                with path.open(encoding="utf-8") as handle:
+                    record = json.load(handle)
+            except (OSError, json.JSONDecodeError):
+                continue
+            job_id = path.parent.name
+            try:
+                job = self._read(job_id)
+            except (OSError, ValueError, json.JSONDecodeError):
+                job = {"id": job_id}
+            for entry in record.get("flags") or []:
+                rows.append({"job": job_id, "filename": job.get("filename"),
+                             "status": job.get("status"), "at": entry.get("at"),
+                             "by": entry.get("by"), "whats_wrong": entry.get("whats_wrong")})
+        return sorted(rows, key=lambda row: row.get("at") or "", reverse=True)
+
+    def _decorate(self, job: dict) -> dict:
+        """Attach the last flag to a job view. It is a separate field, never merged in."""
+        record = self.read_flag(job.get("id", ""))
+        flags = (record or {}).get("flags") or []
+        job["flag"] = dict(flags[-1], count=len(flags)) if flags else None
+        return job
+
     def list(self) -> list[dict]:
         jobs = []
         for path in self.root.glob("*/status.json"):
             try:
                 with path.open(encoding="utf-8") as handle:
-                    jobs.append(json.load(handle))
+                    jobs.append(self._decorate(json.load(handle)))
             except (OSError, json.JSONDecodeError):
                 continue
         return sorted(jobs, key=lambda job: job["created_at"], reverse=True)
 
     def get(self, job_id: str) -> dict:
-        return self._read(job_id)
+        return self._decorate(self._read(job_id))
 
     def files(self, job_id: str) -> list[str]:
         self._read(job_id)
@@ -567,11 +627,20 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
                     "docs": ["README.md", "PIPELINE.md", "NOTES.md", "generators/README.md"],
                     "api": ["GET /api/health", "GET /api/info", "GET /api/jobs", "POST /api/jobs",
                             "POST /grade {\"job\": \"<run id>\"}",
+                            "POST /api/jobs/<id>/flag {\"whats_wrong\": \"...\", \"by\": \"...\"}",
+                            "GET /api/flags", "GET /renders",
                             "GET /api/jobs/<id>", "GET /api/jobs/<id>/files", "GET /api/jobs/<id>/files/<name>",
                             "GET /api/jobs/<id>/log"],
                 })
             if path == "/api/jobs":
                 return self._json({"jobs": store.list()})
+            if path == "/api/flags":
+                return self._json({"flags": store.flags()})
+            if path in ("/renders", "/renders.html"):
+                page = REPO / "web" / "renders.html"
+                if not page.is_file():
+                    return self._json({"error": "renders.html is not installed"}, HTTPStatus.NOT_FOUND)
+                return self._bytes(page.read_bytes(), "text/html; charset=utf-8")
             bundle_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/bundle\.zip", path)
             if bundle_match:
                 try:
@@ -647,12 +716,35 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
                                   HTTPStatus.INTERNAL_SERVER_ERROR)
             return self._json(record)
 
+        def _flag(self, job_id: str) -> None:
+            """POST /api/jobs/<id>/flag {"whats_wrong": "...", "by": "..."} -> 201 (ticket #1173).
+
+            The user's verdict, recorded with a time and a hand, beside the measured record and
+            never in it: the job's status, exit_code, postflight and /grade record do not move.
+            """
+            try:
+                value = self._read_json()
+            except (ValueError, json.JSONDecodeError) as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            try:
+                stored = store.add_flag(job_id, str(value.get("whats_wrong") or ""),
+                                        str(value.get("by") or ""))
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            except OSError:
+                return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
+            return self._json(stored, HTTPStatus.CREATED)
+
         def do_POST(self) -> None:
             if not self._host_ok() or not self._origin_ok():
                 return self._json({"error": "origin not allowed"}, HTTPStatus.FORBIDDEN)
-            if urlsplit(self.path).path == "/grade":
+            path = urlsplit(self.path).path
+            if path == "/grade":
                 return self._grade()
-            if urlsplit(self.path).path != "/api/jobs":
+            flag_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/flag", path)
+            if flag_match:
+                return self._flag(flag_match.group(1))
+            if path != "/api/jobs":
                 return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             try:
                 value = self._read_json()

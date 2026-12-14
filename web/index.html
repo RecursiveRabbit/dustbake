@@ -34,6 +34,11 @@ button:disabled { opacity:.55; cursor:wait; }
 #peek canvas { display:block; width:100%; height:100%; }
 #peek::after { content:attr(data-state); position:absolute; left:8px; bottom:6px; font-size:11px; color:var(--muted); }
 .files { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; } .files a { font-size:13px; }
+.flag-line { border-left:3px solid var(--warn); padding:4px 10px; margin:8px 0; color:var(--warn); overflow-wrap:anywhere; }
+details.flag-box { margin-top:10px; } details.flag-box summary { cursor:pointer; color:var(--muted); font-size:13px; }
+details.flag-box form { display:grid; gap:8px; margin-top:8px; max-width:560px; } details.flag-box textarea { min-height:64px; }
+details.flag-box input { width:100%; background:#111612; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
+details.flag-box button { margin-top:0; width:max-content; }
 dl { display:grid; grid-template-columns:max-content 1fr; gap:5px 14px; margin:0; } dt { color:var(--muted); } dd { margin:0; overflow-wrap:anywhere; }
 code, pre { font-family:ui-monospace,SFMono-Regular,monospace; font-size:13px; } pre { overflow:auto; background:#111612; border:1px solid var(--line); border-radius:8px; padding:12px; }
 .notice { min-height:24px; margin-top:12px; color:var(--warn); }
@@ -44,7 +49,7 @@ code, pre { font-family:ui-monospace,SFMono-Regular,monospace; font-size:13px; }
 <main>
 <header>
   <div><h1>Dustbake</h1><p class="muted">The executive work surface: bake, inspect, download, and call the API.</p></div>
-  <a href="https://github.com/RecursiveRabbit/dustbake">source repository ↗</a>
+  <nav><a href="/renders">successful renders ↗</a> · <a href="http://100.64.0.1:3005/lark/dustbake">source repository ↗</a></nav>
 </header>
 
 <div class="grid">
@@ -93,7 +98,10 @@ POST /api/jobs             { filename, description, views, atlas, data_b64 }
 GET  /api/jobs/&lt;id&gt;
 GET  /api/jobs/&lt;id&gt;/files
 GET  /api/jobs/&lt;id&gt;/files/&lt;name&gt;
-GET  /api/jobs/&lt;id&gt;/log</pre>
+GET  /api/jobs/&lt;id&gt;/log
+POST /api/jobs/&lt;id&gt;/flag   { whats_wrong, by }
+GET  /api/flags
+GET  /renders</pre>
   <p class="muted">A successful POST returns <code>202</code> with a job id. Poll the job until <code>succeeded</code> or <code>failed</code>, then list its files.</p>
 </section>
 </main>
@@ -353,6 +361,49 @@ function renderJob(job) {
   const meta = el('p', `${job.views} views · atlas ${job.atlas} · created ${job.created_at}`);
   meta.className = 'muted';
   body.append(meta);
+  // A FLAG IS THE USER'S VERDICT, BESIDE THE MEASUREMENT (#1173): it never changes the status,
+  // the postflight or the grader record — it is stored per job with its own time and hand.
+  if (job.flag) {
+    const line = el('p', `⚑ flagged${job.flag.by ? ' by ' + job.flag.by : ''} — ${job.flag.whats_wrong}`);
+    line.className = 'flag-line';
+    line.title = `flagged ${job.flag.at}${job.flag.count > 1 ? ` · ${job.flag.count} flags` : ''}`;
+    body.append(line);
+  }
+  const flagDetails = document.createElement('details');
+  flagDetails.className = 'flag-box';
+  const flagSummary = document.createElement('summary');
+  flagSummary.textContent = job.flag ? 'Flag again' : 'Flag this generation as a failure';
+  flagDetails.append(flagSummary);
+  const flagForm = document.createElement('form');
+  const flagText = document.createElement('textarea');
+  flagText.placeholder = 'What is wrong with this generation?';
+  flagText.maxLength = 2000;
+  flagText.required = true;
+  const flagBy = document.createElement('input');
+  flagBy.type = 'text';
+  flagBy.placeholder = 'Your name (optional)';
+  flagBy.maxLength = 80;
+  const flagButton = el('button', 'Send flag');
+  flagButton.type = 'submit';
+  flagForm.append(flagText, flagBy, flagButton);
+  flagForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    flagButton.disabled = true;
+    try {
+      await api(`/api/jobs/${job.id}/flag`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+        body: JSON.stringify({ whats_wrong: flagText.value, by: flagBy.value }),
+      });
+      await refresh();
+    } catch (error) {
+      flagButton.disabled = false;
+      flagText.setCustomValidity(String(error.message || error));
+      flagText.reportValidity();
+    }
+  });
+  flagDetails.append(flagForm);
+  body.append(flagDetails);
   if (job.error) body.append(el('p', job.error));
   if (job.files && job.files.length) {
     const files = el('div', ''); files.className = 'files';
@@ -381,7 +432,7 @@ async function refresh() {
     // every row each time destroys the node under the pointer — which takes the hover preview
     // with it, and, worse, makes a row's identity a moving target: a click can land on the row
     // that replaced the one that was there. Compared on the fields the row actually renders.
-    const signature = result.jobs.map((job) => [job.id, job.status, job.error || '', (job.files || []).join(',')].join('|')).join(';');
+    const signature = result.jobs.map((job) => [job.id, job.status, job.error || '', (job.files || []).join(','), job.flag ? (job.flag.at + '#' + (job.flag.count || '')) : ''].join('|')).join(';');
     if (signature === lastSignature) return;
     const rebuilt = lastSignature !== '';
     lastSignature = signature;

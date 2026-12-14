@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dustbake — successful renders</title>
+<style>
+:root { color-scheme: dark; --bg:#111512; --panel:#1b211c; --ink:#eef4e9; --muted:#a5b2a3; --line:#354137; --accent:#9fe870; --warn:#ffd580; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui,-apple-system,sans-serif; }
+main { max-width:1180px; margin:auto; padding:28px 18px 60px; }
+header { display:flex; justify-content:space-between; align-items:end; gap:20px; border-bottom:1px solid var(--line); padding-bottom:22px; margin-bottom:22px; }
+h1 { margin:0; font-size:30px; letter-spacing:-.04em; } h2 { font-size:19px; margin:0 0 6px; }
+a { color:var(--accent); } .muted { color:var(--muted); font-size:14px; }
+.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:18px; }
+.render { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px; }
+.render-head { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; }
+.status { display:inline-block; border:1px solid var(--line); border-radius:99px; padding:2px 8px; font-size:12px; color:var(--accent); }
+.shots { display:grid; grid-template-columns:repeat(2, 1fr); gap:8px; margin-top:12px; }
+.shots figure { margin:0; position:relative; border:1px solid var(--line); border-radius:10px; overflow:hidden; background:#0d100e; aspect-ratio:1/1; }
+.shots img { width:100%; height:100%; object-fit:cover; display:block; }
+.shots figcaption { position:absolute; right:6px; bottom:4px; font-size:11px; color:var(--muted); background:#0008; padding:0 4px; border-radius:4px; }
+.turntable { margin-top:10px; } .turntable summary { cursor:pointer; color:var(--muted); font-size:13px; }
+.turntable img { width:100%; border:1px solid var(--line); border-radius:10px; margin-top:8px; }
+.links { margin-top:10px; font-size:14px; }
+.empty { color:var(--muted); }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div><h1>Dustbake — successful renders</h1><p class="muted">Every generation whose <code>status</code> is <code>succeeded</code>, shown as its own renders rather than a list of filenames.</p></div>
+  <nav><a href="/">work surface ↗</a></nav>
+</header>
+<p class="muted" id="count">reading…</p>
+<div id="renders" class="grid"></div>
+<p class="muted">Pictures are the job's own files: <code>thumb_*.jpg</code> when the run wrote one, otherwise <code>view_*.png</code>; the turntable is <code>spin.gif</code>. A flag on the work surface is a user's note recorded beside the job's record — it never changes this list.</p>
+</main>
+<script type="module">
+const api = async (path, options = {}) => {
+  const response = await fetch(path, options);
+  const value = await response.json();
+  if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
+  return value;
+};
+const el = (tag, text) => { const node = document.createElement(tag); node.textContent = text; return node; };
+
+function fileUrl(job, name) { return `/api/jobs/${job.id}/files/${encodeURIComponent(name)}`; }
+
+function card(job) {
+  const box = document.createElement('article');
+  box.className = 'render';
+  box.dataset.job = job.id;
+  const head = document.createElement('div');
+  head.className = 'render-head';
+  head.append(el('strong', job.filename));
+  const pf = job.postflight || null;
+  const status = el('span', (pf && pf.ok) ? 'generated · correspondence checked' : 'generated · files ready');
+  status.className = 'status';
+  head.append(status);
+  const meta = el('span', `${job.views} views · atlas ${job.atlas} · ${job.created_at}`);
+  meta.className = 'muted';
+  head.append(meta);
+  box.append(head, el('p', job.description));
+
+  const files = job.files || [];
+  const thumbs = files.filter((n) => /^thumb_\d{3}\.jpg$/i.test(n)).sort();
+  const views = files.filter((n) => /^view_\d{3}\.png$/i.test(n)).sort();
+  const shots = thumbs.length ? thumbs : views;
+  const grid = document.createElement('div');
+  grid.className = 'shots';
+  for (const name of shots) {
+    const figure = document.createElement('figure');
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.alt = `${job.filename} — ${name}`;
+    img.src = fileUrl(job, name);
+    const cap = el('figcaption', name.replace(/\.[^.]+$/, ''));
+    figure.append(img, cap);
+    grid.append(figure);
+  }
+  if (shots.length) box.append(grid);
+  if (files.includes('spin.gif')) {
+    const details = document.createElement('details');
+    details.className = 'turntable';
+    details.append(el('summary', 'turntable (spin.gif)'));
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.alt = `${job.filename} turntable`;
+    img.src = fileUrl(job, 'spin.gif');
+    details.append(img);
+    box.append(details);
+  }
+  const links = document.createElement('p');
+  links.className = 'links';
+  const viewer = document.createElement('a');
+  viewer.href = `/viewer.html?id=${encodeURIComponent(job.id)}`;
+  viewer.textContent = 'open in the 3D viewer ↗';
+  links.append(viewer, document.createTextNode(' · '));
+  const bundle = document.createElement('a');
+  bundle.href = `/api/jobs/${job.id}/bundle.zip`;
+  bundle.textContent = 'bundle.zip';
+  links.append(bundle, document.createTextNode(` · job ${job.id}`));
+  box.append(links);
+  return box;
+}
+
+async function load() {
+  const target = document.getElementById('renders');
+  const count = document.getElementById('count');
+  try {
+    const result = await api('/api/jobs');
+    const good = result.jobs.filter((job) => job.status === 'succeeded');
+    count.textContent = `${good.length} successful generation${good.length === 1 ? '' : 's'} · of ${result.jobs.length} job${result.jobs.length === 1 ? '' : 's'} total`;
+    target.replaceChildren();
+    if (!good.length) { target.append(el('p', 'No successful generations yet.')); return; }
+    for (const job of good) target.append(card(job));
+  } catch (error) {
+    count.textContent = `could not read /api/jobs: ${error.message}`;
+  }
+}
+load();
+</script>
+</body>
+</html>

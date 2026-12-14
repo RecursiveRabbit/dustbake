@@ -73,7 +73,7 @@ OUTPUT_NAMES = {
 }
 # Per-camera renders are named for their bearing, so they cannot be a literal list. Three digits
 # and a fixed prefix/suffix: an output name cannot escape the job's own out/ directory through this.
-OUTPUT_PATTERNS = (re.compile(r"^view_\d{3}\.png$"),)
+OUTPUT_PATTERNS = (re.compile(r"^view_\d{3}\.png$"), re.compile(r"^thumb_\d{3}\.jpg$"))
 
 
 def is_output_name(name: str) -> bool:
@@ -381,6 +381,17 @@ class JobStore:
                     # A render is not a success until it has been compared to the sheet MOSS
                     # handed us. The module's numbers and floors are in web/postflight.py.
                     from postflight import correspondence
+                    # Small posters for a history list: a 1000px view is ~1 MB, a 256px JPEG
+                    # is ~20 KB, and only the small one belongs on a row at rest (#1162).
+                    try:
+                        from PIL import Image
+                        for view in out.glob("view_*.png"):
+                            thumb = out / ("thumb_" + view.stem.split("_", 1)[1] + ".jpg")
+                            with Image.open(view) as image:
+                                image.convert("RGB").resize((256, 256), Image.LANCZOS).save(
+                                    thumb, quality=85, optimize=True)
+                    except Exception as exc:  # a poster is a convenience; never fail a bake for it
+                        log.write("thumbs: skipped (%s: %s)\n" % (type(exc).__name__, exc))
                     metrics = correspondence(out)
                     log.write("postflight: " + json.dumps(metrics, sort_keys=True) + "\n")
                     log.flush()

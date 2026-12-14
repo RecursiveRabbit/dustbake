@@ -621,13 +621,17 @@ fn main() -> Result<()> {
             // fixed square frames left the LastToll ship filling 25% of each panel (75% green).
             let rows: Vec<String> = chosen.iter().map(|&ci| {
                 let c = &cams[ci];
-                let (mut u0, mut u1, mut v0, mut v1) = (1f32, 0f32, 1f32, 0f32);
+                // percentile bounds (1%..99%): a stray far part inflated the plain bbox
+                // (select said 60% of frame; the hull actually filled 26%)
+                let mut us: Vec<f32> = Vec::new(); let mut vs: Vec<f32> = Vec::new();
                 for (ti, tx) in tex.iter().enumerate() {
                     if !covered[ti] { continue; }
                     let (x, y, _) = c.project(tx.p);
-                    let u = 0.5 + x / c.scale; let v = 0.5 + y / c.scale;
-                    u0 = u0.min(u); u1 = u1.max(u); v0 = v0.min(v); v1 = v1.max(v);
+                    us.push(0.5 + x / c.scale); vs.push(0.5 + y / c.scale);
                 }
+                us.sort_by(|a, b| a.total_cmp(b)); vs.sort_by(|a, b| a.total_cmp(b));
+                let (u0, u1) = if us.is_empty() { (0.0, 1.0) } else { (us[us.len()/100], us[us.len()-1-us.len()/100]) };
+                let (v0, v1) = if vs.is_empty() { (0.0, 1.0) } else { (vs[vs.len()/100], vs[vs.len()-1-vs.len()/100]) };
                 let ext = (u1 - u0).max(v1 - v0).max(0.05);
                 let scale = c.scale * ext * 1.10;   // 10% margin
                 format!("{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6}}}",

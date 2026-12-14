@@ -20,12 +20,12 @@ for o in [x for x in bpy.data.objects if x.type=='MESH']:
     bpy.ops.object.select_all(action='DESELECT'); o.select_set(True); bpy.context.view_layer.objects.active=o
     bpy.ops.object.mode_set(mode='EDIT'); bpy.ops.mesh.select_all(action='SELECT')
     while o.data.uv_layers: o.data.uv_layers.remove(o.data.uv_layers[0])
-    bpy.ops.uv.smart_project(angle_limit=1.15, island_margin=0.02)
+    bpy.ops.uv.smart_project(angle_limit=1.15, island_margin=0.002)
     bpy.ops.object.mode_set(mode='OBJECT'); uv=o.data.uv_layers.active
     if uv is None:
         bpy.ops.object.select_all(action='DESELECT'); o.select_set(True); bpy.context.view_layer.objects.active=o
         bpy.ops.object.mode_set(mode='EDIT'); bpy.ops.mesh.select_all(action='SELECT')
-        bpy.ops.uv.smart_project(angle_limit=1.15, island_margin=0.02)
+        bpy.ops.uv.smart_project(angle_limit=1.15, island_margin=0.002)
         bpy.ops.object.mode_set(mode='OBJECT'); uv=o.data.uv_layers.active
     us=[d.uv[0] for d in uv.data]; vs=[d.uv[1] for d in uv.data]
     u0,u1,v0,v1=min(us),max(us),min(vs),max(vs)

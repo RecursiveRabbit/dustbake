@@ -149,6 +149,12 @@ fn cams(glb: &PathBuf, n: usize, layout: &str, elev: f32) -> Result<(Vec<views::
     let (mn, mx) = geom::robust_bounds(&meshes);
     let center = [(mn[0] + mx[0]) / 2.0, (mn[1] + mx[1]) / 2.0, (mn[2] + mx[2]) / 2.0];
     let size = (mx[0] - mn[0]).max(mx[1] - mn[1]).max(mx[2] - mn[2]);
+    // `--layout <file.json>`: use a camera manifest produced by `select` (or hand-written)
+    if layout.ends_with(".json") && Path::new(layout).exists() {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(layout)?)?;
+        let cs = parse_cams(&v);
+        return Ok((cs, size, meshes.len()));
+    }
     let list = angle_list(n, layout, elev);
     let cs = list
         .iter()
@@ -549,6 +555,13 @@ fn main() -> Result<()> {
             let center = [(mn[0]+mx[0])/2.0, (mn[1]+mx[1])/2.0, (mn[2]+mx[2])/2.0];
             let size = (mx[0]-mn[0]).max(mx[1]-mn[1]).max(mx[2]-mn[2]);
             let tex = bake::texels(&meshes, atlas);
+            {
+                use std::collections::HashSet;
+                let mut uniq: HashSet<(u32,u32)> = HashSet::new();
+                for tx in &tex { uniq.insert((tx.x, tx.y)); }
+                println!("select: {} texels at {}^2 covering {} distinct atlas pixels (overlap x{:.2})",
+                         tex.len(), atlas, uniq.len(), tex.len() as f32 / uniq.len().max(1) as f32);
+            }
             println!("select: {} texels at {}^2, {} candidate cameras, pick {}", tex.len(), atlas, candidates, pick);
             // candidate directions: golden spiral over the whole sphere (az sets), elevation from asin
             let mut sets: Vec<Vec<u32>> = Vec::with_capacity(candidates);
@@ -557,12 +570,19 @@ fn main() -> Result<()> {
                 let z = 1.0 - 2.0 * (i as f32 + 0.5) / candidates as f32;
                 let el = z.clamp(-1.0, 1.0).asin().to_degrees();
                 let az = (i as f32 * 137.507) % 360.0;
-                let cam = views::camera(az, el, center, size * 4.0, size * 1.08);
+                // frame the bounding SPHERE: a box 0.6x0.6x0.7 seen diagonally is 1.1 wide,
+                // so 1.08 x the longest edge crops the corners and they can never be seen
+                let pad: f32 = std::env::var("DUSTBAKE_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1.75);
+                let cam = views::camera(az, el, center, size * 4.0, size * pad);
                 let d = views::render(&meshes, &cam, probe);
                 let tol = cam.scale / probe as f32 * 1.5;
                 let mut vis: Vec<u32> = Vec::new();
                 for (ti, t) in tex.iter().enumerate() {
-                    let facing = -(t.n[0]*cam.fwd[0] + t.n[1]*cam.fwd[1] + t.n[2]*cam.fwd[2]);
+                    let nd = t.n[0]*cam.fwd[0] + t.n[1]*cam.fwd[1] + t.n[2]*cam.fwd[2];
+                    // some assets ship inconsistent winding (container top/bottom flipped):
+                    // treat faces as double-sided when asked, since the depth test still
+                    // rejects anything hidden behind the nearest surface
+                    let facing = if std::env::var("DUSTBAKE_DOUBLE_SIDED").is_ok() { nd.abs() } else { -nd };
                     if facing < min_cos { continue; }
                     let (x, y, zz) = cam.project(t.p);
                     let u = 0.5 + x / cam.scale; let v = 0.5 + y / cam.scale;
@@ -588,8 +608,12 @@ fn main() -> Result<()> {
                 if best.0 == usize::MAX { break; }
                 for &ti in &sets[best.0] { covered[ti as usize] = true; }
                 chosen.push(best.0);
-                println!("  pick {:2}: candidate {:4}  +{} texels  (union {}/{})",
-                         chosen.len(), best.0, best.1, covered.iter().filter(|c| **c).count(), tex.len());
+                let z = 1.0 - 2.0 * (best.0 as f32 + 0.5) / candidates as f32;
+                let el = z.clamp(-1.0, 1.0).asin().to_degrees();
+                let az = (best.0 as f32 * 137.507) % 360.0;
+                println!("  pick {:2}: cand {:4} az {:5.1} el {:+5.1}  +{}  (union {}/{})",
+                         chosen.len(), best.0, az, el, best.1,
+                         covered.iter().filter(|c| **c).count(), tex.len());
             }
             let rows: Vec<String> = chosen.iter().map(|&ci| {
                 let c = &cams[ci];
@@ -597,6 +621,72 @@ fn main() -> Result<()> {
                     c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2], c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], c.scale)
             }).collect();
             std::fs::write(&out, format!("[{}]", rows.join(",")))?;
+            let mut allcov = vec![false; tex.len()];
+            for s in &sets { for &ti in s { allcov[ti as usize] = true; } }
+            let unw = allcov.iter().filter(|c| !**c).count();
+            let mut inw_all = 0usize; let mut inw_unseen = 0usize;
+            for (ti, tx) in tex.iter().enumerate() {
+                let d = tx.p[0]-center[0] + 0.0;
+                let _ = d;
+                let inward = (tx.p[0]-center[0])*tx.n[0] + (tx.p[1]-center[1])*tx.n[1] + (tx.p[2]-center[2])*tx.n[2] < 0.0;
+                if inward { inw_all += 1; if !allcov[ti] { inw_unseen += 1; } }
+            }
+            println!("select: upper bound — union over ALL {} candidates is {:.1}% of texels (unseen {} of {})",
+                     candidates, 100.0 * (tex.len()-unw) as f32 / tex.len() as f32, unw, tex.len());
+            println!("select: inward-facing normals: {} texels total, {} of them unseen", inw_all, inw_unseen);
+            let mut bins = [0usize; 6]; // +x -x +y -y +z -z for UNSEEN outward texels
+            let mut inn = 0usize;
+            for (ti, tx) in tex.iter().enumerate() {
+                if allcov[ti] { continue; }
+                let inward = (tx.p[0]-center[0])*tx.n[0] + (tx.p[1]-center[1])*tx.n[1] + (tx.p[2]-center[2])*tx.n[2] < 0.0;
+                if inward { inn += 1; continue; }
+                let n = tx.n;
+                let mut ax = 0usize; let mut mag = -1f32;
+                for k in 0..3 { if n[k].abs() > mag { mag = n[k].abs(); ax = k; } }
+                let b = ax*2 + if n[ax] > 0.0 { 0 } else { 1 };
+                bins[b] += 1;
+            }
+            println!("select: unseen outward by normal: +x {} -x {} +y {} -y {} +z {} -z {} (plus {} inward)",
+                     bins[0], bins[1], bins[2], bins[3], bins[4], bins[5], inn);
+            {
+                let mut r_facing = 0usize; let mut r_proj = 0usize; let mut r_ok = 0usize;
+                let mut shown = 0usize;
+                for (ti, tx) in tex.iter().enumerate() {
+                    if allcov[ti] { continue; }
+                    if shown >= 200 { break; }
+                    shown += 1;
+                    for cam in cams.iter() {
+                        let nd = tx.n[0]*cam.fwd[0] + tx.n[1]*cam.fwd[1] + tx.n[2]*cam.fwd[2];
+                        if -nd < 0.0 { r_facing += 1; continue; }
+                        let (x, y, _z) = cam.project(tx.p);
+                        let u = 0.5 + x / cam.scale; let v = 0.5 + y / cam.scale;
+                        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { r_proj += 1; continue; }
+                        r_ok += 1;
+                    }
+                }
+                println!("select: unseen sample {} texels x {} cams: facing {} proj-out {} reached-depth-check {}",
+                         shown, candidates, r_facing, r_proj, r_ok);
+                if let Some((ti, tx)) = tex.iter().enumerate().find(|(i, _)| !allcov[*i]) {
+                    // best-facing candidate for this texel: report each stage
+                    let mut bi = 0; let mut bf = -2.0f32;
+                    for (ci, cam) in cams.iter().enumerate() {
+                        let nd = tx.n[0]*cam.fwd[0] + tx.n[1]*cam.fwd[1] + tx.n[2]*cam.fwd[2];
+                        if -nd > bf { bf = -nd; bi = ci; }
+                    }
+                    let cam = &cams[bi];
+                    let d = views::render(&meshes, cam, probe);
+                    let (x, y, zz) = cam.project(tx.p);
+                    let u = 0.5 + x / cam.scale; let v = 0.5 + y / cam.scale;
+                    let px = ((u * probe as f32) as usize).min(probe - 1);
+                    let py = (((1.0 - v) * probe as f32) as usize).min(probe - 1);
+                    let idx = py * probe + px;
+                    let tol = cam.scale / probe as f32 * 1.5;
+                    println!("select: debug texel {:6} at ({:.2},{:.2},{:.2}) n=({:.2},{:.2},{:.2})",
+                             ti, tx.p[0], tx.p[1], tx.p[2], tx.n[0], tx.n[1], tx.n[2]);
+                    println!("select: debug best cam {} facing {:.2} u {:.3} v {:.3} px {} py {} mask {} d.z {:.4} z {:.4} tol {:.4}",
+                             bi, bf, u, v, px, py, d.mask[idx], d.z[idx], zz, tol);
+                }
+            }
             println!("select: wrote {} cameras -> {}; union coverage {:.1}% of texels",
                      chosen.len(), out.display(),
                      100.0 * covered.iter().filter(|c| **c).count() as f32 / tex.len() as f32);

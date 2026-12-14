@@ -230,6 +230,28 @@ def persist(run_dir, record):
     return record
 
 
+def maker_says(status, run_json):
+    """The maker's sentence, quoted or empty — never generated, never a placeholder (#1151).
+
+    Read from the run's own record: `status.json` first, then `run.json`. The source file is
+    named, and `maker_sentence_by` / `maker_sentence_at` travel with the quote when the
+    writer recorded them, so a sentence is attributed to a hand and a date.
+    """
+    for name, doc in (("status.json", status), ("run.json", run_json)):
+        if isinstance(doc, dict):
+            text = doc.get("maker_sentence")
+            if isinstance(text, str) and text.strip():
+                return {
+                    "maker_sentence": text,
+                    "source": name,
+                    "by": doc.get("maker_sentence_by"),
+                    "at": doc.get("maker_sentence_at"),
+                    "note": "the maker's sentence, quoted from %s" % name,
+                }
+    return {"maker_sentence": None, "source": None, "by": None, "at": None,
+            "note": "the maker has not written a sentence for this asset; this field is never generated"}
+
+
 def grade(run_dir):
     """One finished run directory -> one record. Raises GradeRefused / asset_facts.NoAtlas."""
     run_dir = Path(run_dir)
@@ -253,13 +275,7 @@ def grade(run_dir):
     sees = see(image)
     align = alignment(image, intent)
 
-    maker = status.get("maker_sentence") or run_json.get("maker_sentence")
-    says = {
-        "maker_sentence": maker if isinstance(maker, str) and maker.strip() else None,
-        "source": "status.json" if maker else None,
-        "note": ("the maker's sentence, quoted" if maker else
-                 "the maker has not written a sentence for this asset; this field is never generated"),
-    }
+    says = maker_says(status, run_json)
 
     record = {
         "asset": {

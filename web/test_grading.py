@@ -42,6 +42,21 @@ class GradeRuleTest(unittest.TestCase):
         self.assertTrue(grading.FORMAT_LINE)
         self.assertTrue(grading.WRONG_LINE)
 
+    def test_maker_sentence_is_quoted_from_the_run_record_or_empty(self):
+        """#1151: the maker's sentence is quoted with its source, or empty and saying so — never generated."""
+        self.assertEqual(grading.maker_says({}, {}).get("maker_sentence"), None)
+        self.assertIn("never generated", grading.maker_says({}, {})["note"])
+        says = grading.maker_says({}, {"maker_sentence": "not usable as textured",
+                                       "maker_sentence_by": "lark",
+                                       "maker_sentence_at": "2026-12-14"})
+        self.assertEqual(says["maker_sentence"], "not usable as textured")
+        self.assertEqual(says["source"], "run.json")
+        self.assertEqual(says["by"], "lark")
+        self.assertEqual(says["at"], "2026-12-14")
+        says2 = grading.maker_says({"maker_sentence": "from status"}, {"maker_sentence": "from run"})
+        self.assertEqual(says2["source"], "status.json")
+        self.assertEqual(says2["maker_sentence"], "from status")
+
 
 class GradeRouteTest(unittest.TestCase):
     def setUp(self):

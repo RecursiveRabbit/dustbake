@@ -583,6 +583,13 @@ class JobStore:
                     code = self._run_mock(job)
                 else:
                     code = self._run_pipeline(job)
+                if code != 0 and self._transient_moss_failure(job_id):
+                    # "The job isn't over when the server sends a response." A MOSS failure is
+                    # transient; reschedule with backoff instead of failing the request.
+                    delay = self._moss_requeue(job_id)
+                    self._queue.put(job_id) if delay == 0 else threading.Timer(
+                        delay, lambda jid=job_id: self._queue.put(jid)).start()
+                    continue
                 self._update(job_id, status="succeeded" if code == 0 else "failed", exit_code=code,
                              finished_at=now(), files=self.files(job_id))
                 if code != 0:
@@ -593,6 +600,27 @@ class JobStore:
                 self._auto_repair(job_id)
             finally:
                 self._queue.task_done()
+
+    def _transient_moss_failure(self, job_id: str) -> bool:
+        """True when the run died in the generative step (retryable) rather than in the model."""
+        for name in ("run.log", "out/run.log"):
+            p = self.root / job_id / name
+            try:
+                t = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if "moss generation failed" in t or "moss: ERROR" in t:
+                return True
+        return False
+
+    def _moss_requeue(self, job_id: str):
+        """Backoff for a retried MOSS run: 20s, 40s, 80s ... capped at 10 min. Never gives up."""
+        job = self._read(job_id)
+        n = int(job.get("moss_attempts") or 0) + 1
+        delay = min(600, 20 * (2 ** min(n - 1, 5)))
+        self._update(job_id, status="queued", pid=None, moss_attempts=n,
+                     note="moss attempt %d failed; requeued in %ds" % (n, delay))
+        return delay
 
     def _auto_repair(self, job_id: str) -> None:
         """Automatic repair attempt for a failed run (ticket #1175).

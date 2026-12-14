@@ -169,12 +169,17 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(self.request("/api/jobs/aaaa11112222/files/view_999.png")[0], 404)
         self.assertEqual(self.request("/api/jobs/aaaa11112222/files/..%2fstatus.json")[0], 404)
 
-    def test_head_is_not_implemented_and_that_is_a_defect(self):
-        """Named, not fixed here: BaseHTTPRequestHandler has no do_HEAD, so HEAD answers 501
-        while GET answers 200 — the same class as #201. Kept as a test so the day it is fixed
-        the failure is a red test rather than a surprise."""
-        status, _ = self.request("/viewer.html", method="HEAD")
-        self.assertEqual(status, 501, "HEAD started working — delete this test and say so")
+    def test_head_answers_like_get_without_a_body(self):
+        """HEAD must answer what GET answers and send no body (fixed 2026-12-13, dova).
+
+        It was 501 until this change; the guard test that said so was flipped, not deleted.
+        """
+        get_status, page = self.request("/viewer.html", method="GET")
+        head_status, head_body = self.request("/viewer.html", method="HEAD")
+        self.assertEqual(get_status, 200)
+        self.assertEqual(head_status, 200)
+        self.assertEqual(head_body, b"")
+        self.assertIn(b"<html", page.lower())
 
 
 

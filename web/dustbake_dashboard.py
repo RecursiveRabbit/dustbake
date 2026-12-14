@@ -402,14 +402,16 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
             self._headers()
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if self.command != "HEAD":
+                self.wfile.write(body)
 
         def _bytes(self, value: bytes, content_type: str, status=HTTPStatus.OK) -> None:
             self.send_response(status)
             self._headers(content_type)
             self.send_header("Content-Length", str(len(value)))
             self.end_headers()
-            self.wfile.write(value)
+            if self.command != "HEAD":
+                self.wfile.write(value)
 
         def _static(self, relative: str) -> None:
             """Serve the viewer's own assets from web/static, and nothing else.
@@ -450,6 +452,14 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
             if not isinstance(value, dict):
                 raise ValueError("Expected a JSON object")
             return value
+
+        def do_HEAD(self) -> None:
+            """HEAD answers what GET answers, without the body.
+
+            One route table, two methods: the GET handlers run as usual and only the body
+            write is skipped, so a route added later cannot answer HEAD differently by accident.
+            """
+            self.do_GET()
 
         def do_GET(self) -> None:
             if not self._host_ok():
@@ -500,7 +510,8 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
                                  f'attachment; filename="dustbake-{bundle_match.group(1)}.zip"')
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                if self.command != "HEAD":
+                    self.wfile.write(body)
                 return None
             match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})(?:/(files)(?:/([^/]+))?|/(log))?", path)
             if match:
@@ -518,7 +529,8 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
                             self.send_header("Content-Disposition", f'attachment; filename="{name}"')
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
-                        self.wfile.write(body)
+                        if self.command != "HEAD":
+                            self.wfile.write(body)
                         return None
                     if files_route:
                         return self._json({"files": store.files(job_id)})

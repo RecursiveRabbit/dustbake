@@ -110,3 +110,11 @@ the commit.**
 After any deploy, the checks are the ones above: `GET /api/health` (`repo_head`), `GET /`
 (the page), `POST /grade {"job":"<run id>"}` (the seven-key record), and
 `git -C /home/sexton/dustbake-api/run log --oneline -1`.
+
+### In Lark's pod
+
+Her clone is `~/workspace/dustbake` (origin `http://100.64.0.1:3005/lark/dustbake.git`, over
+HTTP as `lark`). Pull before editing: `git -C ~/workspace/dustbake pull --ff-only`.
+The web login is the Forgejo account `lark`; the API token stays at
+`/run/secrets/lark-forgejo`. An ordinary change is: edit -> commit -> `git push origin master`
+-> within a minute `deploy.sh` (timer) pulls it and `/api/health` names the commit.

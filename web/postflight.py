@@ -14,10 +14,9 @@ Measured 2026-12-14 on real artifacts, for the record:
 """
 from __future__ import annotations
 
-import json
-import struct
 from pathlib import Path
 
+import asset_facts
 import numpy as np
 from PIL import Image
 
@@ -63,81 +62,22 @@ def _panels(moss: np.ndarray) -> list[tuple[int, int, np.ndarray]]:
     return out
 
 
-def _glb_parts(path: Path) -> tuple[dict, bytes]:
-    b = path.read_bytes()
-    magic, _ver, _length = struct.unpack("<4sII", b[:12])
-    if magic != b"glTF":
-        raise ValueError("not a GLB")
-    jlen, _jtype = struct.unpack("<II", b[12:20])
-    doc = json.loads(b[20:20 + jlen])
-    binchunk = b""
-    p = 20 + jlen
-    if p < len(b):
-        blen, _btype = struct.unpack("<II", b[p:p + 8])
-        binchunk = b[p + 8:p + 8 + blen]
-    return doc, binchunk
-
-
-def _accessor(doc: dict, binchunk: bytes, idx: int) -> np.ndarray:
-    a = doc["accessors"][idx]
-    bv = doc["bufferViews"][a["bufferView"]]
-    start = bv.get("byteOffset", 0) + a.get("byteOffset", 0)
-    ncomp = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}[a["type"]]
-    ctype = {5126: np.float32, 5125: np.uint32, 5123: np.uint16, 5121: np.uint8}[a["componentType"]]
-    return np.frombuffer(binchunk, dtype=ctype, count=a["count"] * ncomp, offset=start).reshape(a["count"], ncomp)
-
-
-def _raster(uv_tris: np.ndarray, w: int, h: int) -> np.ndarray:
-    mask = np.zeros((h, w), dtype=bool)
-    for tri in uv_tris:
-        xs, ys = tri[:, 0] * w, (1.0 - tri[:, 1]) * h
-        x0, x1 = max(int(np.floor(xs.min())), 0), min(int(np.ceil(xs.max())), w - 1)
-        y0, y1 = max(int(np.floor(ys.min())), 0), min(int(np.ceil(ys.max())), h - 1)
-        if x1 < x0 or y1 < y0:
-            continue
-        px, py = np.meshgrid(np.arange(x0, x1 + 1) + 0.5, np.arange(y0, y1 + 1) + 0.5)
-        ax, ay, bx, by, cx, cy = (*xs, *ys) if False else (xs[0], ys[0], xs[1], ys[1], xs[2], ys[2])
-        d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
-        if abs(d) < 1e-12:
-            continue
-        l1 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / d
-        l2 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / d
-        inside = (l1 >= -1e-9) & (l2 >= -1e-9) & (1.0 - l1 - l2 >= -1e-9)
-        mask[y0:y1 + 1, x0:x1 + 1] |= inside
-    return mask
-
-
 def _atlas_metrics(glb: Path) -> dict:
-    doc, binchunk = _glb_parts(glb)
-    uv_tris, image = [], None
-    for mesh in doc.get("meshes", []):
-        for prim in mesh.get("primitives", []):
-            attrs = prim.get("attributes", {})
-            if "TEXCOORD_0" not in attrs:
-                continue
-            uv = _accessor(doc, binchunk, attrs["TEXCOORD_0"]).astype(np.float64)
-            idx = (_accessor(doc, binchunk, prim["indices"]).astype(np.int64).ravel()
-                   if "indices" in prim else np.arange(len(uv)))
-            idx = idx.reshape(-1, 3)
-            uv_tris.append(np.stack([uv[idx[:, 0]], uv[idx[:, 1]], uv[idx[:, 2]]], axis=1))
-    for img in doc.get("images", []):
-        if "bufferView" in img:
-            bv = doc["bufferViews"][img["bufferView"]]
-            raw = binchunk[bv.get("byteOffset", 0):bv.get("byteOffset", 0) + bv["byteLength"]]
-            try:
-                image = np.asarray(Image.open(__import__("io").BytesIO(raw)).convert("RGB")).astype(np.int16)
-            except Exception:
-                image = None
-            break
-    if image is None or not uv_tris:
+    """The two atlas numbers this gate floors — measured by asset_facts (one implementation).
+
+    asset_facts.facts() returns None where there is nothing to divide by; this gate keeps
+    its sentinel defaults (area 0.0 / black 1.0) so a GLB with no atlas still fails the
+    floors, and its returned shape is unchanged.
+    """
+    f = asset_facts.facts(glb)
+    if f.get("atlas_px") is None:
         return {"atlas_px": None, "island_area_fraction": 0.0, "island_black_fraction": 1.0}
-    h, w, _ = image.shape
-    mask = _raster(np.concatenate(uv_tris, axis=0), w, h)
-    black = (image.max(axis=2) == 0)
+    area = f.get("island_area_fraction")
+    black = f.get("island_black_fraction")
     return {
-        "atlas_px": [w, h],
-        "island_area_fraction": round(float(mask.mean()), 4),
-        "island_black_fraction": round(float(black[mask].mean()), 4) if mask.any() else 1.0,
+        "atlas_px": f["atlas_px"],
+        "island_area_fraction": 0.0 if area is None else area,
+        "island_black_fraction": 1.0 if black is None else black,
     }
 
 

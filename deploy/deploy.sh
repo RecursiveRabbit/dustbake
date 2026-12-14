@@ -61,6 +61,15 @@ if [ "$STATE" != "0 0" ]; then
 fi
 
 git merge --ff-only -q origin/master
+
+# The run root executes pipeline/*.py; the repo keeps those same scripts under blender/.
+# They were "identical" by convention only, and a fix sat undeployed until an agent
+# spotted the stale copy (the clip_start/clip_end fix, 2026-12-14). Copy them every deploy.
+if [ -d "$RUN/blender" ] && [ -d "$RUN/pipeline" ]; then
+  for f in "$RUN"/blender/prep.py "$RUN"/blender/finish.py; do
+    [ -f "$f" ] && cp -f "$f" "$RUN/pipeline/$(basename "$f")" || true
+  done
+fi
 CHANGED=$(git diff --name-only "$OLD" "$NEW" -- 'web/*.py' | head -1)
 
 if [ -n "$CHANGED" ]; then

@@ -83,3 +83,7 @@ cube for that.
 
 Hippocratic License 3.0 (core) — see `LICENSE`. This is house work: the licence says plainly
 what the software may and may not be used for, and that condition travels with every copy.
+
+## Tracking
+
+Open correspondence work (boundary sampling, UV poles, unknown-region fallback) is issue #4 on the Forgejo repo. The API token now carries issue scopes, so issues can be read and filed from this pod.

@@ -204,15 +204,17 @@ class JobStore:
             if job.get("status") == "queued":
                 self._queue.put(job["id"])
             elif job.get("status") == "running":
+                # A restart delays a generation, it does not cancel it: the requester asked
+                # for a textured object, so requeue the work instead of marking it failed.
                 pid = job.get("pid")
                 if isinstance(pid, int) and pid > 0:
                     try:
                         os.killpg(pid, signal.SIGTERM)
                     except (ProcessLookupError, PermissionError):
                         pass
-                job.update(status="failed",
-                           error="interrupted by a service restart; the run directory is kept",
-                           finished_at=now())
+                job.update(status="queued", pid=None,
+                           note="resumed after a service restart; the run is restarted")
+                self._queue.put(job["id"])
                 atomic_json(path, job)
                 # a restart-interrupted run is class C (#1175): attempt the ONE repair now
                 self._auto_repair(job["id"])

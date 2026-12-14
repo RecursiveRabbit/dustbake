@@ -31,6 +31,9 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo
 
+import asset_facts
+import grading
+
 REPO = Path(os.environ.get("DUSTBAKE_REPO", Path(__file__).resolve().parents[1])).resolve()
 DUSTBAKE_BIN = os.environ.get("DUSTBAKE_BIN", str(REPO / "target" / "release" / "dustbake"))
 COMFY_HOST = os.environ.get("COMFY_HOST", "")
@@ -561,6 +564,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
                     "generators": {"established": "MOSS", "candidate": "Qwen-Image 2.1 + Fun-ControlNet-Union"},
                     "docs": ["README.md", "PIPELINE.md", "NOTES.md", "generators/README.md"],
                     "api": ["GET /api/health", "GET /api/info", "GET /api/jobs", "POST /api/jobs",
+                            "POST /grade {\"job\": \"<run id>\"}",
                             "GET /api/jobs/<id>", "GET /api/jobs/<id>/files", "GET /api/jobs/<id>/files/<name>",
                             "GET /api/jobs/<id>/log"],
                 })
@@ -612,9 +616,40 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
                     return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
             return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
+        def _grade(self) -> None:
+            """POST /grade {"job": "<run id>"} -> one record (ticket #1161).
+
+            The record is built in web/grading.py: facts (asset_facts, dova's leg),
+            sees (the shared JoyCaption faculty on loopback), alignment (CLIP on
+            CPU) and the maker's sentence. No verdict field; a refusal names its
+            cause (422).
+            """
+            try:
+                value = self._read_json()
+            except (ValueError, json.JSONDecodeError) as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            job_id = str(value.get("job", "")).strip()
+            if not SAFE_JOB_ID.fullmatch(job_id):
+                return self._json({"error": "POST /grade takes {\"job\": \"<run id>\"}"}, HTTPStatus.BAD_REQUEST)
+            run_dir = store.root / job_id
+            if not (run_dir / "status.json").is_file():
+                return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
+            try:
+                record = grading.grade(run_dir)
+            except asset_facts.NoAtlas as exc:
+                return self._json({"error": "refused by name: %s" % exc}, HTTPStatus.UNPROCESSABLE_ENTITY)
+            except grading.GradeRefused as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.UNPROCESSABLE_ENTITY)
+            except Exception as exc:
+                return self._json({"error": "grade failed: %s: %s" % (type(exc).__name__, exc)},
+                                  HTTPStatus.INTERNAL_SERVER_ERROR)
+            return self._json(record)
+
         def do_POST(self) -> None:
             if not self._host_ok() or not self._origin_ok():
                 return self._json({"error": "origin not allowed"}, HTTPStatus.FORBIDDEN)
+            if urlsplit(self.path).path == "/grade":
+                return self._grade()
             if urlsplit(self.path).path != "/api/jobs":
                 return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             try:

@@ -12,6 +12,18 @@ if len(meshes)>1:
     bpy.ops.object.join()
     print(f'joined {len(meshes)} parts into one mesh')
     meshes=[bpy.context.view_layer.objects.active]
+# glTF import splits vertices per face (flat shading), so smart_project sees every
+# triangle as its own island: a jigsaw of 2,572 islands covering 0.6% of the atlas.
+# Weld coplanar duplicates first; the UV area then goes 0.57% -> 63% on the LastToll ship.
+import bmesh
+for o in [x for x in bpy.data.objects if x.type=='MESH']:
+    size=max(o.dimensions) if len(o.dimensions) else 1.0
+    dist=max(size*1e-5, 1e-5)
+    bm=bmesh.new(); bm.from_mesh(o.data)
+    n0=len(bm.verts)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=dist)
+    bm.to_mesh(o.data); bm.free(); o.data.update()
+    print(f'welded {n0} -> {len(o.data.vertices)} verts (dist {dist:.5f})')
 for o in [x for x in bpy.data.objects if x.type=='MESH']:
     uv=o.data.uv_layers.active
     # A box projection (UVs far outside 0..1) leaves faces overlapping: scaling it

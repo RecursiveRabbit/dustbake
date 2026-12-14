@@ -623,11 +623,17 @@ fn main() -> Result<()> {
                 let c = &cams[ci];
                 // percentile bounds (1%..99%): a stray far part inflated the plain bbox
                 // (select said 60% of frame; the hull actually filled 26%)
+                // bbox from the mesh VERTICES, not just covered texels: small parts (the
+                // engines) can have no texel centre at this atlas size and fell outside.
                 let mut us: Vec<f32> = Vec::new(); let mut vs: Vec<f32> = Vec::new();
-                for (ti, tx) in tex.iter().enumerate() {
-                    if !covered[ti] { continue; }
-                    let (x, y, _) = c.project(tx.p);
-                    us.push(0.5 + x / c.scale); vs.push(0.5 + y / c.scale);
+                let m = (mx[0]-mn[0]).max(mx[1]-mn[1]).max(mx[2]-mn[2]) * 0.50;
+                for mesh in &meshes {
+                    for p in &mesh.positions {
+                        if p[0] < mn[0]-m || p[0] > mx[0]+m || p[1] < mn[1]-m || p[1] > mx[1]+m
+                           || p[2] < mn[2]-m || p[2] > mx[2]+m { continue; }
+                        let (x, y, _) = c.project(*p);
+                        us.push(0.5 + x / c.scale); vs.push(0.5 + y / c.scale);
+                    }
                 }
                 us.sort_by(|a, b| a.total_cmp(b)); vs.sort_by(|a, b| a.total_cmp(b));
                 // FULL extent of what this camera saw, not a percentile: trimming the 1%
@@ -635,7 +641,7 @@ fn main() -> Result<()> {
                 let (u0, u1) = if us.is_empty() { (0.0, 1.0) } else { (us[0], us[us.len()-1]) };
                 let (v0, v1) = if vs.is_empty() { (0.0, 1.0) } else { (vs[0], vs[vs.len()-1]) };
                 let ext = (u1 - u0).max(v1 - v0).max(0.05);
-                let scale = c.scale * ext * 1.10;   // 10% margin
+                let scale = c.scale * ext * 1.30;   // 10% margin
                 format!("{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6}}}",
                     c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2], c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], scale)
             }).collect();

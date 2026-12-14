@@ -507,6 +507,21 @@ class JobStore:
         # the effective requester (requested_by or an authenticated claim) is visible on the row
         job.setdefault("requested_by", None)
         job["requester"] = self.requester_of(job.get("id", ""), job)
+        # #1188/#1195: the persisted grade record shows on EVERY job row — the list too —
+        # so a status reader can count graded vs ungraded without asking per job.  Read
+        # from the file; no model call.
+        job_id = job.get("id", "")
+        gpath = self.root / job_id / "out" / "grade.json" if job_id else None
+        if gpath is not None and gpath.is_file():
+            try:
+                g = json.loads(gpath.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                g = {}
+            job["grade"] = {"graded": True, "url": "/api/jobs/%s/grade" % job_id,
+                            "graded_at": (g.get("at") or {}).get("value"),
+                            "artifact_sha256": (g.get("artifact") or {}).get("sha256")}
+        else:
+            job["grade"] = {"graded": False, "url": "/api/jobs/%s/grade" % job_id}
         return job
 
     def list(self) -> list[dict]:
@@ -950,19 +965,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                         if log_path is None:
                             return self._json({"error": "log not found"}, HTTPStatus.NOT_FOUND)
                         return self._bytes(log_path.read_bytes(), "text/plain; charset=utf-8")
-                    job = store.get(job_id)
-                    gpath = store.root / job_id / "out" / "grade.json"
-                    if gpath.is_file():
-                        try:
-                            g = json.loads(gpath.read_text(encoding="utf-8"))
-                        except (OSError, json.JSONDecodeError):
-                            g = {}
-                        job["grade"] = {"graded": True, "url": "/api/jobs/%s/grade" % job_id,
-                                        "graded_at": (g.get("at") or {}).get("value"),
-                                        "artifact_sha256": (g.get("artifact") or {}).get("sha256")}
-                    else:
-                        job["grade"] = {"graded": False, "url": "/api/jobs/%s/grade" % job_id}
-                    return self._json(job)
+                    return self._json(store.get(job_id))
                 except (OSError, ValueError):
                     return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
             return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)

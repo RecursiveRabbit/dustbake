@@ -96,6 +96,16 @@ class GradeRouteTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertFalse(job["grade"]["graded"])
 
+    def test_the_job_list_carries_the_grade_marker(self):
+        # #1195: a reader counting graded jobs from the list could not see it before
+        status, body = self.get("/api/jobs")
+        self.assertEqual(status, 200)
+        self.assertEqual([j["grade"]["graded"] for j in body["jobs"]], [False])
+        grading.persist(Path(self.tmp.name) / self.job, _record("d" * 64))
+        status, body = self.get("/api/jobs")
+        self.assertEqual([j["grade"]["graded"] for j in body["jobs"]], [True])
+        self.assertEqual(body["jobs"][0]["grade"]["artifact_sha256"], "d" * 64)
+
     def test_graded_record_read_back_without_calling_the_model(self):
         grading.persist(Path(self.tmp.name) / self.job, _record("c" * 64))
         real_see, real_align = grading.see, grading.alignment

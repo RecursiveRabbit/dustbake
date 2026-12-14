@@ -630,14 +630,44 @@ fn main() -> Result<()> {
                     us.push(0.5 + x / c.scale); vs.push(0.5 + y / c.scale);
                 }
                 us.sort_by(|a, b| a.total_cmp(b)); vs.sort_by(|a, b| a.total_cmp(b));
-                let (u0, u1) = if us.is_empty() { (0.0, 1.0) } else { (us[us.len()/100], us[us.len()-1-us.len()/100]) };
-                let (v0, v1) = if vs.is_empty() { (0.0, 1.0) } else { (vs[vs.len()/100], vs[vs.len()-1-vs.len()/100]) };
+                // FULL extent of what this camera saw, not a percentile: trimming the 1%
+                // outliers cut the protruding engines out of the frame.
+                let (u0, u1) = if us.is_empty() { (0.0, 1.0) } else { (us[0], us[us.len()-1]) };
+                let (v0, v1) = if vs.is_empty() { (0.0, 1.0) } else { (vs[0], vs[vs.len()-1]) };
                 let ext = (u1 - u0).max(v1 - v0).max(0.05);
                 let scale = c.scale * ext * 1.10;   // 10% margin
                 format!("{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6}}}",
                     c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2], c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], scale)
             }).collect();
             std::fs::write(&out, format!("[{}]", rows.join(",")))?;
+            // re-check: visibility with the TIGHTENED frames must not lose texels
+            {
+                let mut cov2 = vec![false; tex.len()];
+                for &ci in &chosen {
+                    let c = &cams[ci];
+                    let (mut u0, mut u1, mut v0, mut v1) = (1f32, 0f32, 1f32, 0f32);
+                    for (ti, tx) in tex.iter().enumerate() {
+                        if !covered[ti] { continue; }
+                        let (x, y, _) = c.project(tx.p);
+                        u0 = u0.min(0.5 + x/c.scale); u1 = u1.max(0.5 + x/c.scale);
+                        v0 = v0.min(0.5 + y/c.scale); v1 = v1.max(0.5 + y/c.scale);
+                    }
+                    let ext = (u1-u0).max(v1-v0).max(0.05);
+                    let sc = c.scale * ext * 1.10;
+                    let d = views::render(&meshes, c, probe);
+                    let _ = &d;
+                    // use existing candidate set for this camera (same direction)
+                    for tx_i in sets[ci].iter() {
+                        let tx = &tex[*tx_i as usize];
+                        let (x, y, _) = c.project(tx.p);
+                        let u = 0.5 + x / sc; let v = 0.5 + y / sc;
+                        if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) { cov2[*tx_i as usize] = true; }
+                    }
+                }
+                println!("select: with tightened frames union is {:.1}% of texels (was {:.1}%)",
+                         100.0 * cov2.iter().filter(|x| **x).count() as f32 / tex.len() as f32,
+                         100.0 * covered.iter().filter(|x| **x).count() as f32 / tex.len() as f32);
+            }
             let mut allcov = vec![false; tex.len()];
             for s in &sets { for &ti in s { allcov[ti as usize] = true; } }
             let unw = allcov.iter().filter(|c| !**c).count();

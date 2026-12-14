@@ -559,7 +559,9 @@ def make_handler(store: JobStore, allowed_hosts: set[str]):
                 })
             if path == "/api/info":
                 return self._json({
-                    "project": "Dustbake", "repository": "https://github.com/RecursiveRabbit/dustbake",
+                    "project": "Dustbake",
+                    "repository": "http://100.64.0.1:3005/lark/dustbake",
+                    "repository_mirror": "https://github.com/RecursiveRabbit/dustbake",
                     "pipeline": ["model", "depth views + camera manifest", "texture generator", "median bake", "GLB + atlas"],
                     "generators": {"established": "MOSS", "candidate": "Qwen-Image 2.1 + Fun-ControlNet-Union"},
                     "docs": ["README.md", "PIPELINE.md", "NOTES.md", "generators/README.md"],

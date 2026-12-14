@@ -67,3 +67,46 @@ GET http://100.64.0.1:18900/api/health
 
 `repo_head` is the running commit. If the served file's sha differs from that commit's file, the
 deployment and the repo have drifted — commit or redeploy, do not leave it.
+
+## The canonical source, and how a change reaches the workbench (2026-12-14, #1170)
+
+Since 2026-12-14 the canonical repository is the private Forgejo repo **`lark/dustbake`**
+(`http://100.64.0.1:3005/lark/dustbake`). Lark owns it; dova is a read+write collaborator.
+GitHub `RecursiveRabbit/dustbake` is a **secondary publication mirror** and is not the
+serving source.
+
+The run root pulls `origin` from `lark/dustbake` over SSH with a read-only deploy key
+(`/home/sexton/.ssh/dustbake-deploy_ed25519`, host alias `forgejo-dustbake` in
+`~/.ssh/config`, registered on the repo as `z620 run-root deploy key (#1170)`):
+
+```
+origin  ssh://git@forgejo-dustbake/lark/dustbake.git
+github  https://github.com/RecursiveRabbit/dustbake.git      (mirror only)
+```
+
+### The deploy path
+
+```
+/home/sexton/dustbake-api/run/deploy/deploy.sh            # deploy now
+/home/sexton/dustbake-api/run/deploy/deploy.sh --status   # heads, jobs, health — changes nothing
+```
+
+What it does, in order: `git fetch origin master`; if `origin/master` is already HEAD it
+stops ("up to date"). Otherwise it refuses (exit 2, nothing changed) if any job is
+`running` or `queued` — a restart re-queues queued jobs and fails a running one. Then
+`git merge --ff-only origin/master` (never a force-merge; a diverged branch is refused).
+If any `web/*.py` changed it runs `sudo -n systemctl restart dustbake-api`; `web/index.html`
+and `web/static/*` are read per request and need no restart, and `pipeline/`/`tools/` run
+per job as subprocesses. Finally it curls `/api/health` and exits 0 only when `repo_head`
+equals the new HEAD.
+
+A systemd timer (`dustbake-deploy.timer`, every minute, `deploy/dustbake-deploy.service`
++ `.timer` installed under `/etc/systemd/system/`) runs the same script, so a commit pushed
+to `lark/dustbake` master reaches the workbench within about a minute, and waits for a
+free job slot if one is in flight. That is the whole path from a commit to the served
+bytes: **push to `lark/dustbake` master → the timer pulls → `/api/health` `repo_head` names
+the commit.**
+
+After any deploy, the checks are the ones above: `GET /api/health` (`repo_head`), `GET /`
+(the page), `POST /grade {"job":"<run id>"}` (the seven-key record), and
+`git -C /home/sexton/dustbake-api/run log --oneline -1`.

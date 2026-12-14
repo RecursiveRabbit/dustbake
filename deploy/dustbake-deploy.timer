@@ -1,0 +1,10 @@
+[Unit]
+Description=Dustbake deploy timer — every minute (#1170)
+
+[Timer]
+OnCalendar=*:*:00
+AccuracySec=5s
+Unit=dustbake-deploy.service
+
+[Install]
+WantedBy=timers.target

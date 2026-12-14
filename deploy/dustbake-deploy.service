@@ -1,0 +1,9 @@
+[Unit]
+Description=Dustbake deploy — pull lark/dustbake master into the run root and restart when needed (#1170)
+After=network-online.target dustbake-api.service
+
+[Service]
+Type=oneshot
+User=sexton
+Group=sexton
+ExecStart=/home/sexton/dustbake-api/run/deploy/deploy.sh

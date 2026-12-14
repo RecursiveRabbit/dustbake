@@ -1,0 +1,87 @@
+#!/bin/sh
+# deploy.sh — the documented deploy path for the Dustbake service (ticket #1170).
+#
+# The canonical repository is the private Forgejo repo lark/dustbake. This script pulls
+# origin/master into the sexton-owned run root, fast-forward only (it never force-merges
+# and refuses a diverged branch), restarts `dustbake-api` only when a python module under
+# web/ changed, and only when no job is running or queued (a restart re-queues queued jobs
+# and fails a running one). It exits 0 only when GET /api/health names the new HEAD.
+#
+#   deploy.sh            deploy if there is anything to deploy
+#   deploy.sh --status   print heads, jobs, the service health; change nothing
+set -eu
+
+RUN=/home/sexton/dustbake-api/run
+RUNS=/home/sexton/dustbake-api/var/runs
+HEALTH=http://100.64.0.1:18900/api/health
+
+cd "$RUN"
+[ "$(git rev-parse --abbrev-ref HEAD)" = "master" ] || { echo "refusing: run root is not on master"; exit 2; }
+
+jobs_state() {
+  python3 - "$RUNS" <<'PY'
+import glob, json, sys
+runs = sys.argv[1]
+st = []
+for f in glob.glob(runs + "/*/status.json"):
+    try:
+        st.append(json.load(open(f)).get("status"))
+    except Exception:
+        pass
+print("%d %d" % (sum(1 for s in st if s == "running"), sum(1 for s in st if s == "queued")))
+PY
+}
+
+health_repo_head() {
+  curl -s --max-time 3 "$HEALTH" | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("repo_head") or "")
+except Exception: print("")'
+}
+
+if [ "${1:-}" = "--status" ]; then
+  echo "HEAD       $(git rev-parse --short=8 HEAD) $(git log -1 --format=%s)"
+  echo "origin     $(git rev-parse --short=8 origin/master 2>/dev/null || echo '(unfetched)') $(git remote get-url origin)"
+  echo "jobs       running/queued: $(jobs_state)"
+  echo "health     $(curl -s --max-time 3 "$HEALTH" | head -c 400)"
+  exit 0
+fi
+
+git fetch -q origin master
+OLD=$(git rev-parse HEAD)
+NEW=$(git rev-parse origin/master)
+if [ "$OLD" = "$NEW" ]; then
+  echo "up to date $(git rev-parse --short=8 HEAD)"
+  exit 0
+fi
+
+STATE=$(jobs_state)
+if [ "$STATE" != "0 0" ]; then
+  echo "deferred: a job is in flight (running queued = $STATE); origin/master $(git rev-parse --short=8 "$NEW") not merged"
+  exit 2
+fi
+
+git merge --ff-only -q origin/master
+CHANGED=$(git diff --name-only "$OLD" "$NEW" -- 'web/*.py' | head -1)
+
+if [ -n "$CHANGED" ]; then
+  sudo -n systemctl restart dustbake-api
+  RESTARTED=yes
+else
+  RESTARTED=no
+fi
+
+i=0
+RH=""
+while [ "$i" -lt 20 ]; do
+  sleep 1
+  RH=$(health_repo_head)
+  [ "$RH" = "$(git rev-parse --short=8 HEAD)" ] && break
+  i=$((i + 1))
+done
+
+SHORT=$(git rev-parse --short=8 HEAD)
+echo "deployed $(echo "$OLD" | cut -c1-8) -> $SHORT  ($(git log -1 --format=%s))"
+echo "restart=$RESTARTED  web/*.py changed: ${CHANGED:-none}"
+echo "health repo_head=$RH"
+[ "$RH" = "$SHORT" ] || { echo "FAIL: /api/health repo_head does not name HEAD"; exit 3; }
+exit 0

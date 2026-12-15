@@ -1042,6 +1042,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn run_takes_out_as_a_positional_argument() {
+        // Class D (#1175/#1218): the service and README once passed `--out`, which the CLI
+        // rejects before doing any work. OUT is positional and `--out` must stay invalid.
+        let cli = Cli::try_parse_from([
+            "dustbake", "run", "model.glb", "out/", "--desc", "a worn office chair",
+            "--views", "8", "--atlas", "512",
+        ])
+        .expect("the documented run command must parse");
+        match cli.cmd {
+            Cmd::Run { sculta, out, desc, views, atlas, .. } => {
+                assert_eq!(sculta, PathBuf::from("model.glb"));
+                assert_eq!(out, PathBuf::from("out/"));
+                assert_eq!(desc, "a worn office chair");
+                assert_eq!(views, 8);
+                assert_eq!(atlas, 512);
+            }
+            _ => panic!("parsed the wrong subcommand"),
+        }
+        assert!(Cli::try_parse_from([
+            "dustbake", "run", "model.glb", "--desc", "x", "--out", "out/",
+        ])
+        .is_err(), "--out is not a valid flag");
+    }
+
+    #[test]
     fn sheet_resolution_follows_the_depth_grid() {
         // 16 views / 4 cols = 4 rows -> 2048x2048; 8 views -> 2048x1024; 4 -> 2048x512.
         assert_eq!(sheet_resolution(16, RUN_COLS, RUN_TILE), "2048x2048");

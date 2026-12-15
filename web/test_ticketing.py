@@ -17,6 +17,8 @@ class StubBeadsClient:
     def __init__(self):
         self.created = []
         self.comments = []
+        self.closed = []
+        self.reopened = []
         self.by_ref = {}
         self._n = 0
 
@@ -33,6 +35,14 @@ class StubBeadsClient:
 
     def comment(self, bead_id, text):
         self.comments.append({"bead": bead_id, "text": text})
+        return "ok"
+
+    def close(self, bead_id, reason):
+        self.closed.append({"bead": bead_id, "reason": reason})
+        return "ok"
+
+    def reopen(self, bead_id, reason):
+        self.reopened.append({"bead": bead_id, "reason": reason})
         return "ok"
 
 
@@ -181,6 +191,91 @@ class TicketingTest(unittest.TestCase):
         h = ticketing.health(self.store)
         self.assertEqual(h["filed"], 1)
         self.assertEqual(h["carrier"], "beads")
+
+
+    def _passed_postflight(self):
+        return {"ok": True, "failures": [],
+                "views": [{"view": "view_045.png", "bg_fraction": 0.19, "iou": 0.30}],
+                "atlas": {"atlas_px": [512, 512], "island_area_fraction": 0.59,
+                          "island_black_fraction": 0.43}}
+
+    def test_checks_pass_then_accept_closes_then_flag_reopens_the_same_bead(self):
+        self.write_job("aaaaaaaaaaaa")
+        self.sweep()
+        self.assertEqual(len(self.client.created), 1)
+        bead_id = self.client.created[0]["id"]
+        self.assertEqual(self.client.closed, [])
+
+        # a repair attempt succeeds and the postflight correspondence check passes
+        self.write_job("bbbbbbbbbbbb", status="succeeded", exit_code=0, error=None,
+                       repair_of="aaaaaaaaaaaa", repair_class="F", repair_attempt=1,
+                       repair_trigger="auto", postflight=self._passed_postflight(),
+                       created_at="2026-12-15T07:05:00-05:00",
+                       finished_at="2026-12-15T07:06:00-05:00")
+        self.sweep()
+        self.assertEqual(len(self.client.created), 1)
+        texts = [c["text"] for c in self.client.comments]
+        self.assertTrue(any("checks pass" in t for t in texts), texts)
+        self.assertEqual(self.client.closed, [])  # checks pass, still awaiting the requester
+        record = json.loads((self.root / "aaaaaaaaaaaa" / "ticket.json").read_text())
+        self.assertEqual(record["phase"], "checks_passed")
+        self.assertEqual(record["bead_status"], "open")
+
+        # the requester accepts -> achieved -> the bead closes
+        self.store.add_acceptance("bbbbbbbbbbbb", "dova", "read the artifact and accepted")
+        self.sweep()
+        self.assertEqual(len(self.client.created), 1)
+        self.assertEqual(len(self.client.closed), 1)
+        self.assertEqual(self.client.closed[0]["bead"], bead_id)
+        record = json.loads((self.root / "aaaaaaaaaaaa" / "ticket.json").read_text())
+        self.assertEqual(record["phase"], "achieved")
+        self.assertEqual(record["bead_status"], "closed")
+
+        # a requester flag after acceptance -> reopened on the SAME row, no second bead
+        self.store.add_flag("bbbbbbbbbbbb", "the texture is inverted", "dova")
+        self.sweep()
+        self.assertEqual(len(self.client.created), 1)
+        self.assertEqual(len(self.client.reopened), 1)
+        self.assertEqual(self.client.reopened[0]["bead"], bead_id)
+        record = json.loads((self.root / "aaaaaaaaaaaa" / "ticket.json").read_text())
+        self.assertEqual(record["phase"], "reopened")
+        self.assertEqual(record["bead_status"], "open")
+
+        # another sweep is a no-op (idempotent)
+        n_comments, n_closed, n_reopened = len(self.client.comments), len(self.client.closed), len(self.client.reopened)
+        self.sweep()
+        self.assertEqual(len(self.client.comments), n_comments)
+        self.assertEqual(len(self.client.closed), n_closed)
+        self.assertEqual(len(self.client.reopened), n_reopened)
+
+    def test_backfill_files_every_failed_root_once_and_never_duplicates(self):
+        # an old failed job (before the #1218 filing went live) and a new one already filed
+        self.write_job("111111111111", finished_at="2026-12-13T19:00:00-05:00",
+                       created_at="2026-12-13T18:59:00-05:00",
+                       started_at="2026-12-13T18:59:10-05:00")
+        self.write_job("222222222222")
+        self.sweep()  # the live gate (since 2026-12-15 00:00 in this test) files only 222...
+        self.assertEqual(len(self.client.created), 1)
+        self.assertEqual(self.client.created[0]["external_ref"], "dustbake:222222222222")
+
+        # backfill: no since gate, label backfill
+        conf = ticketing._default_conf()
+        conf["labels"] = ["kevu", "backfill"]
+        conf["backfill"] = True
+        from datetime import timezone
+        r = ticketing.sweep(self.store, client=self.client, now=self.now,
+                            since=datetime(1970, 1, 1, tzinfo=timezone.utc), conf=conf)
+        self.assertEqual(r["errors"], [])
+        self.assertEqual(len(self.client.created), 2)
+        bead = [c for c in self.client.created if c["external_ref"] == "dustbake:111111111111"][0]
+        self.assertEqual(bead["labels"], ["kevu", "backfill"])
+        self.assertIn("Backfilled", bead["description"])
+        self.assertEqual(bead["assignee"], "lark")
+
+        # re-running the backfill is a no-op: still two beads, no duplicates
+        ticketing.sweep(self.store, client=self.client, now=self.now,
+                        since=datetime(1970, 1, 1, tzinfo=timezone.utc), conf=conf)
+        self.assertEqual(len(self.client.created), 2)
 
 
 if __name__ == "__main__":

@@ -216,6 +216,16 @@ def atomic_json(path: Path, value: dict) -> None:
 
 
 class JobStore:
+    @classmethod
+    def read_only(cls, root: Path) -> "JobStore":
+        """A store over the runs dir with NO worker and NO queue: for a one-off sweep
+        (ticketing backfill, #1222). Only the reading methods are safe to use — a CLI
+        sweep must never pick up or requeue a job the live service is running."""
+        store = cls.__new__(cls)
+        store.root = Path(root)
+        store.mock = False
+        return store
+
     def __init__(self, root: Path, mock: bool = False):
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)

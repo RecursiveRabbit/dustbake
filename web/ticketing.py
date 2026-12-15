@@ -20,13 +20,20 @@ THE SHAPE (carrier-independent, agreed on #1218):
     failures -> out/run.log, even when `error` is null), postflight numbers, the grade
     record if out/grade.json exists, run-log pointer, job link.
   * the bead is the engineering-defect carrier, NOT a second completion state: the
-    Dustbake job stays the open request (#1174). The service never closes the bead.
+    Dustbake job stays the open request (#1174).
+  * the bead's own lifecycle (#1222): it opens on the failed generation and stays OPEN
+    until the service's checks pass on a result (the postflight correspondence check,
+    `postflight.ok`) AND the requester accepts it; a requester flag (or a failing
+    attempt after an acceptance) REOPENS the same bead — never a second row. See the
+    `lifecycle` section below for the phase definitions and the close/reopen calls.
   * dedupe by job id twice: `ticket.json` beside the root job's record, AND a bd lookup
     by exact external-ref before a create — a crash between the two writes cannot make a
     second bead.
-  * a failure that predates the feature is NOT ticketed: the first sweep writes
-    `tickets-state.json` with `since`; older failed jobs stay the survey's (#1172).
-    DUSTBAKE_TICKETS_SINCE overrides.
+  * a failure that predates the feature was NOT ticketed until #1222: the first sweep
+    wrote `tickets-state.json` with `since`; #1222 backfills the 19 pre-filing failures
+    with `python3 web/ticketing.py backfill` (no since gate, label `backfill` on the
+    bead, same sweep, idempotent) and then moves `since` back. DUSTBAKE_TICKETS_SINCE
+    overrides.
 
 Config (environment; the defaults work on z620):
   DUSTBAKE_TICKETS=0                 disable ticketing
@@ -156,6 +163,12 @@ class BeadsClient:
 
     def comment(self, bead_id: str, text: str) -> str:
         return self._run(["comment", bead_id, "--stdin"], stdin=text)
+
+    def close(self, bead_id: str, reason: str) -> str:
+        return self._run(["close", bead_id, "--reason", reason])
+
+    def reopen(self, bead_id: str, reason: str) -> str:
+        return self._run(["reopen", bead_id, "--reason", reason])
 
 
 # ---------------------------------------------------------------------------------------
@@ -373,13 +386,19 @@ def build_title(root: dict, verdict: dict) -> str:
     return title[:250]
 
 
-def build_description(store, root: dict, req: dict, group: list, verdict: dict, conf: dict) -> str:
+def build_description(store, root: dict, req: dict, group: list, verdict: dict, conf: dict,
+                      backfill: bool = False) -> str:
     job_id = root.get("id") or "?"
     run_dir = Path(store.root) / job_id
     lines = []
     lines.append("Automatically filed by the Dustbake service (#1218): one bead per failed "
                  "generation. The Dustbake job stays the open request (#1174); this bead is "
                  "the engineering-defect carrier.")
+    if backfill:
+        lines.append("")
+        lines.append("**Backfilled** 2026-12-15 (#1222): this failure predates the automatic filing "
+                     "(#1218, live 07:08:12 EST) and is filed from the pre-filing failure list — "
+                     "not a new failure; the bead carries the label `backfill`.")
     lines.append("")
     lines.append("- **job**: `%s`" % job_id)
     lines.append("- **file**: `%s`" % (root.get("filename") or "?"))
@@ -433,22 +452,27 @@ def _event_comments(store, root: dict, group: list, public_url: str | None = Non
                 "Repair attempt `%s` finished with status succeeded: the artifact exists and the "
                 "request is generated_unverified, awaiting a reader's acceptance — %s"
                 % (rid, _job_url({"public_url": public_url}, rid)))
-    flags = ((store.read_flag(root_id) or {}).get("flags") or []) if hasattr(store, "read_flag") else []
-    for f in flags:
+    flags = []
+    if hasattr(store, "read_flag"):
+        for g in group:
+            gid = g.get("id")
+            if not gid:
+                continue
+            try:
+                flags += [(gid, f) for f in ((store.read_flag(gid) or {}).get("flags") or [])]
+            except Exception:
+                pass
+    for gid, f in flags:
         if not isinstance(f, dict):
             continue
-        out["flag:%s" % (f.get("at") or "")] = (
-            "User report at %s%s: %s"
+        key = ("flag:%s" % (f.get("at") or "")) if gid == root_id else ("flag:%s:%s" % (gid, f.get("at") or ""))
+        out[key] = (
+            "User report at %s%s%s: %s"
             % (f.get("at"), (" by " + str(f.get("by"))) if f.get("by") else "",
+               "" if gid == root_id else " (on attempt %s)" % gid,
                _short(f.get("whats_wrong") or "", 400)))
-    accepts = ((store.read_acceptance(root_id) or {}).get("acceptances") or []) if hasattr(store, "read_acceptance") else []
-    for a in accepts:
-        if not isinstance(a, dict) or not a.get("reader"):
-            continue
-        out["accept:%s" % (a.get("at") or "")] = (
-            "Request achieved: accepted by %s at %s (artifact sha256 %s). Evidence: %s"
-            % (a.get("reader"), a.get("at"), _short(a.get("artifact_sha256") or "", 64),
-               _short(a.get("evidence") or "", 300)))
+    # NOTE: acceptances are NOT a plain event any more — the achieved transition (see
+    # `_apply_lifecycle`) posts the acceptance AND the checks together, and closes the bead.
     return out
 
 
@@ -468,6 +492,160 @@ def _root_id(store, job: dict):
 
 
 # ---------------------------------------------------------------------------------------
+# the bead's lifecycle: open until the checks AND the requester accept (#1222 / #1174)
+# ---------------------------------------------------------------------------------------
+#
+# THE CHECKS. The service has exactly one automated verdict on a result: the postflight
+# correspondence check the pipeline runs after a successful bake (`postflight.ok`,
+# web/postflight.py — the "correspondence checked" of #1160). The grade record is a witness
+# with no verdict field (#1161) and the failure classifier only names FAILURES. So "the
+# classifier likes the result" is read here as: the newest attempt in the request's group
+# (the root job plus its repair attempts) is `succeeded` AND its `postflight.ok` is true —
+# and the reason is written out when it is not (`_checks`).
+#
+# THE BEAD'S STATE derives from that check plus the requester's own acts (flag /
+# acceptance from a token-derived reader), across the whole group:
+#
+#     failed          no attempt passes the checks, or the requester flagged the result
+#                     (the bead stays open)
+#     checks_passed   the checks pass; the request is generated_unverified, awaiting the
+#                     requester's acceptance (the bead stays open)
+#     achieved        checks pass AND an acceptance is the newest act — the bead CLOSES
+#     reopened        a flag or a failing attempt came after an acceptance — the bead is
+#                     REOPENED on the same row; no second bead is ever created
+
+
+def _latest_attempt(group: list):
+    attempts = sorted([g for g in group if g.get("id")],
+                      key=lambda g: (g.get("created_at") or "", g.get("id") or ""))
+    return attempts[-1] if attempts else None
+
+
+def _checks(attempt: dict | None) -> dict:
+    """Does the service's own check pass on this attempt's result? (postflight.ok)"""
+    if not attempt:
+        return {"passed": False, "why": "no attempt in the group"}
+    aid = attempt.get("id")
+    status = attempt.get("status")
+    if status != "succeeded":
+        return {"passed": False, "why": "attempt %s is %s" % (aid, status)}
+    pf = attempt.get("postflight")
+    if not isinstance(pf, dict):
+        return {"passed": False,
+                "why": "attempt %s has no postflight record (no correspondence check)" % aid}
+    if pf.get("ok") is True:
+        return {"passed": True,
+                "why": "postflight ok=true on attempt %s (views %d, failures %d)"
+                       % (aid, len(pf.get("views") or []), len(pf.get("failures") or []))}
+    return {"passed": False,
+            "why": "postflight ok=false on attempt %s: %s"
+                   % (aid, _short("; ".join(str(x) for x in (pf.get("failures") or []))
+                                  or "no failure list", 240))}
+
+
+def lifecycle(store, group: list) -> dict:
+    """The derived phase of a request's bead, from the group's attempts, flags and accepts."""
+    ids = [g.get("id") for g in group if g.get("id")]
+    flags, accepts = [], []
+    for gid in ids:
+        try:
+            flags += [f for f in ((store.read_flag(gid) or {}).get("flags") or [])
+                      if isinstance(f, dict)]
+        except Exception:
+            pass
+        try:
+            accepts += [a for a in ((store.read_acceptance(gid) or {}).get("acceptances") or [])
+                        if isinstance(a, dict) and a.get("reader")]
+        except Exception:
+            pass
+    last_flag = max(flags, key=lambda x: x.get("at") or "") if flags else None
+    last_accept = max(accepts, key=lambda x: x.get("at") or "") if accepts else None
+    attempt = _latest_attempt(group)
+    checks = _checks(attempt)
+    accept_current = bool(last_accept) and (not last_flag
+                                            or (last_accept.get("at") or "") > (last_flag.get("at") or ""))
+    if checks["passed"] and accept_current:
+        phase = "achieved"
+    elif checks["passed"] and not last_flag:
+        phase = "checks_passed"
+    elif last_accept is not None:
+        phase = "reopened"
+    else:
+        phase = "failed"
+    return {"phase": phase, "attempt": attempt.get("id") if attempt else None,
+            "checks": checks, "acceptance": last_accept, "flag": last_flag}
+
+
+def _apply_lifecycle(store, client, root: dict, record: dict, group: list,
+                     now_dt: datetime) -> list:
+    """Move the bead with the derived phase: comment on a change, close on achieved,
+    reopen on a flag after an acceptance. Idempotent: a repeat sweep does nothing."""
+    out = []
+    bead_id = (record.get("bead") or {}).get("id")
+    if not bead_id:
+        return out
+    lc = lifecycle(store, group)
+    phase = lc["phase"]
+    events = record.setdefault("events", {})
+    prev = record.get("phase")
+    record["phase"] = phase
+    if prev != phase:
+        record["phase_since"] = now_dt.isoformat(timespec="seconds")
+    record["lifecycle"] = {"phase": phase, "attempt": lc["attempt"],
+                           "checks_passed": lc["checks"]["passed"],
+                           "checks_why": lc["checks"]["why"],
+                           "observed_at": now_dt.isoformat(timespec="seconds")}
+    stamp = now_dt.isoformat(timespec="seconds")
+
+    if phase == "checks_passed":
+        key = "phase:checks_passed:%s" % (lc["attempt"] or "")
+        if key not in events:
+            client.comment(bead_id,
+                           "The checks pass — %s. The request is generated_unverified and awaits "
+                           "the requester's acceptance; the bead stays open until then."
+                           % lc["checks"]["why"])
+            events[key] = stamp
+            out.append("checks_passed")
+    elif phase == "achieved":
+        a = lc["acceptance"] or {}
+        key = "phase:achieved:%s" % (a.get("at") or "")
+        if key not in events:
+            client.comment(bead_id,
+                           "Request achieved: accepted by %s at %s (evidence: %s), checks pass (%s). "
+                           "Closing the bead; it reopens on the same row if the requester flags the "
+                           "result."
+                           % (a.get("reader"), a.get("at"), _short(a.get("evidence") or "", 200),
+                              lc["checks"]["why"]))
+            events[key] = stamp
+            out.append("achieved:comment")
+        if record.get("bead_status") != "closed":
+            client.close(bead_id, "request achieved: accepted by %s at %s"
+                         % (a.get("reader"), a.get("at")))
+            record["bead_status"] = "closed"
+            record["closed_at"] = stamp
+            out.append("closed")
+    elif record.get("bead_status") == "closed":
+        # a closed bead whose request is no longer achieved reopens on the same row
+        f = lc.get("flag") or {}
+        if phase == "reopened" and f:
+            why = "requester flag at %s%s: %s" % (
+                f.get("at"), (" by " + str(f.get("by"))) if f.get("by") else "",
+                _short(f.get("whats_wrong") or "", 300))
+        else:
+            why = "the checks no longer pass — " + str(lc["checks"]["why"])
+        key = "phase:reopened:%s:%s" % (phase, f.get("at") or lc["attempt"] or "")
+        if key not in events:
+            client.comment(bead_id, "Reopened: %s." % why)
+            events[key] = stamp
+            out.append("reopened:comment")
+        client.reopen(bead_id, "reopened: " + _short(why, 200))
+        record["bead_status"] = "open"
+        record["reopened_at"] = stamp
+        out.append("reopened")
+    return out
+
+
+# ---------------------------------------------------------------------------------------
 # the sweep
 # ---------------------------------------------------------------------------------------
 
@@ -479,7 +657,8 @@ def _open_bead(store, conf: dict, client, root: dict, req: dict, group: list, no
     row = client.find_by_external_ref(external_ref)
     if row is None:
         title = build_title(root, verdict)
-        description = build_description(store, root, req, group, verdict, conf)
+        description = build_description(store, root, req, group, verdict, conf,
+                                        backfill=bool(conf.get("backfill")))
         row = client.create(title, description, external_ref, conf["assignee"], conf["labels"])
     record = {
         "job": job_id,
@@ -491,6 +670,18 @@ def _open_bead(store, conf: dict, client, root: dict, req: dict, group: list, no
     # the description already carries every fact known now: mark them so they are not
     # posted as comments on the same pass
     record["events"] = {k: "in-body" for k in _event_comments(store, root, group)}
+    # the lifecycle's starting phase: the body says it too (a repair that already succeeded
+    # is in the repair lines), so a bead filed on a group with a passing attempt does not
+    # also get the checks_passed comment on the same pass
+    lc = lifecycle(store, group)
+    record["phase"] = lc["phase"]
+    record["bead_status"] = "open"
+    record["lifecycle"] = {"phase": lc["phase"], "attempt": lc["attempt"],
+                           "checks_passed": lc["checks"]["passed"],
+                           "checks_why": lc["checks"]["why"],
+                           "observed_at": now_dt.isoformat(timespec="seconds")}
+    if lc["phase"] == "checks_passed":
+        record["events"]["phase:checks_passed:%s" % (lc["attempt"] or "")] = "in-body"
     write_ticket(store, job_id, record)
     return record
 
@@ -550,6 +741,10 @@ def sweep(store, client=None, now: datetime | None = None, since: datetime | Non
             posted = _append_events(store, client, root, record, group, now_dt)
             if posted:
                 actions.append({"job": root_id, "action": "appended", "events": posted})
+            moved = _apply_lifecycle(store, client, root, record, group, now_dt)
+            if moved:
+                actions.append({"job": root_id, "action": "lifecycle", "moves": moved})
+            write_ticket(store, root_id, record)
         except Exception as exc:  # a board fault must not take the sweep down
             errors.append({"job": root_id, "error": "%s: %s" % (type(exc).__name__, exc)})
 
@@ -568,12 +763,24 @@ def health(store) -> dict:
     conf = config()
     state = _read_state(store)
     filed = 0
+    closed = 0
+    phases: dict = {}
     try:
-        filed = sum(1 for _ in Path(store.root).glob("*/" + TICKET_FILE))
+        for path in Path(store.root).glob("*/" + TICKET_FILE):
+            filed += 1
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            ph = doc.get("phase") or "unknown"
+            phases[ph] = phases.get(ph, 0) + 1
+            if doc.get("bead_status") == "closed":
+                closed += 1
     except OSError:
         pass
     return {"enabled": conf is not None, "carrier": "beads", "since": state.get("since"),
-            "filed": filed, "last_sweep_at": state.get("last_sweep_at"),
+            "filed": filed, "closed": closed, "phases": phases,
+            "last_sweep_at": state.get("last_sweep_at"),
             "last_error": state.get("last_error"),
             "assignee": (conf or {}).get("assignee"), "labels": (conf or {}).get("labels")}
 
@@ -591,3 +798,68 @@ def sweeper_loop(store, interval: float = SWEEP_INTERVAL_S) -> None:
             except Exception:
                 pass
         time.sleep(interval)
+
+
+# ---------------------------------------------------------------------------------------
+# one-off sweeps for the service's operator (#1222 backfill)
+# ---------------------------------------------------------------------------------------
+
+def main(argv=None) -> int:
+    """`python3 web/ticketing.py {status|sweep|backfill}` over the runs dir.
+
+    A READ-ONLY store is built (no worker, no queue, no _resume): a sweep from this CLI
+    must never pick up or requeue a job the live service is running.
+
+    backfill runs the SAME sweep with no since gate (#1222): a bead per failed ROOT job
+    that has no ticket.json and no bead by external_ref, labelled `backfill`, with the
+    backfill note in the body. It is idempotent (re-running is a no-op) and, when it
+    finishes without errors, moves the `since` gate back so the live sweep no longer
+    excludes anything.
+    """
+    import argparse
+    from datetime import timezone
+
+    parser = argparse.ArgumentParser(prog="ticketing.py",
+                                     description="Dustbake failed-generation beads (#1218/#1222)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("status", "sweep", "backfill"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--runs", default=os.environ.get("DUSTBAKE_RUNS",
+                                                        "/home/sexton/dustbake-api/var/runs"))
+    sub.choices["sweep"].add_argument("--since", default=None)
+    sub.choices["backfill"].add_argument("--label", action="append", default=["backfill"])
+    args = parser.parse_args(argv)
+
+    from dustbake_dashboard import JobStore  # imported here: that module imports us at load
+    store = JobStore.read_only(Path(args.runs))
+    if args.cmd == "status":
+        print(json.dumps(health(store), indent=2, sort_keys=True))
+        return 0
+
+    conf = config()
+    if conf is None:
+        print("ticketing: disabled or no credential (DUSTBAKE_TICKETS=0, or the token file is missing)")
+        return 2
+    client = BeadsClient(conf)
+    if args.cmd == "backfill":
+        conf = dict(conf)
+        conf["labels"] = sorted(set(conf["labels"]) | {x for x in args.label if x})
+        conf["backfill"] = True
+        result = sweep(store, client=client, since=datetime(1970, 1, 1, tzinfo=timezone.utc), conf=conf)
+        if not result.get("errors"):
+            state = _read_state(store)
+            state["since"] = "2026-12-13T00:00:00-05:00"
+            state["backfilled_at"] = datetime.now(HOUSE_TZ).isoformat(timespec="seconds")
+            try:
+                _write_state(store, state)
+            except OSError:
+                pass
+    else:
+        since = _parse_stamp(args.since) if args.since else None
+        result = sweep(store, client=client, since=since)
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0 if not result.get("errors") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

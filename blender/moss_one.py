@@ -1,5 +1,5 @@
 """moss_one.py <depth.png> <out.png> <prompt> <WxH> — one MOSS generation through Comfy."""
-import sys, os, json, time
+import sys, os, json, time, random
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import comfy
 from moss_depth import graph
@@ -13,8 +13,13 @@ def main():
             prompt = PREFIX + prompt  # let the graph use its own default; a long prompt steers the palette
     w, h = [int(v) for v in res.lower().split('x')]
     name = comfy.upload(src)
+    # seed: was hard-coded 7 (every run identical). Random by default now so a retry
+    # explores; MOSS_SEED=<n> pins it for reproducibility.
+    seed = int(os.environ.get("MOSS_SEED", random.randrange(0, 2**31 - 1)))
+    print('moss: seed', seed)
+
     def submit(w, h):
-        g = graph(name, prompt=(prompt if prompt else None), res=w, res_h=h, seed=7)
+        g = graph(name, prompt=(prompt if prompt else None), res=w, res_h=h, seed=seed)
         pid = comfy._post('/prompt', {"prompt": g, "client_id": "dustbake-run"})['prompt_id']
         print('moss: submitted', pid[:8], f'{w}x{h}')
         return pid

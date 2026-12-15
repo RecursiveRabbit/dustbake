@@ -449,6 +449,76 @@ class DashboardTest(unittest.TestCase):
             self.assertEqual(status, 200, path)
             self.assertIn(b"open work", body.lower())
 
+    def test_acceptance_forces_a_fresh_preflight_over_a_cached_ok(self):
+        """#1213: a cached ok must not accept a job into a freshly drained generator."""
+        import dustbake_dashboard as dd
+        saved = dict(dd._preflight)
+        saved_host = dd.COMFY_HOST
+        saved_demand = dict(dd._demand)
+        saved_mock = self.store.mock
+        try:
+            dd.COMFY_HOST = "http://127.0.0.1:1"   # nothing listens: a fresh check fails
+            dd._preflight.update(at=time.time(), ok=True,
+                                 detail="generator nodes present: TextEncodeMOSSImageEdit")
+            ok, _ = dd.moss_preflight()             # the 60 s cache still says ok
+            self.assertTrue(ok)
+            self.store.mock = False
+            with self.assertRaises(ValueError) as ctx:
+                self.store.create("tiny.glb", "a thing", 4, 512, b"glb")
+            self.assertIn("Generator unavailable", str(ctx.exception))
+            self.assertIn("unreachable", str(ctx.exception))
+            self.assertTrue(dd.demand_state()["demanded"])
+            # the forced check also refreshed the cache: a status read is now false too
+            ok2, _ = dd.moss_preflight()
+            self.assertFalse(ok2)
+        finally:
+            self.store.mock = saved_mock
+            dd.COMFY_HOST = saved_host
+            dd._preflight.update(saved)
+            dd._demand.update(saved_demand)
+
+    def test_a_fresh_preflight_accepts_when_the_generator_answers(self):
+        """#1213 control (b): once the generator answers /object_info with the MOSS node, the
+        forced check says ok — the same call create() makes at acceptance."""
+        import dustbake_dashboard as dd
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Stub(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                raw = json.dumps({"TextEncodeMOSSImageEdit": {}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        saved_host = dd.COMFY_HOST
+        saved = dict(dd._preflight)
+        try:
+            dd.COMFY_HOST = "http://127.0.0.1:%d" % srv.server_port
+            dd._preflight.update(at=0.0, ok=False, detail="stale")
+            ok, detail = dd.moss_preflight(force=True)
+            self.assertTrue(ok, detail)
+            self.assertIn("TextEncodeMOSSImageEdit", detail)
+            self.assertTrue(dd._preflight["ok"])
+        finally:
+            dd.COMFY_HOST = saved_host
+            dd._preflight.update(saved)
+            srv.shutdown()
+            srv.server_close()
+
+    def test_health_carries_the_preflight_age(self):
+        """#1213: the status read says WHEN the generator was last really checked."""
+        _, health = self.json_request("/api/health")
+        g = health["generator"]
+        self.assertIn("checked_at", g)
+        self.assertIn("checked_age_s", g)
+
     def test_generator_demand_signal_is_carried_in_health_and_ages_out(self):
         """#1187: a request refused because the generator was not there is a demand fact the
         host holding the card can read; it is fresh for DEMAND_FRESH_S and then says no."""

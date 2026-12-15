@@ -173,6 +173,12 @@ def moss_preflight(force: bool = False) -> tuple[bool, str]:
     """The generator's required nodes must be present before a job is accepted.
 
     A missing node is a refusal to start, never a queued job that fails minutes later.
+
+    The answer is cached for MOSS_PREFLIGHT_TTL (60 s) so a status read is cheap — but
+    ACCEPTANCE ALWAYS ASKS FRESH (#1213): the generator can be drained between two reads
+    and a cached ok would accept a job into a dead generator (measured 19:04:44 on
+    #1187: probe 5c9461217e66 accepted 202 into a freshly drained generator and failed
+    with `views failed`). `_preflight["at"]` is the time of the last REAL check.
     """
     if not COMFY_HOST:
         return False, "COMFY_HOST is not set: no generator is configured"
@@ -263,7 +269,9 @@ class JobStore:
         if atlas not in (512, 1024, 2048):
             raise ValueError("Atlas must be 512, 1024 or 2048")
         if not self.mock:
-            ok, detail = moss_preflight()
+            # #1213: ALWAYS a fresh check at acceptance — never the 60 s cached ok. One GET
+            # (/object_info) per POST; the status read keeps the cache.
+            ok, detail = moss_preflight(force=True)
             if not ok:
                 record_generator_demand(detail)
                 raise ValueError("Generator unavailable: " + detail)
@@ -940,10 +948,14 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 counts = {state: sum(job["status"] == state for job in jobs)
                           for state in ("queued", "running", "succeeded", "failed")}
                 gen_ok, gen_detail = (True, "mock") if store.mock else moss_preflight()
+                _checked_at = datetime.fromtimestamp(_preflight["at"], ZoneInfo("America/Detroit")).isoformat(timespec="seconds") \
+                    if _preflight.get("at") else None
+                _checked_age = round(time.time() - _preflight["at"], 1) if _preflight.get("at") else None
                 return self._json({
                     "service": "dustbake-dashboard", "time": now(), "mock": store.mock,
                     "repo": str(REPO), "repo_head": repo_head(), "binary_present": os.path.isfile(DUSTBAKE_BIN),
                     "generator": {"host": COMFY_HOST, "moss_nodes_ok": gen_ok, "detail": gen_detail,
+                                  "checked_at": _checked_at, "checked_age_s": _checked_age,
                                   **demand_state()},
                     "jobs": counts, "worker_alive": store._worker.is_alive(),
                 })

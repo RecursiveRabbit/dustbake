@@ -12,7 +12,30 @@ def main():
         if not prompt.startswith("Preview of unlit textured game asset"):
             prompt = PREFIX + prompt  # let the graph use its own default; a long prompt steers the palette
     w, h = [int(v) for v in res.lower().split('x')]
-    name = comfy.upload(src)
+    # ComfyUI can reset the connection while restarting after an OOM or while another
+    # job holds the GPU. A reset during upload/submit/download used to abort this
+    # process at once (job 21e61dd36545, class F): retry the call a few times before
+    # handing the failure back to the run loop.
+    connect_tries = max(1, int(os.environ.get("MOSS_CONNECT_TRIES", "3")))
+    connect_wait = float(os.environ.get("MOSS_CONNECT_WAIT", "20"))
+
+    def conn_retry(label, fn):
+        for i in range(1, connect_tries + 1):
+            try:
+                return fn()
+            except (ConnectionError, TimeoutError, urllib.error.URLError) as ex:
+                if i >= connect_tries:
+                    raise
+                print('moss: %s connection lost (%s: %s); retrying in %gs (%d/%d)'
+                      % (label, type(ex).__name__, ex, connect_wait, i, connect_tries))
+                time.sleep(connect_wait)
+
+    try:
+        name = conn_retry('upload', lambda: comfy.upload(src))
+    except (ConnectionError, TimeoutError, urllib.error.URLError) as ex:
+        print('moss: upload failed after %d tries: %s: %s'
+              % (connect_tries, type(ex).__name__, ex))
+        return 3
     # seed: was hard-coded 7 (every run identical). Random by default now so a retry
     # explores; MOSS_SEED=<n> pins it for reproducibility.
     seed = int(os.environ.get("MOSS_SEED", random.randrange(0, 2**31 - 1)))
@@ -23,6 +46,9 @@ def main():
         try:
             pid = comfy._post('/prompt', {"prompt": g, "client_id": "dustbake-run"})['prompt_id']
         except urllib.error.HTTPError as ex:
+            # A 5xx is the server restarting/overloaded — let conn_retry try again.
+            if ex.code >= 500:
+                raise
             # A graph/input refusal happens before execution and comes back as HTTP 400
             # with the reason in the body. Keep that sentence; a bare traceback says nothing.
             body = ex.read().decode(errors='replace')
@@ -30,6 +56,9 @@ def main():
             raise SystemExit(4)
         print('moss: submitted', pid[:8], f'{w}x{h}')
         return pid
+
+    def submit_retry(w, h):
+        return conn_retry('submit', lambda: submit(w, h))
 
     def error_detail(status):
         """The useful part of a ComfyUI error status (messages, not the 400-char blob).
@@ -62,7 +91,12 @@ def main():
         detail = ' ; '.join(parts)
         return detail[:3000]
 
-    pid = submit(w, h)
+    try:
+        pid = submit_retry(w, h)
+    except (ConnectionError, TimeoutError, urllib.error.URLError) as ex:
+        print('moss: submit failed after %d tries: %s: %s'
+              % (connect_tries, type(ex).__name__, ex))
+        return 3
     t0 = time.time()
     resets = 0
     while time.time() - t0 < 900:
@@ -75,7 +109,11 @@ def main():
                 print('moss: server connection failed twice:', ex); return 3
             print('moss: connection lost, waiting 20s and resubmitting (attempt', resets, ')')
             time.sleep(20)
-            pid = submit(w, h); t0 = time.time(); continue
+            try:
+                pid = submit_retry(w, h)
+            except (ConnectionError, TimeoutError, urllib.error.URLError) as ex:
+                print('moss: resubmit failed:', type(ex).__name__, ex); return 3
+            t0 = time.time(); continue
         if pid in hist:
             e = hist[pid]
             if e.get('status', {}).get('status_str') == 'error':
@@ -88,11 +126,20 @@ def main():
                     w, h = w // 2, h // 2
                     print('moss: out of memory at', f'{w*2}x{h*2}', '-> retrying at', f'{w}x{h}')
                     print('moss: cause', detail[:1000])
-                    pid = submit(w, h); t0 = time.time(); continue
+                    try:
+                        pid = submit_retry(w, h)
+                    except (ConnectionError, TimeoutError, urllib.error.URLError) as ex:
+                        print('moss: resubmit failed:', type(ex).__name__, ex); return 3
+                    t0 = time.time(); continue
                 print('moss: ERROR', pid[:8], detail); return 2
             imgs = [im for n in e.get('outputs', {}).values() for im in n.get('images', [])]
             if imgs:
-                comfy.download(imgs[0], out)
+                try:
+                    conn_retry('download', lambda: comfy.download(imgs[0], out))
+                except (ConnectionError, TimeoutError, urllib.error.URLError) as ex:
+                    print('moss: download failed after %d tries: %s: %s'
+                          % (connect_tries, type(ex).__name__, ex))
+                    return 3
                 print('moss: got', out, round(time.time() - t0, 1), 's'); return 0
         time.sleep(2)
     print('moss: TIMEOUT'); return 3

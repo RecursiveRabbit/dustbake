@@ -1,5 +1,5 @@
 """moss_one.py <depth.png> <out.png> <prompt> <WxH> — one MOSS generation through Comfy."""
-import sys, os, json, time, random
+import sys, os, json, time, random, urllib.error
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import comfy
 from moss_depth import graph
@@ -20,9 +20,47 @@ def main():
 
     def submit(w, h):
         g = graph(name, prompt=(prompt if prompt else None), res=w, res_h=h, seed=seed)
-        pid = comfy._post('/prompt', {"prompt": g, "client_id": "dustbake-run"})['prompt_id']
+        try:
+            pid = comfy._post('/prompt', {"prompt": g, "client_id": "dustbake-run"})['prompt_id']
+        except urllib.error.HTTPError as ex:
+            # A graph/input refusal happens before execution and comes back as HTTP 400
+            # with the reason in the body. Keep that sentence; a bare traceback says nothing.
+            body = ex.read().decode(errors='replace')
+            print('moss: REJECTED', ex.code, body[:2000].replace('\n', ' '))
+            raise SystemExit(4)
         print('moss: submitted', pid[:8], f'{w}x{h}')
         return pid
+
+    def error_detail(status):
+        """The useful part of a ComfyUI error status (messages, not the 400-char blob).
+
+        ComfyUI puts execution_error last in `messages`; its exception_type /
+        exception_message / node_type explain WHY generation failed. A truncated
+        json.dumps() of the whole status loses them because execution_cached precedes it.
+        """
+        parts = []
+        for msg in status.get('messages') or []:
+            if not (isinstance(msg, (list, tuple)) and len(msg) >= 2):
+                continue
+            kind, info = msg[0], msg[1]
+            if not isinstance(info, dict):
+                continue
+            if kind in ('execution_error', 'execution_interrupted'):
+                node = '%s(%s)' % (info.get('node_id', '?'), info.get('node_type', '?'))
+                etype = info.get('exception_type') or ''
+                emsg = (info.get('exception_message') or '').strip()
+                parts.append('%s node=%s %s: %s' % (kind, node, etype, emsg))
+                tb = info.get('traceback') or []
+                if isinstance(tb, list) and tb:
+                    tail = ''.join(str(x) for x in tb[-3:]).strip()
+                    if tail:
+                        parts.append('traceback: ' + tail.replace('\n', ' | '))
+            elif kind in ('prompt_outputs_failed_validation', 'node_errors'):
+                parts.append('%s: %s' % (kind, json.dumps(info, sort_keys=True)))
+        if not parts:
+            parts.append(json.dumps(status, sort_keys=True))
+        detail = ' ; '.join(parts)
+        return detail[:3000]
 
     pid = submit(w, h)
     t0 = time.time()
@@ -41,13 +79,17 @@ def main():
         if pid in hist:
             e = hist[pid]
             if e.get('status', {}).get('status_str') == 'error':
-                blob = json.dumps(e.get('status'))
-                if 'out of memory' in blob.lower() and w > 512:
+                detail = error_detail(e.get('status'))
+                low = detail.lower()
+                oom = any(k in low for k in ('out of memory', 'oom_exception',
+                                             'exceed allowed memory', 'allocation on device'))
+                if oom and w > 512:
                     # another job is holding VRAM; halve and try once
                     w, h = w // 2, h // 2
                     print('moss: out of memory at', f'{w*2}x{h*2}', '-> retrying at', f'{w}x{h}')
+                    print('moss: cause', detail[:1000])
                     pid = submit(w, h); t0 = time.time(); continue
-                print('moss: ERROR', blob[:400]); return 2
+                print('moss: ERROR', pid[:8], detail); return 2
             imgs = [im for n in e.get('outputs', {}).values() for im in n.get('images', [])]
             if imgs:
                 comfy.download(imgs[0], out)

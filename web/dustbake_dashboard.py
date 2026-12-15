@@ -143,6 +143,31 @@ def now_us() -> str:
 
 _preflight = {"at": 0.0, "ok": False, "detail": "not checked yet"}
 
+# THE DEMAND SIGNAL (#1187). Policy on TheMachine (Evans): Gaming > Dustbake > Valley — with no
+# Dustbake queue the Valley voice may hold the 4090, and ComfyUI is started on demand instead
+# of wanted permanently. A request that is refused because the generator is not available is
+# therefore a fact someone else needs: it is recorded here and carried in /api/health as
+# generator.demanded (fresh for DEMAND_FRESH_S), so the host that holds the card can bring the
+# generator back. One field, one writer (create, on the refusal); no new endpoint.
+DEMAND_FRESH_S = 900.0
+_demand = {"at": 0.0, "detail": None}
+
+
+def record_generator_demand(detail: str) -> None:
+    """A requester wanted a bake and the generator was not there."""
+    _demand["at"] = time.time()
+    _demand["detail"] = detail
+
+
+def demand_state() -> dict:
+    """The demand fields carried in /api/health (fresh -> demanded true, ages out)."""
+    if not _demand["at"]:
+        return {"demanded": False, "demand_at": None, "demand_detail": None, "demand_age_s": None}
+    age = round(time.time() - _demand["at"], 1)
+    at = datetime.fromtimestamp(_demand["at"], ZoneInfo("America/Detroit")).isoformat(timespec="seconds")
+    return {"demanded": age < DEMAND_FRESH_S, "demand_at": at,
+            "demand_detail": _demand["detail"], "demand_age_s": age}
+
 
 def moss_preflight(force: bool = False) -> tuple[bool, str]:
     """The generator's required nodes must be present before a job is accepted.
@@ -240,6 +265,7 @@ class JobStore:
         if not self.mock:
             ok, detail = moss_preflight()
             if not ok:
+                record_generator_demand(detail)
                 raise ValueError("Generator unavailable: " + detail)
 
         job_id = uuid.uuid4().hex[:12]
@@ -917,7 +943,8 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 return self._json({
                     "service": "dustbake-dashboard", "time": now(), "mock": store.mock,
                     "repo": str(REPO), "repo_head": repo_head(), "binary_present": os.path.isfile(DUSTBAKE_BIN),
-                    "generator": {"host": COMFY_HOST, "moss_nodes_ok": gen_ok, "detail": gen_detail},
+                    "generator": {"host": COMFY_HOST, "moss_nodes_ok": gen_ok, "detail": gen_detail,
+                                  **demand_state()},
                     "jobs": counts, "worker_alive": store._worker.is_alive(),
                 })
             if path == "/api/info":

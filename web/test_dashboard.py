@@ -449,6 +449,48 @@ class DashboardTest(unittest.TestCase):
             self.assertEqual(status, 200, path)
             self.assertIn(b"open work", body.lower())
 
+    def test_generator_demand_signal_is_carried_in_health_and_ages_out(self):
+        """#1187: a request refused because the generator was not there is a demand fact the
+        host holding the card can read; it is fresh for DEMAND_FRESH_S and then says no."""
+        import dustbake_dashboard as dd
+        saved = dict(dd._demand)
+        try:
+            dd._demand.update(at=0.0, detail=None)
+            _, health = self.json_request("/api/health")
+            g = health["generator"]
+            self.assertFalse(g["demanded"])
+            self.assertIsNone(g["demand_at"])
+            dd.record_generator_demand("generator unreachable at http://x:8188: Connection refused")
+            _, health = self.json_request("/api/health")
+            g = health["generator"]
+            self.assertTrue(g["demanded"])
+            self.assertIn("unreachable", g["demand_detail"])
+            self.assertIsNotNone(g["demand_at"])
+            dd._demand["at"] = time.time() - dd.DEMAND_FRESH_S - 1
+            _, health = self.json_request("/api/health")
+            self.assertFalse(health["generator"]["demanded"])
+        finally:
+            dd._demand.update(saved)
+
+    def test_refused_create_records_demand(self):
+        """#1187: create() with the generator missing records the demand (mock off -> real path)."""
+        import dustbake_dashboard as dd
+        saved = dict(dd._demand)
+        saved_pre = dict(dd._preflight)
+        saved_mock = self.store.mock
+        try:
+            dd._demand.update(at=0.0, detail=None)
+            dd._preflight.update(at=time.time(), ok=False, detail="generator unreachable at http://x:8188")
+            self.store.mock = False
+            with self.assertRaises(ValueError):
+                self.store.create("tiny.glb", "a thing", 4, 512, b"glb")
+            self.assertTrue(dd.demand_state()["demanded"])
+            detail = dd.demand_state()["demand_detail"]
+            self.assertTrue(("generator" in detail) or ("COMFY_HOST" in detail), detail)
+        finally:
+            self.store.mock = saved_mock
+            dd._demand.update(saved)
+            dd._preflight.update(saved_pre)
 
 
 if __name__ == "__main__":

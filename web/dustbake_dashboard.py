@@ -836,6 +836,28 @@ class JobStore:
                 raise
 
 
+_BINARY_FP = {"key": None, "value": None}
+
+
+def binary_fingerprint() -> dict:
+    """The running binary's identity (#1222): a stale runner binary was live while src moved.
+    mtime + bytes are cheap; sha256 is cached by (mtime, size) and recomputed when it moves."""
+    try:
+        st = os.stat(DUSTBAKE_BIN)
+    except OSError:
+        return {"present": False, "mtime": None, "bytes": None, "sha256": None}
+    key = (st.st_mtime_ns, st.st_size)
+    if _BINARY_FP["key"] != key:
+        import hashlib
+        digest = hashlib.sha256()
+        with open(DUSTBAKE_BIN, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        _BINARY_FP.update(key=key, value=digest.hexdigest())
+    return {"present": True, "bytes": st.st_size, "sha256": _BINARY_FP["value"],
+            "mtime": datetime.fromtimestamp(st.st_mtime, ZoneInfo("America/Detroit")).isoformat(timespec="seconds")}
+
+
 def repo_head() -> str:
     try:
         return subprocess.check_output(["git", "-C", str(REPO), "rev-parse", "--short=8", "HEAD"],
@@ -1004,6 +1026,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 return self._json({
                     "service": "dustbake-dashboard", "time": now(), "mock": store.mock,
                     "repo": str(REPO), "repo_head": repo_head(), "binary_present": os.path.isfile(DUSTBAKE_BIN),
+                    "binary": binary_fingerprint(),
                     "generator": {"host": COMFY_HOST, "moss_nodes_ok": gen_ok, "detail": gen_detail,
                                   "checked_at": _checked_at, "checked_age_s": _checked_age,
                                   **demand_state()},

@@ -76,9 +76,18 @@ fi
 # The service runs runner/dustbake, which nothing rebuilt: Rust fixes (run --bin, retry
 # loop, select) sat in git while the deployed binary stayed old. Rebuild when src moves.
 BIN_CHANGED=$(git diff --name-only "$OLD" "$NEW" -- src Cargo.toml | head -1)
-if [ -n "$BIN_CHANGED" ] && command -v cargo >/dev/null 2>&1; then
-  echo "building: $BIN_CHANGED changed"
-  ( cd "$RUN" && cargo build --release -q ) && cp -f "$RUN/target/release/dustbake" "$RUN/../runner/dustbake" && RESTARTED=yes
+if [ -n "$BIN_CHANGED" ]; then
+  if command -v cargo >/dev/null 2>&1; then
+    echo "building: $BIN_CHANGED changed"
+    ( cd "$RUN" && cargo build --release -q ) && cp -f "$RUN/target/release/dustbake" "$RUN/../runner/dustbake" && RESTARTED=yes
+  else
+    # 2026-12-15 (#1222): this branch used to be silent. src moved (92ca9c2 sheet_resolution,
+    # 9240831 fitted cameras) and the runner binary stayed the 12-13 build, so every views<16
+    # generation failed class B with no word from the deploy. Say it loudly instead.
+    echo "WARNING: src changed ($BIN_CHANGED) but cargo is NOT on PATH - runner/dustbake was NOT rebuilt."
+    echo "         /api/health .binary.sha256 names the binary actually running; build in Lark's pod"
+    echo "         (workspace/dustbake target/release/dustbake) and install it before trusting a bake." >&2
+  fi
 fi
 CHANGED=$(git diff --name-only "$OLD" "$NEW" -- 'web/*.py' | head -1)
 

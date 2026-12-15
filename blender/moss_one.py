@@ -8,7 +8,7 @@ def main():
     src, out, prompt, res = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
     if prompt.strip() in ("", "-"): prompt = None
     if prompt:
-        PREFIX = "Preview of unlit textured game asset against a solid flat #00B140 background.\n\n"
+        PREFIX = os.environ.get("MOSS_PREFIX", "Preview of unlit textured game asset.\n\n")
         if not prompt.startswith("Preview of unlit textured game asset"):
             prompt = PREFIX + prompt  # let the graph use its own default; a long prompt steers the palette
     w, h = [int(v) for v in res.lower().split('x')]

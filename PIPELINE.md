@@ -175,7 +175,7 @@ the actual border colour, which typically comes back around (0, 0.83, 0.05).)
 
 `moss_one.py` prepends the task framing automatically:
 
-    Preview of unlit textured game asset against a solid flat #00B140 background.
+    Preview of unlit textured game asset. (background: let the model choose; the 2026-12-14 run picked near-white and auto_mask still keyed 83% of it).
     <physical description>
 
 Describe materials, colour, wear and structure. Do **not** ask for legible text,

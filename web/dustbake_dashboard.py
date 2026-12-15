@@ -36,6 +36,7 @@ import asset_facts
 import failure_classifier
 import grading
 import repairs
+import ticketing
 
 REPO = Path(os.environ.get("DUSTBAKE_REPO", Path(__file__).resolve().parents[1])).resolve()
 DUSTBAKE_BIN = os.environ.get("DUSTBAKE_BIN", str(REPO / "target" / "release" / "dustbake"))
@@ -569,6 +570,16 @@ class JobStore:
                             "artifact_sha256": (g.get("artifact") or {}).get("sha256")}
         else:
             job["grade"] = {"graded": False, "url": "/api/jobs/%s/grade" % job_id}
+        # #1218: the failed-generation bead filed for this request (the root job's ticket.json,
+        # beside its record). A row with no bead carries {filed: false} so a reader can count
+        # ticketed failures without a second request.
+        record = ticketing.read_ticket(self, job_id) if job_id else None
+        if record and isinstance(record.get("bead"), dict):
+            job["ticket"] = {"filed": True, "bead": record["bead"].get("id"),
+                             "external_ref": record.get("external_ref"),
+                             "filed_at": record.get("filed_at")}
+        else:
+            job["ticket"] = {"filed": False, "bead": None, "external_ref": None}
         return job
 
     def list(self) -> list[dict]:
@@ -987,6 +998,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                                   "checked_at": _checked_at, "checked_age_s": _checked_age,
                                   **demand_state()},
                     "jobs": counts, "worker_alive": store._worker.is_alive(),
+                    "tickets": ticketing.health(store),
                 })
             if path == "/api/info":
                 return self._json({
@@ -1310,6 +1322,11 @@ def main() -> None:
     parser.add_argument("--runs", default=os.environ.get("DUSTBAKE_RUNS", str(REPO / "out" / "web")))
     args = parser.parse_args()
     store = JobStore(Path(args.runs), mock=args.mock or os.environ.get("DUSTBAKE_MOCK") == "1")
+    # #1218: the failed-generation filing thread (beads through the house's bd serve).
+    # No credential or DUSTBAKE_TICKETS=0 -> no thread, and /api/health names tickets.enabled.
+    if ticketing.config() is not None:
+        threading.Thread(target=ticketing.sweeper_loop, args=(store,), name="dustbake-tickets",
+                         daemon=True).start()
     allowed = {part.strip().lower() for part in os.environ.get("DUSTBAKE_WEB_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",") if part.strip()}
     server = ThreadingHTTPServer((args.host, args.port), make_handler(store, allowed))
     print(f"Dustbake dashboard on http://{args.host}:{args.port}/ (mock={store.mock}, runs={args.runs})", flush=True)

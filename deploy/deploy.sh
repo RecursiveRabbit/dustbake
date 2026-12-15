@@ -60,6 +60,23 @@ if [ "$STATE" != "0 0" ]; then
   exit 2
 fi
 
+# #1160 QR regression gate (bead th-1er). DAILY REPORTING ONLY until a real passing baseline
+# exists: /home/sexton/qr-regression/state.json says gate=off until qr_regression.py
+# enable-gate is run on a genuine pass. When the gate is ON, the candidate commit must pass
+# the deterministic QR fixture BEFORE it is merged/deployed: a failed candidate does NOT
+# deploy, and qr_regression.py appends its identity + evidence to th-1er and asks Lark's
+# dedicated session exactly "What about this deployment broke the test?" (diagnosis only).
+QRG=/home/sexton/qr-regression
+if [ -f "$QRG/qr_regression.py" ] && python3 "$QRG/qr_regression.py" gate-status >/dev/null 2>&1; then
+  echo "qr gate: on — testing candidate $(git rev-parse --short=8 "$NEW") before merge"
+  if python3 "$QRG/qr_regression.py" candidate --commit "$NEW" --old "$OLD"; then
+    echo "qr gate: candidate passes"
+  else
+    echo "qr gate: candidate $(git rev-parse --short=8 "$NEW") FAILED the QR regression — NOT deploying"
+    exit 4
+  fi
+fi
+
 git merge --ff-only -q origin/master
 
 # The run root executes pipeline/*.py; the repo keeps those same scripts under blender/.

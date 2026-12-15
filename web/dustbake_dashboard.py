@@ -542,6 +542,15 @@ class JobStore:
         flags = (record or {}).get("flags") or []
         job["flag"] = dict(flags[-1], count=len(flags)) if flags else None
         job["request"] = self._request_state(job)
+        # #1174 clause 3 (amended) / #1218: the failed-generation ticket and Kevu's beat need
+        # the classifier class and the actual failure sentence (from the log when `error` is
+        # null) on the row itself, not one lookup per job. No verdict field: this is the
+        # classifier record only, and only for failed runs.
+        if job.get("status") == "failed":
+            try:
+                job["failure"] = failure_classifier.classify(self.root / job.get("id", ""))
+            except Exception:
+                job["failure"] = None
         # the effective requester (requested_by or an authenticated claim) is visible on the row
         job.setdefault("requested_by", None)
         job["requester"] = self.requester_of(job.get("id", ""), job)

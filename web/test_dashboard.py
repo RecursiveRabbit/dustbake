@@ -594,6 +594,25 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(self.store._record_failure_sentence(job_id), "the first sentence")
         self.assertEqual(self.store.get(job_id)["error"], "the first sentence")
 
+    def test_failed_job_row_carries_class_and_sentence_for_the_ticket(self):
+        """#1174/#1218: /api/jobs gives class + log sentence for a failed row, error null or not."""
+        job_id = "c3d4e5f6a1b2"
+        run_dir = self.store.root / job_id
+        (run_dir / "out").mkdir(parents=True)
+        (run_dir / "out" / "run.log").write_text(
+            "error: unexpected argument '--out' found\n", encoding="utf-8")
+        status = {"id": job_id, "filename": "x.glb", "description": "x",
+                  "views": 4, "atlas": 512, "status": "failed",
+                  "created_at": "2026-12-15T00:00:00-05:00", "started_at": None,
+                  "finished_at": None, "exit_code": 2, "error": None, "files": []}
+        (run_dir / "status.json").write_text(json.dumps(status), encoding="utf-8")
+        _, listing = self.json_request("/api/jobs")
+        row = next(j for j in listing["jobs"] if j["id"] == job_id)
+        self.assertEqual(row["failure"]["class"], "D")
+        self.assertEqual(row["failure"]["sentence"], "error: unexpected argument '--out' found")
+        self.assertEqual(row["failure"]["source"], "run.log")
+        self.assertNotIn("verdict", row["failure"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,7 +52,9 @@ new attempt appends to the same row; it is not per retry). The Dustbake job stay
 request until the requesting reader accepts it; the engineering ticket is a defect carrier, not
 a second completion state. This supersedes the earlier "no shadow ticket" clause.
 
-The ticket body is assembled from the job's own record, not from a paraphrase:
+The ticket body is assembled from the job's own record, not from a paraphrase (each failed
+row in `GET /api/jobs` carries `job.failure` with `class`, `sentence`, `source` and
+`repairable`, so the beat can read the whole failed list in one request):
 
 - job id, filename and the user's intent (`description`): `GET /api/jobs/<id>`;
 - the failure sentence: `status.json.error`, now **always populated** on a failed run

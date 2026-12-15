@@ -361,9 +361,11 @@ fn main() -> Result<()> {
             let (mut px, w, h) = views::sheet(&planes, tile, cols);
             if labels {
                 let sc = (tile / 170).max(1);
-                let angles = angle_list(n, &layout, elev); // same list as the cameras
-                for (i, (az, el)) in angles.iter().enumerate() {
-                    let txt = if *el >= 89.0 { "TOP-DOWN".to_string() } else { format!("AZ {:.0} EL {:+.0}", az, el) };
+                // Label the cameras that were actually rendered. A cams.json manifest
+                // has no angle list of its own; angle_list() would silently fall back
+                // to golden here and caption unrelated cameras.
+                for (i, c) in cs.iter().enumerate() {
+                    let txt = views::camera_label(c.fwd);
                     let x = (i % cols) * tile + 8 * sc;
                     let y = (i / cols) * tile + 6 * sc;
                     label::draw_text(&mut px, w, h, x, y, sc, &txt);

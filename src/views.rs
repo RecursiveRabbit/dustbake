@@ -46,6 +46,21 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 }
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
 
+/// Label for a camera, derived from its forward vector rather than a parallel angle list.
+/// Uses the same azimuth/elevation convention as `camera()`: `fwd` points at the subject,
+/// so the camera sits along `-fwd`.
+pub fn camera_label(fwd: [f32; 3]) -> String {
+    let l = (fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]).sqrt().max(1e-9);
+    let (dx, dy, dz) = (-fwd[0] / l, -fwd[1] / l, -fwd[2] / l);
+    let el = dy.clamp(-1.0, 1.0).asin().to_degrees();
+    let mut az = dz.atan2(dx).to_degrees();
+    if az < 0.0 { az += 360.0; }
+    if el >= 89.0 { return "TOP-DOWN".to_string(); }
+    let el_r = if el.abs() < 0.5 { 0.0 } else { el };
+    let az_r = if az < 0.5 || az >= 359.5 { 0.0 } else { az };
+    format!("AZ {:.0} EL {:+.0}", az_r, el_r)
+}
+
 pub fn camera(az_deg: f32, el_deg: f32, center: [f32; 3], dist: f32, scale: f32) -> Camera {
     let (a, e) = (az_deg.to_radians(), el_deg.to_radians());
     // glTF is Y-up: elevation runs in Y, azimuth in the XZ plane
@@ -185,4 +200,48 @@ pub fn render_colour(meshes: &[Mesh], cam: &Camera, size: usize, atlas: &[u8], a
         }
     }
     (rgb, mask)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_matches_camera_angles() {
+        let origin = [0.0, 0.0, 0.0];
+        for (az, el) in [(0.0, 0.0), (90.0, 0.0), (180.0, 0.0), (270.0, 0.0),
+                         (45.0, 35.0), (315.0, -35.0), (225.0, 47.0), (359.0, 10.0)] {
+            let c = camera(az, el, origin, 10.0, 1.0);
+            let want = format!("AZ {:.0} EL {:+.0}", az, el);
+            assert_eq!(camera_label(c.fwd), want, "az={az} el={el}");
+        }
+    }
+
+    #[test]
+    fn label_uses_manifest_forward_vector_not_golden_list() {
+        // Axial set + oblique, as selected into cams.json.
+        let origin = [0.0, 0.0, 0.0];
+        let cams = [
+            (0.0, 0.0), (90.0, 0.0), (180.0, 0.0), (270.0, 0.0),
+            (45.0, 30.0), (135.0, -20.0), (225.0, 45.0), (315.0, 60.0),
+        ];
+        let got: Vec<String> = cams.iter()
+            .map(|&(az, el)| camera_label(camera(az, el, origin, 10.0, 1.0).fwd))
+            .collect();
+        let want: Vec<String> = cams.iter()
+            .map(|&(az, el)| format!("AZ {:.0} EL {:+.0}", az, el))
+            .collect();
+        assert_eq!(got, want);
+        assert_ne!(got[0], camera_label(camera(0.0, 70.0, origin, 10.0, 1.0).fwd));
+    }
+
+    #[test]
+    fn top_down_and_azimuth_wrap() {
+        let top = camera(12.0, 89.9, [0.0; 3], 10.0, 1.0);
+        assert_eq!(camera_label(top.fwd), "TOP-DOWN");
+        let wrap = camera(359.8, 0.0, [0.0; 3], 10.0, 1.0);
+        assert_eq!(camera_label(wrap.fwd), "AZ 0 EL +0");
+        let level_neg_zero = camera(0.0, -0.0, [0.0; 3], 10.0, 1.0);
+        assert_eq!(camera_label(level_neg_zero.fwd), "AZ 0 EL +0");
+    }
 }

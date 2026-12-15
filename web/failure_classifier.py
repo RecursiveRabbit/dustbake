@@ -52,10 +52,11 @@ RULES = (
 )
 
 # Which classes have a mechanical, safe repair the service may attempt
-# (`web/repairs.py`).  A/E/D are not: they are a code bug, a user's file, and
-# a CLI flag respectively — the classifier says so rather than trying.
+# (`web/repairs.py`).  E/D are not: they are a user's file and a CLI flag
+# respectively — the classifier says so rather than trying.  A (object out of
+# frame / scale) is resubmissible since the fitted-camera path (issue #1,
+# 9240831) landed: cameras now fit the object's own bbox across scales.
 NO_REPAIR_REASON = {
-    "A": "the object is out of the cameras' frame (scale); a repair needs the fitted-camera path (dustbake issue #1), which the binary does not have",
     "D": "a CLI usage error in the service's own command line — a code fix, not a retry",
     "E": "the uploaded .sculta file does not compile — the user's file, nothing mechanical to retry",
     "G": "no rule matched; an unclassified failure is not repaired by guessing",
@@ -166,7 +167,7 @@ def classify(run_dir):
         else:
             source, sentence = None, None
 
-    repairable = cls not in ("A", "D", "E", "G")
+    repairable = cls not in ("D", "E", "G")
     return {
         "job": status.get("id") or run_dir.name,
         "failure": True,

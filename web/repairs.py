@@ -13,12 +13,15 @@ THE LIFECYCLE RULE THIS KEEPS (nime, #1174 / vault spec dustbake-generation-life
 
 Which classes get an attempt:
 
+    A  object out of frame (scale)-> resubmit the same source; cameras are now
+                                      fitted to the object's own bbox (issue #1,
+                                      commit 9240831), so a scale miss cannot repeat
     B  depth/MOSS aspect mismatch  -> resubmit the same source; the pipeline
                                       that refused it is no longer the one that runs
     C  interrupted by a restart    -> resubmit the same source (the run is intact)
     F  MOSS generation failed      -> resubmit once (connection reset / generator error)
 
-A, D, E, G are refused with the classifier's reason (see failure_classifier).
+D, E, G are refused with the classifier's reason (see failure_classifier).
 """
 from __future__ import annotations
 
@@ -26,6 +29,7 @@ import failure_classifier
 
 # The classes this module will attempt, and what the attempt IS.
 REPAIRS = {
+    "A": "resubmit the same source (cameras are now fitted to the object's bbox across scales)",
     "B": "resubmit the same source (the sheet aspect that refused it is fixed in the running pipeline)",
     "C": "resubmit the same source (the interrupted run left its source and description intact)",
     "F": "resubmit once (the MOSS call failed on the far side: connection reset or generator error)",

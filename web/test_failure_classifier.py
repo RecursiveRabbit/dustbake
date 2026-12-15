@@ -31,7 +31,7 @@ class ClassifierTest(unittest.TestCase):
             self.assertEqual(c["class"], "A")
             self.assertEqual(c["source"], "error")
             self.assertFalse(c["error_field_null"])
-            self.assertFalse(c["repairable"])
+            self.assertTrue(c["repairable"])
 
     def test_d_only_in_the_log_and_error_null(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -85,10 +85,18 @@ class ClassifierTest(unittest.TestCase):
 class RepairPlanTest(unittest.TestCase):
     def test_plan_refuses_a_class_with_no_mechanical_repair(self):
         with tempfile.TemporaryDirectory() as tmp:
-            r = make_run(tmp, error="RuntimeError: correspondence failure: view_045.png is empty: object covers 0.00% of the frame")
+            r = make_run(tmp, error="error: unexpected argument '--out' found")
             p = repairs.plan(r)
             self.assertIsNone(p["attempt"])
             self.assertTrue(p["reason"])
+
+    def test_plan_names_the_attempt_for_a(self):
+        """Class A is resubmissible now that cameras are fitted to the bbox (issue #1)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, error="RuntimeError: correspondence failure: view_045.png is empty: object covers 0.00% of the frame")
+            p = repairs.plan(r)
+            self.assertIn("resubmit", p["attempt"])
+            self.assertIsNone(p["reason"])
 
     def test_plan_names_the_attempt_for_c(self):
         with tempfile.TemporaryDirectory() as tmp:

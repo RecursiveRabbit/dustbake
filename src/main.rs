@@ -135,6 +135,17 @@ enum Cmd {
 }
 
 
+/// The depth sheet grid `run` draws: 4 columns of 512 px tiles. The generator sheet
+/// must have these same dimensions or the bake cannot align it (failure class B,
+/// #1172/#1148), so `run` derives the MOSS resolution from this one grid.
+const RUN_COLS: usize = 4;
+const RUN_TILE: usize = 512;
+
+fn sheet_resolution(views: usize, cols: usize, tile: usize) -> String {
+    let rows = (views + cols - 1) / cols;
+    format!("{}x{}", cols * tile, rows * tile)
+}
+
 fn angle_list(n: usize, layout: &str, elev: f32) -> Vec<(f32, f32)> {
     match layout {
         "ring" => views::ring(elev),
@@ -889,8 +900,8 @@ fn main() -> Result<()> {
             let cams = out.join("cams.json");
             let st = std::process::Command::new(&exe)
                 .args(["views"]).arg(&model).arg(&depth)
-                .args(["--views", &n.to_string(), "--tile", "512", "--cols", "4",
-                       "--layout", "golden", "--labels"])
+                .args(["--views", &n.to_string(), "--tile", &RUN_TILE.to_string(),
+                       "--cols", &RUN_COLS.to_string(), "--layout", "golden", "--labels"])
                 .env("DUSTBAKE_CAMS", &cams)
                 .env("DUSTBAKE_PAD", std::env::var("DUSTBAKE_PAD").unwrap_or_else(|_| "1.8".into()))
                 .status()?;
@@ -899,7 +910,7 @@ fn main() -> Result<()> {
             let moss = out.join("moss.png");
             let res = match &graph {
                 Some(g) => std::fs::read_to_string(g)?.trim().to_string(),
-                None => "2048x2048".to_string(),
+                None => sheet_resolution(n, RUN_COLS, RUN_TILE),
             };
             let desc_arg = if desc.trim().is_empty() || desc.trim() == "-" { "-".to_string() } else { desc.clone() };
             // A job is not over when the server answers; it is over when there is a
@@ -922,8 +933,9 @@ fn main() -> Result<()> {
             let atlasp = out.join("atlas.png");
             let st = std::process::Command::new(&exe)
                 .args(["bake"]).arg(&model).arg(&moss).arg(&atlasp)
-                .args(["--views", &n.to_string(), "--layout", "golden", "--cols", "4",
-                       "--atlas", &atlas.to_string(), "--vote", "wmedian"])
+                .args(["--views", &n.to_string(), "--layout", "golden",
+                       "--cols", &RUN_COLS.to_string(), "--atlas", &atlas.to_string(),
+                       "--vote", "wmedian"])
                 .env("DUSTBAKE_MANIFEST", &cams).status()?;
             if !st.success() { return Err(anyhow::anyhow!("bake failed")); }
 
@@ -955,4 +967,19 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sheet_resolution_follows_the_depth_grid() {
+        // 16 views / 4 cols = 4 rows -> 2048x2048; 8 views -> 2048x1024; 4 -> 2048x512.
+        assert_eq!(sheet_resolution(16, RUN_COLS, RUN_TILE), "2048x2048");
+        assert_eq!(sheet_resolution(8, RUN_COLS, RUN_TILE), "2048x1024");
+        assert_eq!(sheet_resolution(4, RUN_COLS, RUN_TILE), "2048x512");
+        // A view count that does not divide evenly still fills its last row.
+        assert_eq!(sheet_resolution(5, RUN_COLS, RUN_TILE), "2048x1024");
+    }
 }

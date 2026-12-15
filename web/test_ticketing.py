@@ -92,7 +92,7 @@ class TicketingTest(unittest.TestCase):
         result = self.sweep()
         self.assertEqual(len(self.client.created), 1, result)
         bead = self.client.created[0]
-        self.assertEqual(bead["assignee"], "lark")
+        self.assertEqual(bead["assignee"], "")  # 16:50 #1218: unassigned until Vela accepted
         self.assertEqual(bead["labels"], ["kevu"])
         self.assertEqual(bead["external_ref"], "dustbake:aaaaaaaaaaaa")
         self.assertIn("aaaaaaaaaaaa", bead["title"])
@@ -274,7 +274,7 @@ class TicketingTest(unittest.TestCase):
         bead = [c for c in self.client.created if c["external_ref"] == "dustbake:111111111111"][0]
         self.assertEqual(bead["labels"], ["kevu", "backfill"])
         self.assertIn("Backfilled", bead["description"])
-        self.assertEqual(bead["assignee"], "lark")
+        self.assertEqual(bead["assignee"], "")  # 16:50 #1218: unassigned until Vela accepted
 
         # re-running the backfill is a no-op: still two beads, no duplicates
         ticketing.sweep(self.store, client=self.client, now=self.now,

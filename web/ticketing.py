@@ -13,7 +13,9 @@ THE SHAPE (carrier-independent, agreed on #1218):
   * ONE bead per failed GENERATION — the ROOT job (a repair run carries `repair_of`; the
     root is found by following those pointers). A repeat failure or a new attempt APPENDS
     a comment to the same bead; a repair attempt is a link inside it, never a second bead.
-  * created ASSIGNED to lark, labelled `kevu`, with `--external-ref "dustbake:<job id>"`.
+  * created with assignee from DUSTBAKE_TICKET_ASSIGNEE (EMPTY since 2026-12-15 16:50, nime on
+    #1218: assignment begins only after Vela's identity/access acceptance — the bead is filed
+    UNASSIGNED meanwhile and no wake goes), labelled `kevu`, external-ref `dustbake:<job id>`.
     bd has no mention parser: "tagging Kevu" is the label and the @kevu line in the body.
   * the description carries: job id, the requester's description verbatim, classifier
     class, the failure sentence as the classifier reads it (error field -> postflight
@@ -42,7 +44,7 @@ Config (environment; the defaults work on z620):
   DUSTBAKE_BEADS_TOKEN_FILE          the service's own serve-token line (default /mnt/storage/beads/dustbake.token)
   DUSTBAKE_BEADS_HOSTPORT            host:port the token is bound to (default 100.64.0.1:18902)
   DUSTBAKE_BEADS_ACTOR               caller-asserted actor (default dustbake)
-  DUSTBAKE_TICKET_ASSIGNEE           lark
+  DUSTBAKE_TICKET_ASSIGNEE           (empty = unassigned; set to the desk-named handle)
   DUSTBAKE_TICKET_LABELS             kevu
   DUSTBAKE_PUBLIC_URL                the service's own door for links (default http://100.64.0.1:18900)
 
@@ -67,7 +69,7 @@ DEFAULT_WORKSPACE = "/home/sexton/beads-dustbake"
 DEFAULT_TOKEN_FILE = "/mnt/storage/beads/dustbake.token"
 DEFAULT_HOSTPORT = "100.64.0.1:18902"
 DEFAULT_ACTOR = "dustbake"
-DEFAULT_ASSIGNEE = "lark"
+DEFAULT_ASSIGNEE = ""   # 2026-12-15 16:50 (#1218, nime): no handle until Vela accepts #1230
 DEFAULT_LABELS = "kevu"
 DEFAULT_PUBLIC_URL = "http://100.64.0.1:18900"
 EXTERNAL_REF_PREFIX = "dustbake:"
@@ -151,8 +153,9 @@ class BeadsClient:
         return rows[0] if rows else None
 
     def create(self, title: str, description: str, external_ref: str, assignee: str, labels: list) -> dict:
-        args = ["create", title, "--stdin", "--json",
-                "--assignee", assignee, "--external-ref", external_ref]
+        args = ["create", title, "--stdin", "--json", "--external-ref", external_ref]
+        if assignee:
+            args += ["--assignee", assignee]
         if labels:
             args += ["--labels", ",".join(labels)]
         out = self._run(args, stdin=description)
@@ -166,8 +169,8 @@ class BeadsClient:
 
     def close(self, bead_id: str, reason: str) -> str:
         # --force: bd refuses a close by an actor that is not the assignee (the bead is
-        # assigned to lark for engineering; the Dustbake service owns the lifecycle
-        # state, #1222). The refusal at 12:25 read "assignee is lark, actor is dustbake;
+        # assigned to an engineer; the Dustbake service owns the lifecycle state, #1222).
+        # The refusal at 12:25 read "assignee is lark, actor is dustbake;
         # reclaim or use --force to override". Force is the override, named here.
         return self._run(["close", bead_id, "--reason", reason, "--force"])
 

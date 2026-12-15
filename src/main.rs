@@ -35,6 +35,8 @@ enum Cmd {
         #[arg(long, default_value_t = 0.15)] min_cos: f32,
         /// minimum angular separation between chosen cameras, degrees
         #[arg(long, default_value_t = 40.0)] min_sep: f32,
+        /// reserve straight-on level views (az 0/90/180/270) first
+        #[arg(long, default_value_t = false)] axial: bool,
     },
     /// Rasterise golden-angle depth views into one sheet.
     Views {
@@ -552,7 +554,7 @@ fn main() -> Result<()> {
             }
             if !rep.ok { std::process::exit(2); }
         }
-        Cmd::Select { glb, out, candidates, pick, atlas, probe, min_cos, min_sep } => {
+        Cmd::Select { glb, out, candidates, pick, atlas, probe, min_cos, min_sep, axial } => {
             let meshes = geom::load(&glb)?;
             let (mn, mx) = geom::robust_bounds(&meshes);
             let center = [(mn[0]+mx[0])/2.0, (mn[1]+mx[1])/2.0, (mn[2]+mx[2])/2.0];
@@ -569,10 +571,19 @@ fn main() -> Result<()> {
             // candidate directions: golden spiral over the whole sphere (az sets), elevation from asin
             let mut sets: Vec<Vec<u32>> = Vec::with_capacity(candidates);
             let mut cams: Vec<views::Camera> = Vec::with_capacity(candidates);
-            for i in 0..candidates {
-                let z = 1.0 - 2.0 * (i as f32 + 0.5) / candidates as f32;
+            // axial candidates first (az 0/90/180/270, el 0): straight-on front/back/sides
+            let mut cand_list: Vec<(f32, f32)> = Vec::new();
+            if axial { for a in [0.0f32, 90.0, 180.0, 270.0] { cand_list.push((a, 0.0)); } }
+            let n_extra = candidates.saturating_sub(cand_list.len());
+            for i in 0..n_extra {
+                let z = 1.0 - 2.0 * (i as f32 + 0.5) / n_extra.max(1) as f32;
                 let el = z.clamp(-1.0, 1.0).asin().to_degrees();
                 let az = (i as f32 * 137.507) % 360.0;
+                cand_list.push((az, el));
+            }
+            let candidates = cand_list.len();
+            for (i, &(az, el)) in cand_list.iter().enumerate() {
+                let _ = i;
                 // frame the bounding SPHERE: a box 0.6x0.6x0.7 seen diagonally is 1.1 wide,
                 // so 1.08 x the longest edge crops the corners and they can never be seen
                 let pad: f32 = std::env::var("DUSTBAKE_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1.75);
@@ -601,6 +612,17 @@ fn main() -> Result<()> {
             }
             let mut covered = vec![false; tex.len()];
             let mut chosen: Vec<usize> = Vec::new();
+            if axial {
+                // straight-on level views first: engines/caps need an axial shot or the
+                // texture is guessed (AZ 198 EL -6 left the thrusters cockeyed)
+                for ci in 0..4usize.min(sets.len()) {
+                    for &ti in &sets[ci] { covered[ti as usize] = true; }
+                    chosen.push(ci);
+                    println!("  axial: cand {:4} az {:5.1} el {:+5.1}  (union {}/{})",
+                             ci, cand_list[ci].0, cand_list[ci].1,
+                             covered.iter().filter(|c| **c).count(), tex.len());
+                }
+            }
             let cos_sep = (min_sep.to_radians()).cos();
             let far_enough = |ci: usize, chosen: &Vec<usize>| -> bool {
                 chosen.iter().all(|&cj| {
@@ -608,7 +630,7 @@ fn main() -> Result<()> {
                     a[0]*b[0] + a[1]*b[1] + a[2]*b[2] < cos_sep
                 })
             };
-            for _ in 0..pick {
+            for _ in 0..pick.saturating_sub(chosen.len()) {
                 let mut best = (usize::MAX, 0usize);
                 let mut best_any = (usize::MAX, 0usize);
                 for (ci, s) in sets.iter().enumerate() {
@@ -621,9 +643,7 @@ fn main() -> Result<()> {
                 if best.0 == usize::MAX { break; }
                 for &ti in &sets[best.0] { covered[ti as usize] = true; }
                 chosen.push(best.0);
-                let z = 1.0 - 2.0 * (best.0 as f32 + 0.5) / candidates as f32;
-                let el = z.clamp(-1.0, 1.0).asin().to_degrees();
-                let az = (best.0 as f32 * 137.507) % 360.0;
+                let (az, el) = cand_list[best.0];
                 println!("  pick {:2}: cand {:4} az {:5.1} el {:+5.1}  +{}  (union {}/{})",
                          chosen.len(), best.0, az, el, best.1,
                          covered.iter().filter(|c| **c).count(), tex.len());

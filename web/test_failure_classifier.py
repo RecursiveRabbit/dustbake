@@ -64,6 +64,16 @@ class ClassifierTest(unittest.TestCase):
             self.assertFalse(c["repairable"])
             self.assertTrue(c["no_repair_reason"])
 
+    def test_g_quotes_the_error_field_before_the_log_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, error="RuntimeError: correspondence failure: atlas carries almost no UV: island",
+                         log='postflight: {"atlas": {"atlas_px": [1024, 1024]}}\n')
+            c = fc.classify(r)
+            self.assertEqual(c["class"], "G")
+            self.assertEqual(c["source"], "error")
+            self.assertIn("atlas carries almost no UV", c["sentence"])
+            self.assertNotIn("atlas_px", c["sentence"])
+
     def test_no_verdict_keys(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp, error="interrupted by a service restart")

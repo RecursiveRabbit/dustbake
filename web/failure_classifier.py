@@ -152,10 +152,19 @@ def classify(run_dir):
         cls, source, sentence = hit
     else:
         cls = "G"
-        source = None
-        # for an unclassified failure, quote the last non-empty log line if any
+        # An unclassified failure still quotes the record in the documented order:
+        # error field, then postflight failures, then the last non-empty log line.
+        # (Preferring the log line over a present error showed postflight JSON as the
+        # "sentence" on a run whose error field already held the reason.)
         lines = [ln.strip() for ln in log.splitlines() if ln.strip()]
-        sentence = lines[-1][:300] if lines else (error[:300] or None)
+        if error:
+            source, sentence = "error", error[:300]
+        elif failures:
+            source, sentence = "postflight.failures", failures[-1][:300]
+        elif lines:
+            source, sentence = "run.log", lines[-1][:300]
+        else:
+            source, sentence = None, None
 
     repairable = cls not in ("A", "D", "E", "G")
     return {

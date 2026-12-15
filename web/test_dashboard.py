@@ -512,6 +512,50 @@ class DashboardTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_run_passes_out_positionally_and_never_as_a_flag(self):
+        """#1222/th-07u: `dustbake run` takes OUT positionally — `--out` is a clap usage error
+        (class D), so the worker's fixed command must never pass it."""
+        import dustbake_dashboard as dd
+        job_id = "0a0b0c0d0e0f"
+        job_dir = self.store.root / job_id
+        (job_dir / "source").mkdir(parents=True)
+        (job_dir / "out").mkdir()
+        (job_dir / "source" / "model.glb").write_bytes(b"glb")
+        job = {"id": job_id, "filename": "model.glb", "description": "a thing",
+               "views": 4, "atlas": 512, "status": "running",
+               "created_at": "2026-12-15T00:00:00-05:00"}
+        self.store._write(job_id, job)
+        seen = {}
+
+        class FakeProc:
+            pid = 0
+            stdout = iter(())
+
+            def wait(self, timeout=None):
+                return 2
+
+        saved_popen = dd.subprocess.Popen
+        saved_bin = dd.DUSTBAKE_BIN
+        try:
+            def fake_popen(command, **kwargs):
+                seen["command"] = list(command)
+                return FakeProc()
+
+            dd.subprocess.Popen = fake_popen
+            dd.DUSTBAKE_BIN = "/bin/dustbake"
+            code = self.store._run_pipeline(job)
+        finally:
+            dd.subprocess.Popen = saved_popen
+            dd.DUSTBAKE_BIN = saved_bin
+        self.assertEqual(code, 2)
+        command = seen["command"]
+        self.assertNotIn("--out", command)
+        self.assertEqual(command[:4], ["/bin/dustbake", "run", str(job_dir / "source" / "model.glb"), "--desc"])
+        # the positional OUT sits right after the description, before the flags
+        self.assertEqual(command[5], str(job_dir / "out"))
+        self.assertIn("--views", command)
+        self.assertIn("--atlas", command)
+
     def test_health_carries_the_preflight_age(self):
         """#1213: the status read says WHEN the generator was last really checked."""
         _, health = self.json_request("/api/health")

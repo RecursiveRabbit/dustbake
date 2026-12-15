@@ -46,13 +46,13 @@ test that fails loudly if it regresses.
 
 ### The one-pass command
 
-    dustbake run model.glb --desc "a worn office chair" --out out/ --views 16 --atlas 1024
+    dustbake run model.glb out/ --desc "a worn office chair" --views 16 --atlas 1024
 
 Runs: model -> 16 labelled depth views + `cams.json` -> MOSS (ComfyUI) -> bake.
 The camera manifest is written by `views` and consumed by `bake`, so the framing
-that made the sheet is the framing used to sample it. `--sculta file.sculta`
-compiles through `npx @sculta/cli render --scene` first; a `.glb` argument is
-copied instead.
+that made the sheet is the framing used to sample it. A `.sculta` argument
+compiles through `npx @sculta/cli render --scene -o` first; a `.glb` argument is
+copied instead. `OUT` is positional — there is no `--out` flag.
 
 Environment knobs used by both stages: `DUSTBAKE_ELEV=lo,hi`, `DUSTBAKE_PAD`
 (ortho padding, 1.08 default), `DUSTBAKE_MANIFEST` (calibrated cameras),

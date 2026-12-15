@@ -8,10 +8,10 @@ Status: 2026-12-11. Verified end to end on sculta models and MOSS sheets.
 
 One command:
 
-    dustbake run model.glb --desc "a worn red gaming chair" --out out/ --views 16 --atlas 1024
+    dustbake run model.glb out/ --desc "a worn red gaming chair" --views 16 --atlas 1024
 
-`--sculta file.sculta` compiles first (`npx @sculta/cli render --scene -o`). A `.glb`
-argument is copied. Everything downstream reads the same manifest the renderer wrote.
+A `.sculta` argument compiles first (`npx @sculta/cli render --scene -o`); a `.glb`
+argument is copied. `OUT` is positional — there is no `--out` flag. Everything downstream reads the same manifest the renderer wrote.
 
 ## Invariants
 

@@ -48,6 +48,26 @@ def _crop_resize(mask: np.ndarray, size: int = 128) -> tuple[np.ndarray, int]:
     return (np.asarray(img) > 127), int(mask.sum())
 
 
+def _panel_mask(pan: np.ndarray) -> np.ndarray:
+    """Key one MOSS panel against its OWN flat background.
+
+    MOSS's background follows the prompt: the older green key (#00B140), flat black
+    (the current default prefix), or white when the model ignores the prefix. Reading
+    the background from the panel's body border keeps the silhouette check honest for
+    all of them. The top label band is excluded — generated AZ/EL text is not part of
+    the object. A green key keeps the wider 60-level tolerance for key spill; neutral
+    backgrounds use the same 25-level tolerance as the finished views.
+    """
+    body = pan[LABEL_BAND:, :, :]
+    border = np.concatenate([body[0, :, :], body[-1, :, :],
+                             body[:, 0, :], body[:, -1, :]])
+    bg = np.median(border, axis=0)
+    tol = 60 if np.abs(bg - GREEN).max() < 60 else 25
+    mask = _mask_from_bg(pan, bg, tol)
+    mask[:LABEL_BAND, :] = False
+    return mask
+
+
 def _panels(moss: np.ndarray) -> list[tuple[int, int, np.ndarray]]:
     h, w, _ = moss.shape
     cols = 4
@@ -57,8 +77,7 @@ def _panels(moss: np.ndarray) -> list[tuple[int, int, np.ndarray]]:
     for row in range(rows):
         for col in range(cols):
             pan = moss[row * tile:(row + 1) * tile, col * tile:(col + 1) * tile].copy()
-            pan[:LABEL_BAND, :] = GREEN          # the AZ/EL label band is not the object
-            out.append((row, col, _crop_resize(_mask_from_bg(pan, GREEN, 60))[0]))
+            out.append((row, col, _crop_resize(_panel_mask(pan))[0]))
     return out
 
 

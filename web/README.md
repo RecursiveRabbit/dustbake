@@ -35,7 +35,7 @@ resulting atlas, GLB, depth sheet, spin and run log.
   next_action, updated_at); `GET /open` is the Open work page.
 - `GET /renders` — the page of successful generations shown as renders (thumb_*.jpg / view_*.png / spin.gif).
 
-## Request state (lifecycle standard, #1174, 2026-12-14)
+## Request state (lifecycle standard, #1174, 2026-12-14; clause 3 amended 2026-12-15)
 
 `status` is the pipeline record (queued / running / succeeded / failed) and no user act rewrites
 it. Each job view carries a **derived** `request`: `state` (received / running /
@@ -44,6 +44,29 @@ it. Each job view carries a **derived** `request`: `state` (received / running /
 authorized reader calls `POST /api/jobs/<id>/accept` — then it is `achieved`, closed. A user flag
 moves the request back to `failed` OPEN while keeping the measurements and any earlier
 acceptance (`accept.json`, `flag.json`). No timeout closes a request.
+
+### Failed-generation tickets (clause 3 as amended, Evans 2026-12-15; #1174/#1218)
+
+**One ticket per failed generation, assigned to @lark, tagging @kevu** (a repeat failure or a
+new attempt appends to the same row; it is not per retry). The Dustbake job stays the open
+request until the requesting reader accepts it; the engineering ticket is a defect carrier, not
+a second completion state. This supersedes the earlier "no shadow ticket" clause.
+
+The ticket body is assembled from the job's own record, not from a paraphrase:
+
+- job id, filename and the user's intent (`description`): `GET /api/jobs/<id>`;
+- the failure sentence: `status.json.error`, now **always populated** on a failed run
+  (`_record_failure_sentence` stores the classifier's sentence when a non-zero exit left
+  `error: null`); `GET /api/jobs/<id>/failure` returns `class`, `sentence`, `source` and
+  `repairable` without a verdict field (#1175);
+- postflight numbers: `job.postflight`;
+- classifier class (#1175): `/failure`;
+- grader record if present (#1161): `GET /api/jobs/<id>/grade`;
+- run-log pointer: `GET /api/jobs/<id>/log`; job link: `/api/jobs/<id>` (and the dashboard row).
+
+Filing itself is the service's side (#1218, dova). Lark's side is the engineering work on each
+ticket assigned to it: read the record, fix the cause, verify, and leave the request open until
+the requester accepts.
 
 ## Acceptance identity (#1176)
 

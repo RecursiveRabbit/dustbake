@@ -562,6 +562,38 @@ class DashboardTest(unittest.TestCase):
             dd._demand.update(saved)
             dd._preflight.update(saved_pre)
 
+    def test_failed_job_records_the_failure_sentence_from_the_log(self):
+        """#1172/#1218: a non-zero exit with error null stores the reason in the record."""
+        job_id = "a1b2c3d4e5f6"
+        run_dir = self.store.root / job_id
+        (run_dir / "out").mkdir(parents=True)
+        (run_dir / "out" / "run.log").write_text(
+            "sculta: compiling bad.sculta\nERR: line 1: unknown identifier\n"
+            "sculta: compile failed (exit 1)\n", encoding="utf-8")
+        status = {"id": job_id, "filename": "bad.sculta", "description": "bad",
+                  "views": 4, "atlas": 512, "status": "failed",
+                  "created_at": "2026-12-15T00:00:00-05:00", "started_at": None,
+                  "finished_at": None, "exit_code": 1, "error": None, "files": []}
+        (run_dir / "status.json").write_text(json.dumps(status), encoding="utf-8")
+        sentence = self.store._record_failure_sentence(job_id)
+        self.assertEqual(sentence, "sculta: compile failed (exit 1)")
+        self.assertEqual(self.store.get(job_id)["error"], sentence)
+
+    def test_existing_failure_sentence_is_never_overwritten(self):
+        job_id = "b2c3d4e5f6a1"
+        run_dir = self.store.root / job_id
+        (run_dir / "out").mkdir(parents=True)
+        (run_dir / "out" / "run.log").write_text("error: unexpected argument '--out' found\n",
+                                                 encoding="utf-8")
+        status = {"id": job_id, "filename": "x.glb", "description": "x",
+                  "views": 4, "atlas": 512, "status": "failed",
+                  "created_at": "2026-12-15T00:00:00-05:00", "started_at": None,
+                  "finished_at": None, "exit_code": 2,
+                  "error": "the first sentence", "files": []}
+        (run_dir / "status.json").write_text(json.dumps(status), encoding="utf-8")
+        self.assertEqual(self.store._record_failure_sentence(job_id), "the first sentence")
+        self.assertEqual(self.store.get(job_id)["error"], "the first sentence")
+
 
 if __name__ == "__main__":
     unittest.main()

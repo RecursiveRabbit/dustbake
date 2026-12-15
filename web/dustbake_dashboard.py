@@ -627,6 +627,7 @@ class JobStore:
                 self._update(job_id, status="succeeded" if code == 0 else "failed", exit_code=code,
                              finished_at=now(), files=self.files(job_id))
                 if code != 0:
+                    self._record_failure_sentence(job_id)
                     self._auto_repair(job_id)
             except Exception as exc:  # the error belongs on the job, never on the service
                 self._update(job_id, status="failed", error=f"{type(exc).__name__}: {exc}",
@@ -634,6 +635,30 @@ class JobStore:
                 self._auto_repair(job_id)
             finally:
                 self._queue.task_done()
+
+    def _record_failure_sentence(self, job_id: str) -> str | None:
+        """A failed run always carries the sentence that says why (#1172/#1218).
+
+        Several exits are non-zero with the only failure sentence in `out/run.log`
+        (the sculta compile error, a CLI refusal, an exhausted MOSS retry), leaving
+        `error: null` in the record. The failure classifier reads the error field,
+        postflight failures, and the log; store its sentence so every failed
+        generation — the input to its ticket — has a readable reason. Never
+        overwrites an error that is already present.
+        """
+        job = self._read(job_id)
+        existing = (job.get("error") or "").strip()
+        if existing:
+            return existing
+        try:
+            verdict = failure_classifier.classify(self.root / job_id)
+        except Exception:
+            verdict = {}
+        sentence = (verdict.get("sentence") or "").strip()
+        if sentence:
+            self._update(job_id, error=sentence[:300])
+            return sentence[:300]
+        return None
 
     def _transient_moss_failure(self, job_id: str) -> bool:
         """True when the run died in the generative step (retryable) rather than in the model."""
@@ -723,20 +748,15 @@ class JobStore:
                     log.write("blend: conversion failed (exit %s)\n" % conv.returncode)
                     log.flush()
                     return conv.returncode or 4
-            # The core run path defaults MOSS to 2048x2048 even when the depth sheet is
-            # rectangular (#1148). Pass its resolution-input file explicitly until the core
-            # derives it itself: views uses four 512px columns and ceil(views/4) rows.
-            moss_rows = (int(job["views"]) + 3) // 4
-            moss_resolution = job_dir / "moss_resolution.txt"
-            moss_resolution.write_text(f"2048x{moss_rows * 512}", encoding="utf-8")
-            log.write("moss: explicit sheet resolution %s (depth grid 4x%d tiles)\n"
-                      % (moss_resolution.read_text(), moss_rows))
+            # The core derives the MOSS sheet resolution from the depth grid itself
+            # (#1148): 4 columns of 512 px tiles, rows = ceil(views/4). No sidecar
+            # resolution file is needed, and a rectangular sheet can no longer meet a
+            # square MOSS sheet (failure class B, #1172).
             # `dustbake run` takes OUT as a positional: run <model> --desc <d> <out>.
             # The repo README says --out and the binary refuses it (measured 2026-12-13).
             command = [
                 DUSTBAKE_BIN, "run", str(model), "--desc", job["description"],
                 str(out), "--views", str(job["views"]), "--atlas", str(job["atlas"]),
-                "--graph", str(moss_resolution),
             ]
             if COMFY_HOST:
                 command += ["--comfy", COMFY_HOST]

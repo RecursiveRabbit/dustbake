@@ -452,6 +452,76 @@ class JobStore:
         atomic_json(self.delegates_path(job_id), {"job": job_id, "delegates": entries})
         return {"job": job_id, **entry, "already": False}
 
+    # --- supersession: a failed original linked to an achieved same-intent successor ----------
+    # Lifecycle standard (#1174, nime 2026-12-15): terminal non-success `superseded`,
+    # `superseded_by: <job id>`, `open: false`. Only the requester or a named delegate may
+    # perform it; the successor must already be `achieved` for the same intent (same source
+    # bytes); the original keeps its failure evidence and is never reclassified as achieved.
+
+    def superseded_path(self, job_id: str) -> Path:
+        if not SAFE_JOB_ID.fullmatch(job_id):
+            raise ValueError("Bad job id")
+        return self.root / job_id / "superseded.json"
+
+    def read_supersession(self, job_id: str) -> dict | None:
+        try:
+            with self.superseded_path(job_id).open(encoding="utf-8") as handle:
+                value = json.load(handle)
+            return value if isinstance(value, dict) else None
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+
+    def _source_digest(self, job_id: str) -> str | None:
+        """sha256 over the job's source files (names and bytes, sorted): the intent's geometry."""
+        src = self.root / job_id / "source"
+        if not src.is_dir():
+            return None
+        files = sorted(p for p in src.iterdir() if p.is_file())
+        if not files:
+            return None
+        digest = hashlib.sha256()
+        for path in files:
+            digest.update(path.name.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(path.read_bytes())
+        return digest.hexdigest()
+
+    def add_supersession(self, job_id: str, by: str, successor: str, evidence: str) -> dict:
+        """The requester links this failed original to a successor that achieved the same intent.
+        The original's status, evidence, flag and acceptance record are untouched: only the
+        derived request state becomes terminal `superseded` (standard: #1174, 2026-12-15)."""
+        self._read(job_id)
+        who = (by or "").strip()[:80]
+        succ = (successor or "").strip()
+        ev = (evidence or "").strip()[:2000]
+        if not who:
+            raise ValueError("a supersession names the requester's hand (reader); identity comes from the token")
+        if not SAFE_JOB_ID.fullmatch(succ or ""):
+            raise ValueError("successor must be a job id (12 hex): got %r" % (successor,))
+        if succ == job_id:
+            raise ValueError("a job cannot supersede itself; name the successor that achieved the intent")
+        try:
+            successor_job = self._read(succ)
+        except (OSError, ValueError, json.JSONDecodeError):
+            raise ValueError("successor job %s not found" % succ)
+        succ_state = self._request_state(successor_job)
+        if succ_state.get("state") != "achieved":
+            raise ValueError("successor %s is not achieved (state %r); only an achieved successor "
+                             "may supersede" % (succ, succ_state.get("state")))
+        here = self._source_digest(job_id)
+        there = self._source_digest(succ)
+        if not here or not there or here != there:
+            raise ValueError("successor %s is not the same intent: source digest %s vs %s"
+                             % (succ, (here or "none")[:12], (there or "none")[:12]))
+        record = self.read_supersession(job_id) or {"job": job_id, "supersessions": []}
+        entries = list(record.get("supersessions") or [])
+        if any(e.get("successor") == succ for e in entries):
+            return {"job": job_id, "successor": succ, "already": True, "count": len(entries)}
+        entry = {"at": now_us(), "by": who, "successor": succ, "evidence": ev, "source_sha256": here}
+        entries.append(entry)
+        atomic_json(self.superseded_path(job_id), {"job": job_id, "supersessions": entries})
+        return {"job": job_id, **entry, "count": len(entries), "already": False}
+
     # --- claim: an authenticated reader claims an unowned job (#1176) -----------------------
     # The 24 jobs that predate the bearer-token door have `requested_by: null`. A claim records
     # who the requester is (reader + time, append-only `claim.json`); it is NOT an acceptance
@@ -509,14 +579,20 @@ class JobStore:
                    if isinstance(a, dict) and a.get("reader")]
         last_flag = flags[-1] if flags else None
         last_accept = accepts[-1] if accepts else None
+        sups = ((self.read_supersession(job_id) or {}).get("supersessions") or [])
+        last_sup = sups[-1] if sups else None
         status = job.get("status")
         requester = self.requester_of(job_id, job)
         updated = max([str(x) for x in (job.get("finished_at"), job.get("started_at"), job.get("created_at")) if x]
                       + ([last_flag.get("at")] if last_flag and last_flag.get("at") else [])
                       + ([last_accept.get("at")] if last_accept and last_accept.get("at") else [])
+                      + ([last_sup.get("at")] if last_sup and last_sup.get("at") else [])
                       + ([""]))
         flagged_after = bool(last_flag) and (last_accept is None
                                              or (last_flag.get("at") or "") > (last_accept.get("at") or ""))
+        # a supersession is a terminal act; a LATER user flag reopens the intent as `failed`
+        superseded = bool(last_sup) and not (
+            last_flag and (last_flag.get("at") or "") > (last_sup.get("at") or ""))
         if status == "queued":
             state, is_open, reason, owner, next_action = (
                 "received", True, "queued; work has not started", "service", "start the attempt")
@@ -543,9 +619,15 @@ class JobStore:
         else:
             state, is_open, reason, owner, next_action = (
                 str(status), True, "state %r has no lifecycle mapping" % status, "desk", "inspect")
+        if superseded and status not in ("queued", "running"):
+            # terminal, not success: the successor achieved the intent; this artifact did not
+            state, is_open, owner, next_action = (
+                "superseded", False, last_sup.get("by"), None)
+            reason = "superseded by %s" % last_sup.get("successor")
         return {"state": state, "open": is_open, "reason": reason, "owner": owner,
                 "next_action": next_action, "updated_at": updated, "acceptance": last_accept,
-                "requester": requester, "flag_count": len(flags)}
+                "requester": requester, "flag_count": len(flags),
+                "superseded_by": (last_sup.get("successor") if superseded else None)}
 
     def _decorate(self, job: dict) -> dict:
         """Attach the last flag and the derived request state. Separate fields, never merged in."""
@@ -1047,6 +1129,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                             "POST /api/jobs/<id>/accept {\"evidence\": \"...\"} + Authorization: Bearer <reader token>",
                             "POST /api/jobs/<id>/delegate {\"delegate\": \"<reader>\"} + requester token",
                             "POST /api/jobs/<id>/claim + reader token (claim an unowned job)",
+                            "POST /api/jobs/<id>/supersede {\"successor\": \"<job id>\", \"evidence\": \"...\"} + requester/delegate token (#1174)",
                             "GET /api/flags", "GET /api/open", "GET /renders", "GET /open",
                             "GET /api/jobs/<id>/failure", "POST /repair {\"job\": \"<run id>\"}",
                             "GET /api/jobs/<id>/grade",
@@ -1280,6 +1363,46 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
             stored = store.add_delegate(job_id, delegate, reader)
             return self._json(stored, HTTPStatus.CREATED)
 
+        def _supersede(self, job_id: str) -> None:
+            """POST /api/jobs/<id>/supersede {"successor": "<job id>", "evidence": "..."} -> 201.
+
+            Lifecycle standard (#1174, nime 2026-12-15): terminal non-success `superseded` with
+            `superseded_by: <job id>` and `open: false`. The reader comes from the bearer token;
+            only the requester or a delegate they added may perform it; the successor must
+            already be `achieved` for the same intent (same source bytes). The original's
+            artifact stays failed with its evidence and flag; it never becomes `achieved`.
+            """
+            reader = self._reader()
+            if reader is None:
+                return self._json({"error": "supersede requires an authenticated reader: send "
+                                            "Authorization: Bearer <token>; a name typed in the body is not a reader"},
+                                  HTTPStatus.UNAUTHORIZED)
+            try:
+                value = self._read_json()
+            except (ValueError, json.JSONDecodeError) as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            try:
+                job = store._read(job_id)
+            except (OSError, ValueError):
+                return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
+            requester = store.requester_of(job_id, job)
+            if not requester:
+                return self._json({"error": "this job records no requester (requested_by is null); "
+                                            "supersession cannot be attributed - only the requester or a delegate may supersede"},
+                                  HTTPStatus.FORBIDDEN)
+            delegates = {d.get("delegate") for d in store.read_delegates(job_id)}
+            if reader != requester and reader not in delegates:
+                return self._json({"error": "reader %r is not the requester (%r) and is not a delegate for this job"
+                                            % (reader, requester)}, HTTPStatus.FORBIDDEN)
+            try:
+                stored = store.add_supersession(job_id, reader, str(value.get("successor") or ""),
+                                                str(value.get("evidence") or ""))
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            except OSError:
+                return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
+            return self._json(stored, HTTPStatus.CREATED)
+
         def _claim(self, job_id: str) -> None:
             """POST /api/jobs/<id>/claim -> 201: an authenticated reader claims an unowned job (#1176).
 
@@ -1321,6 +1444,9 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
             accept_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/accept", path)
             if accept_match:
                 return self._accept(accept_match.group(1))
+            supersede_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/supersede", path)
+            if supersede_match:
+                return self._supersede(supersede_match.group(1))
             delegate_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/delegate", path)
             if delegate_match:
                 return self._delegate(delegate_match.group(1))

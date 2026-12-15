@@ -606,6 +606,87 @@ class DashboardTest(unittest.TestCase):
             dd._demand.update(saved)
             dd._preflight.update(saved_pre)
 
+    def test_supersede_a_failed_original_with_an_achieved_successor(self):
+        """#1174 (nime 2026-12-15): a requester may mark a failed original `superseded_by` an
+        already achieved same-intent successor: terminal non-success, `open: false`, the
+        original keeps its failure evidence and is never reclassified as achieved."""
+        def write_job(job_id, status_word, source_bytes=b"chair bytes", description="a worn chair"):
+            d = self.store.root / job_id
+            (d / "source").mkdir(parents=True)
+            (d / "out").mkdir()
+            (d / "source" / "probe.sculta").write_bytes(source_bytes)
+            rec = {"id": job_id, "filename": "probe.sculta", "description": description,
+                   "views": 4, "atlas": 512, "status": status_word, "requested_by": "dova",
+                   "created_at": "2026-12-15T00:00:00-05:00", "started_at": None,
+                   "finished_at": None, "exit_code": 1 if status_word == "failed" else 0,
+                   "error": "boom" if status_word == "failed" else None, "files": []}
+            (d / "status.json").write_text(json.dumps(rec), encoding="utf-8")
+            return d
+
+        orig = "d1e2f3a4b5c6"
+        write_job(orig, "failed")
+        succ = "e2f3a4b5c6d7"
+        d = write_job(succ, "succeeded")
+        (d / "out" / "model_textured.glb").write_bytes(b"glTF-two")
+        # the successor must be ACCEPTED (achieved) before it can supersede anything
+        status, _ = self.json_request(f"/api/jobs/{succ}/accept", "POST",
+                                      {"evidence": "read the four views"}, headers=self.auth("dova"))
+        self.assertEqual(status, 201)
+        _, view = self.json_request(f"/api/jobs/{orig}")
+        self.assertEqual(view["request"]["state"], "failed")
+        self.assertTrue(view["request"]["open"])
+        # no token -> 401; a non-requester, non-delegate -> 403 (nothing recorded)
+        status, _ = self.json_request(f"/api/jobs/{orig}/supersede", "POST", {"successor": succ})
+        self.assertEqual(status, 401)
+        status, err = self.json_request(f"/api/jobs/{orig}/supersede", "POST",
+                                        {"successor": succ}, headers=self.auth("studi"))
+        self.assertEqual(status, 403)
+        self.assertIn("not the requester", err["error"])
+        # a successor of another intent (different source bytes) is refused by name
+        other = "f3a4b5c6d7e8"
+        d2 = write_job(other, "succeeded", source_bytes=b"another chair")
+        (d2 / "out" / "model_textured.glb").write_bytes(b"glTF-other")
+        self.assertEqual(self.json_request(f"/api/jobs/{other}/accept", "POST",
+                                           {"evidence": "x"}, headers=self.auth("dova"))[0], 201)
+        status, err = self.json_request(f"/api/jobs/{orig}/supersede", "POST",
+                                        {"successor": other}, headers=self.auth("dova"))
+        self.assertEqual(status, 400)
+        self.assertIn("not the same intent", err["error"])
+        # a successor that is not achieved is refused by name
+        pending = "a4b5c6d7e8f9"
+        write_job(pending, "succeeded")
+        status, err = self.json_request(f"/api/jobs/{orig}/supersede", "POST",
+                                        {"successor": pending}, headers=self.auth("dova"))
+        self.assertEqual(status, 400)
+        self.assertIn("not achieved", err["error"])
+        # the requester's act: the original becomes terminal `superseded`, never achieved
+        status, rec = self.json_request(f"/api/jobs/{orig}/supersede", "POST",
+                                        {"successor": succ, "evidence": "the fixed-binary re-run"},
+                                        headers=self.auth("dova"))
+        self.assertEqual(status, 201)
+        self.assertEqual(rec["successor"], succ)
+        _, view = self.json_request(f"/api/jobs/{orig}")
+        self.assertEqual(view["request"]["state"], "superseded")
+        self.assertFalse(view["request"]["open"])
+        self.assertEqual(view["request"]["superseded_by"], succ)
+        self.assertIsNone(view["request"]["next_action"])
+        self.assertIsNone(view["request"]["acceptance"])
+        self.assertEqual(view["status"], "failed")   # the artifact record is untouched
+        _, listing = self.json_request("/api/open")
+        self.assertNotIn(orig, [j["id"] for j in listing["open"]])
+        # idempotent: the same successor again is not a second row
+        status, again = self.json_request(f"/api/jobs/{orig}/supersede", "POST",
+                                          {"successor": succ}, headers=self.auth("dova"))
+        self.assertEqual(status, 201)
+        self.assertTrue(again["already"])
+        # a LATER user flag reopens the intent as failed (the standard's rule)
+        status, _ = self.json_request(f"/api/jobs/{orig}/flag", "POST",
+                                      {"whats_wrong": "still wrong", "by": "dova"})
+        self.assertEqual(status, 201)
+        _, view = self.json_request(f"/api/jobs/{orig}")
+        self.assertEqual(view["request"]["state"], "failed")
+        self.assertTrue(view["request"]["open"])
+
     def test_failed_job_records_the_failure_sentence_from_the_log(self):
         """#1172/#1218: a non-zero exit with error null stores the reason in the record."""
         job_id = "a1b2c3d4e5f6"

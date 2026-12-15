@@ -576,7 +576,19 @@ fn main() -> Result<()> {
             let kv: Vec<f32> = key.split(',').map(|s| s.trim().parse().unwrap_or(0.0)).collect();
             let cw = sw / cols; let chh = shh / ((cs.len() + cols - 1) / cols);
             let mut reg = Vec::new();
+            // Calibrated manifest mode: the sheet was rendered through exactly these
+            // cameras (same ortho_scale, same frame), so panel -> render is the identity.
+            // The bbox stretch below is for sheets whose framing differs (a MOSS redraw);
+            // on a calibrated sheet it re-registers an already registered pair, and it
+            // reads the sheet bbox from row chh/8 down (the label strip of a
+            // `views --labels` sheet) — clipping any object that reaches the top eighth
+            // (QR fixture views 1/3/14).
+            let calibrated = layout.ends_with(".json") && Path::new(&layout).exists();
             for i in 0..cs.len() {
+                if calibrated {
+                    reg.push([0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+                    continue;
+                }
                 let d = views::render(&meshes, &cs[i], tile);
                 let (mut dx0, mut dx1, mut dy0, mut dy1) = (1f32, 0f32, 1f32, 0f32);
                 for py in 0..d.h { for px in 0..d.w {

@@ -213,7 +213,10 @@ pub fn render_colour(meshes: &[Mesh], cam: &Camera, size: usize, atlas: &[u8], a
                         let u = w0 * uv0[0] + w1 * uv1[0] + w2 * uv2[0];
                         let v = w0 * uv0[1] + w1 * uv1[1] + w2 * uv2[1];
                         let tx = ((u.clamp(0.0, 0.999) * an as f32) as usize).min(an - 1);
-                        let ty = (((1.0 - v.clamp(0.0, 0.999)) * an as f32) as usize).min(an - 1);
+                        // The atlas is indexed top-down: bake's texels() puts uv v at row
+                        // v*a. Sampling at (1-v) was the opposite convention (th-1er:
+                        // corr 0.13 -> 0.93 with the flip taken out).
+                        let ty = ((v.clamp(0.0, 0.999) * an as f32) as usize).min(an - 1);
                         let o = (ty * an + tx) * 3;
                         let d = idx * 3;
                         rgb[d] = atlas[o]; rgb[d + 1] = atlas[o + 1]; rgb[d + 2] = atlas[o + 2];

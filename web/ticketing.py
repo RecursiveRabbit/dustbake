@@ -32,9 +32,9 @@ Config (environment; the defaults work on z620):
   DUSTBAKE_TICKETS=0                 disable ticketing
   DUSTBAKE_BD                        bd binary (default /mnt/storage/beads/bin/bd)
   DUSTBAKE_BEADS_WORKSPACE           bd client workspace (default /home/sexton/beads-dustbake)
-  DUSTBAKE_BEADS_TOKEN_FILE          serve token file (default /home/sexton/.credentials/beads-serve.token)
+  DUSTBAKE_BEADS_TOKEN_FILE          the service's own serve-token line (default /mnt/storage/beads/dustbake.token)
   DUSTBAKE_BEADS_HOSTPORT            host:port the token is bound to (default 100.64.0.1:18902)
-  DUSTBAKE_BEADS_ACTOR               caller-asserted actor (default dova)
+  DUSTBAKE_BEADS_ACTOR               caller-asserted actor (default dustbake)
   DUSTBAKE_TICKET_ASSIGNEE           lark
   DUSTBAKE_TICKET_LABELS             kevu
   DUSTBAKE_PUBLIC_URL                the service's own door for links (default http://100.64.0.1:18900)
@@ -57,9 +57,9 @@ import failure_classifier
 HOUSE_TZ = ZoneInfo("America/Detroit")
 DEFAULT_BD = "/mnt/storage/beads/bin/bd"
 DEFAULT_WORKSPACE = "/home/sexton/beads-dustbake"
-DEFAULT_TOKEN_FILE = "/home/sexton/.credentials/beads-serve.token"
+DEFAULT_TOKEN_FILE = "/mnt/storage/beads/dustbake.token"
 DEFAULT_HOSTPORT = "100.64.0.1:18902"
-DEFAULT_ACTOR = "dova"
+DEFAULT_ACTOR = "dustbake"
 DEFAULT_ASSIGNEE = "lark"
 DEFAULT_LABELS = "kevu"
 DEFAULT_PUBLIC_URL = "http://100.64.0.1:18900"
@@ -108,9 +108,11 @@ class BeadsError(Exception):
 
 
 class BeadsClient:
-    """Four calls over the house's `bd` CLI. Identity is the shared serve token (the only
-    bearer credential the store has today; the actor is caller-asserted and recorded as
-    such — the #1054 question is studi's to settle, not ours to invent)."""
+    """Four calls over the house's `bd` CLI. The credential is the service's OWN line in
+    the house's `bd serve` token list: `/mnt/storage/beads/dustbake.token` (0400 sexton,
+    added by the store's administrator 2026-12-15 07:04, #1218) — never the shared serve
+    token. The actor (`dustbake`) is caller-asserted provenance, in bd serve's own words,
+    not authenticated identity; the store's administrator owns that question."""
 
     def __init__(self, cfg, timeout_s=30.0):
         self.cfg = cfg

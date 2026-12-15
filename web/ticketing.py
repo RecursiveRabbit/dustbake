@@ -165,7 +165,11 @@ class BeadsClient:
         return self._run(["comment", bead_id, "--stdin"], stdin=text)
 
     def close(self, bead_id: str, reason: str) -> str:
-        return self._run(["close", bead_id, "--reason", reason])
+        # --force: bd refuses a close by an actor that is not the assignee (the bead is
+        # assigned to lark for engineering; the Dustbake service owns the lifecycle
+        # state, #1222). The refusal at 12:25 read "assignee is lark, actor is dustbake;
+        # reclaim or use --force to override". Force is the override, named here.
+        return self._run(["close", bead_id, "--reason", reason, "--force"])
 
     def reopen(self, bead_id: str, reason: str) -> str:
         return self._run(["reopen", bead_id, "--reason", reason])
@@ -605,6 +609,7 @@ def _apply_lifecycle(store, client, root: dict, record: dict, group: list,
                            "the requester's acceptance; the bead stays open until then."
                            % lc["checks"]["why"])
             events[key] = stamp
+            write_ticket(store, root["id"], record)
             out.append("checks_passed")
     elif phase == "achieved":
         a = lc["acceptance"] or {}
@@ -617,12 +622,16 @@ def _apply_lifecycle(store, client, root: dict, record: dict, group: list,
                            % (a.get("reader"), a.get("at"), _short(a.get("evidence") or "", 200),
                               lc["checks"]["why"]))
             events[key] = stamp
+            # persist the event BEFORE the close call: a refused close must not make the
+            # next sweep post the same comment again (it did at 12:25:54, two in a row)
+            write_ticket(store, root["id"], record)
             out.append("achieved:comment")
         if record.get("bead_status") != "closed":
             client.close(bead_id, "request achieved: accepted by %s at %s"
                          % (a.get("reader"), a.get("at")))
             record["bead_status"] = "closed"
             record["closed_at"] = stamp
+            write_ticket(store, root["id"], record)
             out.append("closed")
     elif record.get("bead_status") == "closed":
         # a closed bead whose request is no longer achieved reopens on the same row
@@ -637,10 +646,12 @@ def _apply_lifecycle(store, client, root: dict, record: dict, group: list,
         if key not in events:
             client.comment(bead_id, "Reopened: %s." % why)
             events[key] = stamp
+            write_ticket(store, root["id"], record)
             out.append("reopened:comment")
         client.reopen(bead_id, "reopened: " + _short(why, 200))
         record["bead_status"] = "open"
         record["reopened_at"] = stamp
+        write_ticket(store, root["id"], record)
         out.append("reopened")
     return out
 

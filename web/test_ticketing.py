@@ -19,6 +19,7 @@ class StubBeadsClient:
         self.comments = []
         self.closed = []
         self.reopened = []
+        self.close_fails = 0
         self.by_ref = {}
         self._n = 0
 
@@ -38,6 +39,9 @@ class StubBeadsClient:
         return "ok"
 
     def close(self, bead_id, reason):
+        if self.close_fails:
+            self.close_fails -= 1
+            raise ticketing.BeadsError("bd close failed (rc=1): assignee is lark, actor is dustbake")
         self.closed.append({"bead": bead_id, "reason": reason})
         return "ok"
 
@@ -276,6 +280,27 @@ class TicketingTest(unittest.TestCase):
         ticketing.sweep(self.store, client=self.client, now=self.now,
                         since=datetime(1970, 1, 1, tzinfo=timezone.utc), conf=conf)
         self.assertEqual(len(self.client.created), 2)
+
+
+    def test_a_refused_close_does_not_repeat_the_achieved_comment(self):
+        self.write_job("aaaaaaaaaaaa")
+        self.sweep()
+        self.write_job("bbbbbbbbbbbb", status="succeeded", exit_code=0, error=None,
+                       repair_of="aaaaaaaaaaaa", repair_class="F", repair_attempt=1,
+                       postflight=self._passed_postflight(),
+                       created_at="2026-12-15T07:05:00-05:00",
+                       finished_at="2026-12-15T07:06:00-05:00")
+        self.store.add_acceptance("bbbbbbbbbbbb", "dova", "accepted")
+        self.client.close_fails = 1
+        r1 = self.sweep()
+        self.assertEqual(len(r1["errors"]), 1)             # the refusal is recorded
+        n = len([c for c in self.client.comments if "Request achieved" in c["text"]])
+        self.assertEqual(n, 1)
+        r2 = self.sweep()                                   # retry: no second comment, close lands
+        self.assertEqual(r2["errors"], [])
+        n2 = len([c for c in self.client.comments if "Request achieved" in c["text"]])
+        self.assertEqual(n2, 1)
+        self.assertEqual(len(self.client.closed), 1)
 
 
 if __name__ == "__main__":

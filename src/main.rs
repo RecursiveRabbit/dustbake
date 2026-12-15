@@ -33,6 +33,8 @@ enum Cmd {
         #[arg(long, default_value_t = 512)] atlas: usize,
         #[arg(long, default_value_t = 128)] probe: usize,
         #[arg(long, default_value_t = 0.15)] min_cos: f32,
+        /// minimum angular separation between chosen cameras, degrees
+        #[arg(long, default_value_t = 40.0)] min_sep: f32,
     },
     /// Rasterise golden-angle depth views into one sheet.
     Views {
@@ -550,7 +552,7 @@ fn main() -> Result<()> {
             }
             if !rep.ok { std::process::exit(2); }
         }
-        Cmd::Select { glb, out, candidates, pick, atlas, probe, min_cos } => {
+        Cmd::Select { glb, out, candidates, pick, atlas, probe, min_cos, min_sep } => {
             let meshes = geom::load(&glb)?;
             let (mn, mx) = geom::robust_bounds(&meshes);
             let center = [(mn[0]+mx[0])/2.0, (mn[1]+mx[1])/2.0, (mn[2]+mx[2])/2.0];
@@ -599,13 +601,23 @@ fn main() -> Result<()> {
             }
             let mut covered = vec![false; tex.len()];
             let mut chosen: Vec<usize> = Vec::new();
+            let cos_sep = (min_sep.to_radians()).cos();
+            let far_enough = |ci: usize, chosen: &Vec<usize>| -> bool {
+                chosen.iter().all(|&cj| {
+                    let a = &cams[ci].fwd; let b = &cams[cj].fwd;
+                    a[0]*b[0] + a[1]*b[1] + a[2]*b[2] < cos_sep
+                })
+            };
             for _ in 0..pick {
                 let mut best = (usize::MAX, 0usize);
+                let mut best_any = (usize::MAX, 0usize);
                 for (ci, s) in sets.iter().enumerate() {
                     if chosen.contains(&ci) { continue; }
                     let gain = s.iter().filter(|&&ti| !covered[ti as usize]).count();
-                    if gain > best.1 { best = (ci, gain); }
+                    if gain > best_any.1 { best_any = (ci, gain); }
+                    if far_enough(ci, &chosen) && gain > best.1 { best = (ci, gain); }
                 }
+                if best.0 == usize::MAX { best = best_any; }   // no spread left: take best gain
                 if best.0 == usize::MAX { break; }
                 for &ti in &sets[best.0] { covered[ti as usize] = true; }
                 chosen.push(best.0);

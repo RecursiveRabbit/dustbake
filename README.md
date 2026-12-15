@@ -59,6 +59,28 @@ Environment knobs used by both stages: `DUSTBAKE_ELEV=lo,hi`, `DUSTBAKE_PAD`
 `DUSTBAKE_SAMPLES`/`DUSTBAKE_CAMS` (diagnostics), `DUSTBAKE_OLDELEV` and
 `DUSTBAKE_FLIPEXPORT` (reproduce the pre-fix behaviour for the artistic ablation).
 
+### Fitted cameras across scales (issue #1 / failure class A)
+
+Every camera made by `views`/`run` is fitted to the object's own robust bbox:
+the bbox corners are projected into each camera's right/up axes and the ortho
+span is set so the object fills the frame with a declared margin
+(`DUSTBAKE_PAD`, default 1.20). There is no absolute distance or clip plane in
+the fit; `finish.py` derives camera distance and `clip_start`/`clip_end` from
+the same bbox, so a 0.1 m mug and a 10^6 m planet take the same path.
+
+The default per-camera aspect policy is `side 2:1, front/back 1:1, near-cubic
+1:1`. It is applied to per-view evidence under `depth_views/` (and to the
+finish stills); the contact sheet stays a uniform square grid so the MOSS/bake
+panel contract is unchanged. `run.json` records `fit` (bbox, raw_bbox, margin,
+policy, camera transforms), `evidence` (each fitted evidence view), and
+`finish` (bbox, fit and clip for the four stills), so the framing is auditable
+rather than implicit. Knobs: `DUSTBAKE_PAD` (margin), `DUSTBAKE_ASPECT_POLICY=off`
+(force square evidence), `FINISH_MARGIN`, `FINISH_ASPECT_POLICY=off`.
+
+`cargo test --release` covers scale invariance from 0.1 m to 10^6 m, the
+10–90 % frame-fill band, the aspect policy, rectangular depth renders, and an
+object far from the origin.
+
 ### Tests
 
     dustbake selftest                      # quadrants + noise correspondence

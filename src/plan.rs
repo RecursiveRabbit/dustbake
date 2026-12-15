@@ -37,7 +37,7 @@ pub fn visible(meshes: &[Mesh], faces: &[Face], cam: &Camera, res: usize, tol: f
             let dot = (f.n[0] * v[0] + f.n[1] * v[1] + f.n[2] * v[2]) / vl;
             if dot < 0.15 { return false; }
             let (x, y, z) = cam.project(f.c);
-            let (u, vv) = (0.5 + x / cam.scale, 0.5 + y / cam.scale);
+            let (u, vv) = cam.uv(x, y);
             if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&vv) { return false; }
             let px = ((u * res as f32) as usize).min(res - 1);
             let py = (((1.0 - vv) * res as f32) as usize).min(res - 1);

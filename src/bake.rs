@@ -200,7 +200,7 @@ impl Bake {
                 }
                 let (x, y, z) = cam.project(t.p);
                 // depth frame (what the depth buffer was rendered in)
-                let (ud, vd) = (0.5 + x / cam.scale, 0.5 + y / cam.scale);
+                let (ud, vd) = cam.uv(x, y);
                 // generated frame (where the generator drew it)
                 let mut u = ud; let mut v = vd;
                 let r = &vr.reg;
@@ -210,16 +210,16 @@ impl Bake {
                 }
                 if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { r_proj += 1; continue; }
                 let d = &vr.depth;
-                let px = ((ud * d.size as f32) as usize).min(d.size - 1);
-                let py = (((1.0 - vd) * d.size as f32) as usize).min(d.size - 1);
-                let idx = py * d.size + px;
+                let px = ((ud * d.w as f32) as usize).min(d.w - 1);
+                let py = (((1.0 - vd) * d.h as f32) as usize).min(d.h - 1);
+                let idx = py * d.w + px;
                 if d.mask[idx] == 0 { r_mask += 1; continue; }
                 // Visibility tolerance. A fixed metric value is meaningless: at 512 px an
                 // ortho frame of 106 mm makes one pixel 0.2 mm, so a 20 mm tolerance let a
                 // surface nearly 2 cm behind the front-most one take its colour (85% of all
                 // observed disagreements). Default is scale-aware: ~1.5 pixel widths.
                 let tol = if self.depth_tol > 0.0 { self.depth_tol }
-                          else { cam.scale / d.size as f32 * 1.5 };
+                          else { cam.scale / d.w as f32 * 1.5 };
                 if z > d.z[idx] + tol { r_depth += 1; continue; }
                 // deterministic per-view offset: disagreement becomes grime, not error
                 let (jx, jy) = if self.jitter > 0.0 {
@@ -501,9 +501,9 @@ pub fn registration(d: &Depth, sheet: &[u8], sh_w: usize, sh_h: usize,
     let cell_w = sh_w / cols;
     let cell_h = sh_h / rows;
     let (mut dx0, mut dx1, mut dy0, mut dy1) = (1f32, 0f32, 1f32, 0f32);
-    for py in 0..d.size { for px in 0..d.size {
-        if d.mask[py * d.size + px] == 1 {
-            let u = px as f32 / d.size as f32; let v = 1.0 - py as f32 / d.size as f32;
+    for py in 0..d.h { for px in 0..d.w {
+        if d.mask[py * d.w + px] == 1 {
+            let u = px as f32 / d.w as f32; let v = 1.0 - py as f32 / d.h as f32;
             dx0 = dx0.min(u); dx1 = dx1.max(u); dy0 = dy0.min(v); dy1 = dy1.max(v);
         }
     }}

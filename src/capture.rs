@@ -74,6 +74,7 @@ struct CamOut {
     up: [f32; 3],
     fwd: [f32; 3],
     scale: f32,
+    aspect: f32,
 }
 
 pub fn run(glb: &Path, plan_path: &Path, out: &Path) -> Result<()> {
@@ -103,7 +104,7 @@ pub fn run(glb: &Path, plan_path: &Path, out: &Path) -> Result<()> {
                 id: v.id.clone().unwrap_or_else(|| format!("{}-{}", p.name, i)),
                 az: v.az,
                 el: v.el,
-                cam: CamOut { pos: cam.pos, right: cam.right, up: cam.up, fwd: cam.fwd, scale: cam.scale },
+                cam: CamOut { pos: cam.pos, right: cam.right, up: cam.up, fwd: cam.fwd, scale: cam.scale, aspect: cam.aspect },
             });
         }
         let (px, w, h) = views::sheet(&planes, p.tile, p.cols);

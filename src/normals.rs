@@ -19,7 +19,7 @@ pub fn render(meshes: &[Mesh], cam: &Camera, size: usize) -> Vec<u8> {
             let (n0, n1, n2) = (n_at(t[0] as usize), n_at(t[1] as usize), n_at(t[2] as usize));
             let proj = |p: [f32; 3]| {
                 let (x, y, z) = cam.project(p);
-                ((0.5 + x / cam.scale) * s, (0.5 - y / cam.scale) * s, z)
+                { let (u, v) = cam.uv(x, y); (u * s, (1.0 - v) * s, z) }
             };
             let (ax, ay, az) = proj(p0);
             let (bx, by, bz) = proj(p1);

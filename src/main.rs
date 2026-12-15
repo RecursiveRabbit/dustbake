@@ -10,6 +10,7 @@ mod plan;
 mod label;
 mod check;
 mod capture;
+mod fit;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -163,7 +164,6 @@ fn angle_list(n: usize, layout: &str, elev: f32) -> Vec<(f32, f32)> {
 fn cams(glb: &PathBuf, n: usize, layout: &str, elev: f32) -> Result<(Vec<views::Camera>, f32, usize)> {
     let meshes = geom::load(glb)?;
     let (mn, mx) = geom::robust_bounds(&meshes);
-    let center = [(mn[0] + mx[0]) / 2.0, (mn[1] + mx[1]) / 2.0, (mn[2] + mx[2]) / 2.0];
     let size = (mx[0] - mn[0]).max(mx[1] - mn[1]).max(mx[2] - mn[2]);
     // `--layout <file.json>`: use a camera manifest produced by `select` (or hand-written)
     if layout.ends_with(".json") && Path::new(layout).exists() {
@@ -172,10 +172,15 @@ fn cams(glb: &PathBuf, n: usize, layout: &str, elev: f32) -> Result<(Vec<views::
         return Ok((cs, size, meshes.len()));
     }
     let list = angle_list(n, layout, elev);
+    let bbox = fit::Bbox { min: mn, max: mx };
+    let margin = std::env::var("DUSTBAKE_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1.08f32);
+    // Fit every camera to the object's own bbox (dustbake issue #1 / class A).
+    // Sheet panels stay square (aspect 1.0) so the MOSS/contact-sheet grid and
+    // the bake's panel mapping remain one shared contract; per-camera aspect is
+    // carried when a manifest/caller supplies it.
     let cs = list
         .iter()
-        .map(|(az, el)| views::camera(*az, *el, center, size * 4.0,
-            size * std::env::var("DUSTBAKE_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1.08f32)))
+        .map(|(az, el)| fit::fit_camera(&meshes, *az, *el, &bbox, margin, 1.0).0)
         .collect();
     Ok((cs, size, meshes.len()))
 }
@@ -197,6 +202,10 @@ fn parse_cams(v: &serde_json::Value) -> Vec<views::Camera> {
             up: v3(&pick(c, "up", "up")),
             fwd: v3(&pick(c, "forward", "fwd")),
             scale: num(&pick(c, "ortho_scale", "scale")),
+            aspect: {
+                let a = num(&pick(c, "aspect", "aspect_ratio"));
+                if a.is_finite() && a > 0.0 { a } else { 1.0 }
+            },
         }
     }).collect()
 }
@@ -319,15 +328,14 @@ fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Normals { glb, out, views: n, tile, cols } => {
             let meshes = geom::load(&glb)?;
-            let (mn, mx) = geom::bounds(&meshes);
-            let centre = [(mn[0]+mx[0])/2.0, (mn[1]+mx[1])/2.0, (mn[2]+mx[2])/2.0];
-            let size = (mx[0]-mn[0]).max(mx[1]-mn[1]).max(mx[2]-mn[2]);
+            let bbox = fit::robust_bbox(&meshes);
+            let centre = bbox.center();
             let list = views::golden(n, -70.0, 70.0);
             let rows = (n + cols - 1) / cols;
             let (w, h) = (cols * tile, rows * tile);
             let mut sheet = vec![0u8; w * h * 3];
             for (i, (az, el)) in list.iter().enumerate() {
-                let cam = views::camera(*az, *el, centre, size * 4.0, size * 1.08);
+                let cam = fit::fit_camera(&meshes, *az, *el, &bbox, 1.08, 1.0).0;
                 let t = normals::render(&meshes, &cam, tile);
                 let (ox, oy) = ((i % cols) * tile, (i / cols) * tile);
                 for y in 0..tile {
@@ -359,15 +367,50 @@ fn main() -> Result<()> {
             let (cs, size, parts) = cams(&glb, n, &layout, elev)?;
             if let Ok(p) = std::env::var("DUSTBAKE_CAMS") {
                 let rows: Vec<String> = cs.iter().map(|c| format!(
-                    "{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6}}}",
+                    "{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6},\"aspect\":{:.4}}}",
                     c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2],
-                    c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], c.scale)).collect();
+                    c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], c.scale, c.aspect)).collect();
                 let _ = std::fs::write(p, format!("[{}]", rows.join(",")));
             }
             let meshes = geom::load(&glb)?;
             let mut planes = Vec::new();
             for c in &cs {
                 planes.push(views::render(&meshes, c, tile).normalised());
+            }
+            // Per-view evidence at each camera's declared aspect (issue #1): the
+            // contact sheet stays a uniform grid for MOSS/bake, while the evidence
+            // files record the fitted frame and the aspect policy per camera.
+            if let Ok(dir) = std::env::var("DUSTBAKE_EVIDENCE_DIR") {
+                let bbox = fit::robust_bbox(&meshes);
+                let margin = std::env::var("DUSTBAKE_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1.2f32);
+                let edir = PathBuf::from(&dir);
+                std::fs::create_dir_all(&edir)?;
+                let mut ev_meta = Vec::new();
+                for (i, c) in cs.iter().enumerate() {
+                    let aspect = if std::env::var("DUSTBAKE_ASPECT_POLICY").ok().as_deref() == Some("off") {
+                        1.0
+                    } else { fit::aspect_policy(c.fwd, &bbox) };
+                    let (ec, ef) = fit::refit_camera(&meshes, c, &bbox, margin, aspect);
+                    let ew = ((tile as f32 * aspect).round() as usize).max(1);
+                    let d = views::render_rect(&meshes, &ec, ew, tile);
+                    let bytes: Vec<u8> = d.normalised().into_iter().map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8).collect();
+                    save_gray(&edir.join(format!("depth_{:02}.png", i)), &bytes, ew, tile)?;
+                    ev_meta.push(serde_json::json!({
+                        "index": i,
+                        "pos": ec.pos, "right": ec.right, "up": ec.up, "fwd": ec.fwd,
+                        "scale": ec.scale, "aspect": ec.aspect,
+                        "width_m": ef.width_m, "height_m": ef.height_m,
+                        "margin": ef.margin, "fill": ef.fill,
+                        "file": format!("depth_{:02}.png", i),
+                    }));
+                }
+                let meta = serde_json::json!({
+                    "bbox": {"min": bbox.min, "max": bbox.max, "center": bbox.center(), "size": bbox.size()},
+                    "margin": margin,
+                    "policy": fit::ASPECT_POLICY,
+                    "views": ev_meta,
+                });
+                std::fs::write(edir.join("fit.json"), serde_json::to_string_pretty(&meta)?)?;
             }
             let (mut px, w, h) = views::sheet(&planes, tile, cols);
             if labels {
@@ -396,9 +439,9 @@ fn main() -> Result<()> {
             };
             if let Ok(p) = std::env::var("DUSTBAKE_CAMS") {
                 let rows: Vec<String> = cs.iter().map(|c| format!(
-                    "{{\"pos\":[{:.5},{:.5},{:.5}],\"right\":[{:.5},{:.5},{:.5}],\"up\":[{:.5},{:.5},{:.5}],\"fwd\":[{:.5},{:.5},{:.5}],\"scale\":{:.5}}}",
+                    "{{\"pos\":[{:.5},{:.5},{:.5}],\"right\":[{:.5},{:.5},{:.5}],\"up\":[{:.5},{:.5},{:.5}],\"fwd\":[{:.5},{:.5},{:.5}],\"scale\":{:.5},\"aspect\":{:.4}}}",
                     c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2],
-                    c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], c.scale)).collect();
+                    c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], c.scale, c.aspect)).collect();
                 let _ = std::fs::write(p, format!("[{}]", rows.join(",")));
             }
             let depths: Vec<views::Depth> = cs.iter().map(|c| views::render(&meshes, c, 512)).collect();
@@ -520,9 +563,9 @@ fn main() -> Result<()> {
             let (cs, _size, _) = cams(&glb, n, &layout, elev)?;
             if let Ok(p) = std::env::var("DUSTBAKE_CAMS") {
                 let rows: Vec<String> = cs.iter().map(|c| format!(
-                    "{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6}}}",
+                    "{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6},\"aspect\":{:.4}}}",
                     c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2],
-                    c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], c.scale)).collect();
+                    c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], c.scale, c.aspect)).collect();
                 let _ = std::fs::write(p, format!("[{}]", rows.join(",")));
             }
             let meshes = geom::load(&glb)?;
@@ -536,9 +579,9 @@ fn main() -> Result<()> {
             for i in 0..cs.len() {
                 let d = views::render(&meshes, &cs[i], tile);
                 let (mut dx0, mut dx1, mut dy0, mut dy1) = (1f32, 0f32, 1f32, 0f32);
-                for py in 0..d.size { for px in 0..d.size {
-                    if d.mask[py * d.size + px] == 1 {
-                        let u = px as f32 / d.size as f32; let v = 1.0 - py as f32 / d.size as f32;
+                for py in 0..d.h { for px in 0..d.w {
+                    if d.mask[py * d.w + px] == 1 {
+                        let u = px as f32 / d.w as f32; let v = 1.0 - py as f32 / d.h as f32;
                         dx0 = dx0.min(u); dx1 = dx1.max(u); dy0 = dy0.min(v); dy1 = dy1.max(v);
                     }
                 }}
@@ -612,7 +655,7 @@ fn main() -> Result<()> {
                     let facing = if std::env::var("DUSTBAKE_DOUBLE_SIDED").is_ok() { nd.abs() } else { -nd };
                     if facing < min_cos { continue; }
                     let (x, y, zz) = cam.project(t.p);
-                    let u = 0.5 + x / cam.scale; let v = 0.5 + y / cam.scale;
+                    let (u, v) = cam.uv(x, y);
                     if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { continue; }
                     let px = ((u * probe as f32) as usize).min(probe - 1);
                     let py = (((1.0 - v) * probe as f32) as usize).min(probe - 1);
@@ -677,7 +720,7 @@ fn main() -> Result<()> {
                         if p[0] < mn[0]-m || p[0] > mx[0]+m || p[1] < mn[1]-m || p[1] > mx[1]+m
                            || p[2] < mn[2]-m || p[2] > mx[2]+m { continue; }
                         let (x, y, _) = c.project(*p);
-                        us.push(0.5 + x / c.scale); vs.push(0.5 + y / c.scale);
+                        let (u, v) = c.uv(x, y); us.push(u); vs.push(v);
                     }
                 }
                 us.sort_by(|a, b| a.total_cmp(b)); vs.sort_by(|a, b| a.total_cmp(b));
@@ -687,8 +730,8 @@ fn main() -> Result<()> {
                 let (v0, v1) = if vs.is_empty() { (0.0, 1.0) } else { (vs[0], vs[vs.len()-1]) };
                 let ext = (u1 - u0).max(v1 - v0).max(0.05);
                 let scale = c.scale * ext * 1.30;   // 10% margin
-                format!("{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6}}}",
-                    c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2], c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], scale)
+                format!("{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6},\"aspect\":{:.4}}}",
+                    c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2], c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], scale, c.aspect)
             }).collect();
             std::fs::write(&out, format!("[{}]", rows.join(",")))?;
             // re-check: visibility with the TIGHTENED frames must not lose texels
@@ -700,8 +743,9 @@ fn main() -> Result<()> {
                     for (ti, tx) in tex.iter().enumerate() {
                         if !covered[ti] { continue; }
                         let (x, y, _) = c.project(tx.p);
-                        u0 = u0.min(0.5 + x/c.scale); u1 = u1.max(0.5 + x/c.scale);
-                        v0 = v0.min(0.5 + y/c.scale); v1 = v1.max(0.5 + y/c.scale);
+                        let (uu, vv) = c.uv(x, y);
+                        u0 = u0.min(uu); u1 = u1.max(uu);
+                        v0 = v0.min(vv); v1 = v1.max(vv);
                     }
                     let ext = (u1-u0).max(v1-v0).max(0.05);
                     let sc = c.scale * ext * 1.10;
@@ -711,7 +755,7 @@ fn main() -> Result<()> {
                     for tx_i in sets[ci].iter() {
                         let tx = &tex[*tx_i as usize];
                         let (x, y, _) = c.project(tx.p);
-                        let u = 0.5 + x / sc; let v = 0.5 + y / sc;
+                        let u = 0.5 + x / sc; let v = 0.5 + y * c.aspect / sc;
                         if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) { cov2[*tx_i as usize] = true; }
                     }
                 }
@@ -757,7 +801,7 @@ fn main() -> Result<()> {
                         let nd = tx.n[0]*cam.fwd[0] + tx.n[1]*cam.fwd[1] + tx.n[2]*cam.fwd[2];
                         if -nd < 0.0 { r_facing += 1; continue; }
                         let (x, y, _z) = cam.project(tx.p);
-                        let u = 0.5 + x / cam.scale; let v = 0.5 + y / cam.scale;
+                        let (u, v) = cam.uv(x, y);
                         if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { r_proj += 1; continue; }
                         r_ok += 1;
                     }
@@ -774,7 +818,7 @@ fn main() -> Result<()> {
                     let cam = &cams[bi];
                     let d = views::render(&meshes, cam, probe);
                     let (x, y, zz) = cam.project(tx.p);
-                    let u = 0.5 + x / cam.scale; let v = 0.5 + y / cam.scale;
+                    let (u, v) = cam.uv(x, y);
                     let px = ((u * probe as f32) as usize).min(probe - 1);
                     let py = (((1.0 - v) * probe as f32) as usize).min(probe - 1);
                     let idx = py * probe + px;
@@ -796,7 +840,7 @@ fn main() -> Result<()> {
                         if !allcov[ti] { continue; }
                         let _ = ti;
                         let (x, y, _) = cam.project(tx.p);
-                        let u = 0.5 + x / cam.scale; let v = 0.5 + y / cam.scale;
+                        let (u, v) = cam.uv(x, y);
                         u0 = u0.min(u); u1 = u1.max(u); v0 = v0.min(v); v1 = v1.max(v);
                     }
                     let (du, dv) = (u1 - u0, v1 - v0);
@@ -855,8 +899,7 @@ fn main() -> Result<()> {
             for (u, v) in [(0.25f32, 0.75f32), (0.75, 0.75), (0.25, 0.25), (0.75, 0.25)] {
                 let p = [u - 0.5, 0.0, v - 0.5];
                 let (x, y, _) = cam.project(p);
-                let su = 0.5 + x / cam.scale;
-                let sv = 0.5 + y / cam.scale;
+                let (su, sv) = cam.uv(x, y);
                 let ex = ((su * (a as f32 - 1.0)) as usize).min(a - 1);
                 let ey = (((1.0 - sv) * (a as f32 - 1.0)) as usize).min(a - 1);
                 let o = (ey * a + ex) * 3;
@@ -903,7 +946,8 @@ fn main() -> Result<()> {
                 .args(["--views", &n.to_string(), "--tile", &RUN_TILE.to_string(),
                        "--cols", &RUN_COLS.to_string(), "--layout", "golden", "--labels"])
                 .env("DUSTBAKE_CAMS", &cams)
-                .env("DUSTBAKE_PAD", std::env::var("DUSTBAKE_PAD").unwrap_or_else(|_| "1.8".into()))
+                .env("DUSTBAKE_EVIDENCE_DIR", out.join("depth_views"))
+                .env("DUSTBAKE_PAD", std::env::var("DUSTBAKE_PAD").unwrap_or_else(|_| "1.2".into()))
                 .status()?;
             if !st.success() { return Err(anyhow::anyhow!("views failed")); }
 
@@ -957,11 +1001,35 @@ fn main() -> Result<()> {
             if !st.success() { eprintln!("run: finish step failed (stills/gif missing)"); }
             let _ = std::process::Command::new("python3").args(["tools/make_gif.py"]).arg(&out).status();
 
-            let report = serde_json::json!({
+            // Fit record (issue #1): bbox, declared margin, camera transforms.
+            let fit_block = (|| -> Option<serde_json::Value> {
+                let m = geom::load(&model).ok()?;
+                let bbox = fit::robust_bbox(&m);
+                let raw = fit::raw_bbox(&m);
+                let camv: serde_json::Value = std::fs::read_to_string(&cams).ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())?;
+                let margin: f32 = std::env::var("DUSTBAKE_PAD").ok()
+                    .and_then(|v| v.parse().ok()).unwrap_or(1.2);
+                Some(serde_json::json!({
+                    "bbox": {"min": bbox.min, "max": bbox.max, "center": bbox.center(), "size": bbox.size()},
+                    "raw_bbox": {"min": raw.min, "max": raw.max},
+                    "margin": margin,
+                    "policy": fit::ASPECT_POLICY,
+                    "cameras": camv,
+                }))
+            })();
+            let finish_block = std::fs::read_to_string(out.join("finish.json")).ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+            let evidence_block = std::fs::read_to_string(out.join("depth_views/fit.json")).ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+            let mut report = serde_json::json!({
                 "model": model.display().to_string(), "depth": depth.display().to_string(),
                 "cameras": cams.display().to_string(), "moss": moss.display().to_string(),
                 "atlas": atlasp.display().to_string(), "prompt": desc, "views": n,
             });
+            if let Some(f) = fit_block { report["fit"] = f; }
+            if let Some(f) = evidence_block { report["evidence"] = f; }
+            if let Some(f) = finish_block { report["finish"] = f; }
             std::fs::write(out.join("run.json"), serde_json::to_string_pretty(&report)?)?;
             println!("run: done -> {}", out.join("run.json").display());
         }

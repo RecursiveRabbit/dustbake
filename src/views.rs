@@ -7,12 +7,14 @@ pub struct Camera {
     pub right: [f32; 3],
     pub up: [f32; 3],
     pub fwd: [f32; 3],
-    pub scale: f32, // metres across the frame
+    pub scale: f32,  // metres across the frame (horizontal span)
+    pub aspect: f32, // width / height of the frame; 1.0 is square
 }
 
 #[derive(Clone)]
 pub struct Depth {
-    pub size: usize,
+    pub w: usize,
+    pub h: usize,
     pub z: Vec<f32>,
     pub mask: Vec<u8>,
 }
@@ -70,7 +72,15 @@ pub fn camera(az_deg: f32, el_deg: f32, center: [f32; 3], dist: f32, scale: f32)
     let world_up = if fwd[1].abs() > 0.99 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
     let right = norm(cross(fwd, world_up));
     let up = cross(right, fwd);
-    Camera { pos, right, up, fwd, scale }
+    Camera { pos, right, up, fwd, scale, aspect: 1.0 }
+}
+
+/// Camera with an explicit aspect ratio (width / height). Constructors that do
+/// not name an aspect remain square for sheet/bake compatibility.
+pub fn camera_aspect(az_deg: f32, el_deg: f32, center: [f32; 3], dist: f32, scale: f32, aspect: f32) -> Camera {
+    let mut c = camera(az_deg, el_deg, center, dist, scale);
+    c.aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
+    c
 }
 
 impl Camera {
@@ -78,15 +88,28 @@ impl Camera {
         let d = [p[0] - self.pos[0], p[1] - self.pos[1], p[2] - self.pos[2]];
         (dot(d, self.right), dot(d, self.up), dot(d, self.fwd))
     }
+
+    /// Project a world point to frame-relative (u, v) in metres. The vertical
+    /// span is `scale / aspect`; with aspect = 1 this is the old square mapping.
+    pub fn uv(&self, x: f32, y: f32) -> (f32, f32) {
+        let a = if self.aspect.is_finite() && self.aspect > 0.0 { self.aspect } else { 1.0 };
+        (0.5 + x / self.scale, 0.5 + y * a / self.scale)
+    }
 }
 
 /// Nearest-surface z per pixel, plus a coverage mask.
 pub fn render(meshes: &[Mesh], cam: &Camera, size: usize) -> Depth {
-    let mut z = vec![f32::INFINITY; size * size];
-    let mut mask = vec![0u8; size * size];
-    let s = size as f32;
+    render_rect(meshes, cam, size, size)
+}
+
+/// Rectangular render: width x height pixels, using the camera's declared aspect.
+pub fn render_rect(meshes: &[Mesh], cam: &Camera, w: usize, h: usize) -> Depth {
+    let mut z = vec![f32::INFINITY; w * h];
+    let mut mask = vec![0u8; w * h];
+    let (sw, sh) = (w as f32, h as f32);
     let to_px = |x: f32, y: f32| -> (f32, f32) {
-        ((0.5 + x / cam.scale) * s, (0.5 - y / cam.scale) * s)
+        let (u, v) = cam.uv(x, y);
+        (u * sw, (1.0 - v) * sh)
     };
     for m in meshes {
         for (a, b, c) in m.triangles() {
@@ -97,9 +120,9 @@ pub fn render(meshes: &[Mesh], cam: &Camera, size: usize) -> Depth {
             let (bx, by) = to_px(bx, by);
             let (cx, cy) = to_px(cx, cy);
             let minx = ax.min(bx).min(cx).floor().max(0.0) as i32;
-            let maxx = ax.max(bx).max(cx).ceil().min(s - 1.0) as i32;
+            let maxx = ax.max(bx).max(cx).ceil().min(sw - 1.0) as i32;
             let miny = ay.min(by).min(cy).floor().max(0.0) as i32;
-            let maxy = ay.max(by).max(cy).ceil().min(s - 1.0) as i32;
+            let maxy = ay.max(by).max(cy).ceil().min(sh - 1.0) as i32;
             let den = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
             if den.abs() < 1e-9 { continue; }
             for py in miny..=maxy {
@@ -110,13 +133,13 @@ pub fn render(meshes: &[Mesh], cam: &Camera, size: usize) -> Depth {
                     let w2 = 1.0 - w0 - w1;
                     if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 { continue; }
                     let zi = w0 * az + w1 * bz + w2 * cz;
-                    let idx = py as usize * size + px as usize;
+                    let idx = py as usize * w + px as usize;
                     if zi < z[idx] { z[idx] = zi; mask[idx] = 1; }
                 }
             }
         }
     }
-    Depth { size, z, mask }
+    Depth { w, h, z, mask }
 }
 
 impl Depth {
@@ -158,7 +181,7 @@ pub fn render_colour(meshes: &[Mesh], cam: &Camera, size: usize, atlas: &[u8], a
     let mut mask = vec![0u8; size * size];
     let mut rgb = vec![0u8; size * size * 3];
     let s = size as f32;
-    let to_px = |x: f32, y: f32| -> (f32, f32) { ((0.5 + x / cam.scale) * s, (0.5 - y / cam.scale) * s) };
+    let to_px = |x: f32, y: f32| -> (f32, f32) { let (u, v) = cam.uv(x, y); (u * s, (1.0 - v) * s) };
     for m in meshes {
         let uvs = m.tri_uvs();
         for (tri, uv) in m.triangles().zip(uvs) {

@@ -33,6 +33,18 @@ class ClassifierTest(unittest.TestCase):
             self.assertFalse(c["error_field_null"])
             self.assertTrue(c["repairable"])
 
+    def test_a_from_view_correspondence_iou_floor(self):
+        """#1233: postflight view-correspondence floors belong to class A, not G."""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, error=("RuntimeError: correspondence failure: view_135.png does not correspond: "
+                                     "best-panel IoU 0.170 (floor 0.20)"))
+            c = fc.classify(r)
+            self.assertEqual(c["class"], "A")
+            self.assertEqual(c["label"], "object out of frame (scale)")
+            self.assertEqual(c["source"], "error")
+            self.assertIn("does not correspond", c["sentence"])
+            self.assertTrue(c["repairable"])
+
     def test_d_only_in_the_log_and_error_null(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp, error=None, log="error: unexpected argument '--out' found\n\nUsage: dustbake run --desc <DESC> <SCULTA> <OUT>\n")

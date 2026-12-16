@@ -43,6 +43,7 @@ CLASSES = {
 # which place the sentence came from.
 RULES = (
     ("A", re.compile(r"view_\d+\.png is empty: object covers [0-9.]+% of the frame")),
+    ("A", re.compile(r"view_\d+\.png does not correspond: best-panel IoU [0-9.]+ \(floor [0-9.]+\)")),
     ("A", re.compile(r"visual acceptance failure: .*atlas is essentially unwritten")),
     ("B", re.compile(r"postflight correspondence failure: depth sheet \([^)]*\) but MOSS sheet \([^)]*\)")),
     ("C", re.compile(r"interrupted by a service restart")),

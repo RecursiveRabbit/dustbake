@@ -22,6 +22,11 @@ from PIL import Image
 
 GREEN = np.array([0, 177, 64], dtype=np.int16)
 LABEL_BAND = 48
+# Our renders and MOSS sheets have flat backgrounds (border noise measured 0-1
+# levels); a 25-level key erased a worn grey fabric chair whose lit pixels sit
+# within ~20 levels of the grey backdrop, fragmenting its silhouette to IoU
+# 0.199/0.192 on views 045/135 while the same views score 0.44/0.62 at 8.
+NEUTRAL_TOL = 8
 FLOORS = {
     "view_bg_fraction_min": 0.005,   # object pixels / frame pixels
     "view_iou_min": 0.20,            # silhouette IoU vs the best MOSS panel
@@ -56,13 +61,13 @@ def _panel_mask(pan: np.ndarray) -> np.ndarray:
     the background from the panel's body border keeps the silhouette check honest for
     all of them. The top label band is excluded — generated AZ/EL text is not part of
     the object. A green key keeps the wider 60-level tolerance for key spill; neutral
-    backgrounds use the same 25-level tolerance as the finished views.
+    backgrounds use NEUTRAL_TOL (flat borders, 0-1 levels of noise).
     """
     body = pan[LABEL_BAND:, :, :]
     border = np.concatenate([body[0, :, :], body[-1, :, :],
                              body[:, 0, :], body[:, -1, :]])
     bg = np.median(border, axis=0)
-    tol = 60 if np.abs(bg - GREEN).max() < 60 else 25
+    tol = 60 if np.abs(bg - GREEN).max() < 60 else NEUTRAL_TOL
     mask = _mask_from_bg(pan, bg, tol)
     mask[:LABEL_BAND, :] = False
     return mask
@@ -115,7 +120,7 @@ def correspondence(out: Path) -> dict:
         border = np.concatenate([arr[0, :, :].reshape(-1, 3), arr[-1, :, :].reshape(-1, 3),
                                  arr[:, 0, :].reshape(-1, 3), arr[:, -1, :].reshape(-1, 3)])
         bg = np.median(border, axis=0)
-        mask = _mask_from_bg(arr, bg, 25)
+        mask = _mask_from_bg(arr, bg, NEUTRAL_TOL)
         vmask, pixels = _crop_resize(mask)
         best_iou, best_panel = 0.0, None
         for row, col, pmask in panels:

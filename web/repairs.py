@@ -88,9 +88,13 @@ def attempt(store, run_id, trigger="manual"):
         return result
     payload = source.read_bytes()
     try:
+        # A repair is the same request run again: keep the control label and the
+        # pinned MOSS seed, or a pinned A/B control would silently change seed
+        # (f6381c51efda -> 7e31b1c04bdb had seed_requested null).
         job = store.create(
             filename, status.get("description") or "", int(status.get("views") or 4),
             int(status.get("atlas") or 512), payload,
+            control=status.get("control"), seed_requested=status.get("seed_requested"),
             extra={"repair_of": run_id, "repair_class": cls, "repair_attempt": 1,
                    "repair_trigger": trigger},
         )

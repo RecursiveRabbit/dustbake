@@ -522,6 +522,7 @@ class DashboardTest(unittest.TestCase):
         (job_dir / "out").mkdir()
         (job_dir / "source" / "model.glb").write_bytes(b"glb")
         job = {"id": job_id, "filename": "model.glb", "description": "a thing",
+               "control": "origin control",
                "views": 4, "atlas": 512, "status": "running",
                "created_at": "2026-12-15T00:00:00-05:00"}
         self.store._write(job_id, job)
@@ -551,6 +552,9 @@ class DashboardTest(unittest.TestCase):
         command = seen["command"]
         self.assertNotIn("--out", command)
         self.assertEqual(command[:4], ["/bin/dustbake", "run", str(job_dir / "source" / "model.glb"), "--desc"])
+        # --desc carries ONLY the appearance description; control/lifecycle metadata stays out (b)
+        self.assertEqual(command[4], "a thing")
+        self.assertNotIn("origin control", command)
         # the positional OUT sits right after the description, before the flags
         self.assertEqual(command[5], str(job_dir / "out"))
         self.assertIn("--views", command)
@@ -737,6 +741,104 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(row["failure"]["sentence"], "error: unexpected argument '--out' found")
         self.assertEqual(row["failure"]["source"], "run.log")
         self.assertNotIn("verdict", row["failure"])
+
+
+    def test_control_metadata_is_persisted_and_never_sent_as_description(self):
+        payload = base64.b64encode(b"glb").decode()
+        status, job = self.json_request("/api/jobs", "POST", {
+            "filename": "tiny.glb", "description": "a worn grey fabric office chair",
+            "control": "restart-survival control", "views": 4, "atlas": 512,
+            "data_b64": payload,
+        })
+        self.assertEqual(status, 202)
+        self.assertEqual(job["description"], "a worn grey fabric office chair")
+        self.assertEqual(job["control"], "restart-survival control")
+        result = self.wait(job["id"])
+        self.assertEqual(result["control"], "restart-survival control")
+        self.assertEqual(result["description"], "a worn grey fabric office chair")
+        # too-long control is refused; ordinary jobs carry control: null
+        status, error = self.json_request("/api/jobs", "POST", {
+            "filename": "tiny.glb", "description": "x", "control": "c" * 201,
+            "views": 4, "atlas": 512, "data_b64": payload,
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("Control label", error["error"])
+        status, plain = self.json_request("/api/jobs", "POST", {
+            "filename": "tiny.glb", "description": "x", "views": 4, "atlas": 512,
+            "data_b64": payload,
+        })
+        self.assertEqual(status, 202)
+        self.assertIsNone(plain["control"])
+        self.wait(plain["id"])
+
+    def test_moss_seed_sidecar_is_persisted_in_the_job_record(self):
+        """moss_one.py writes moss.seed.json beside moss.png; the worker persists seed + seed_pinned."""
+        import dustbake_dashboard as dd
+        job_id = "0a0b0c0d0e0f"
+        job_dir = self.store.root / job_id
+        (job_dir / "source").mkdir(parents=True)
+        out = job_dir / "out"
+        out.mkdir()
+        (job_dir / "source" / "model.glb").write_bytes(b"glb")
+        (out / "moss.seed.json").write_text(json.dumps({"seed": 123456789, "seed_pinned": True}),
+                                            encoding="utf-8")
+        job = {"id": job_id, "filename": "model.glb", "description": "a thing",
+               "views": 4, "atlas": 512, "status": "running",
+               "created_at": "2026-12-15T00:00:00-05:00"}
+        self.store._write(job_id, job)
+
+        class FakeProc:
+            pid = 0
+            stdout = iter(())
+
+            def wait(self, timeout=None):
+                return 2
+
+        saved_popen = dd.subprocess.Popen
+        saved_bin = dd.DUSTBAKE_BIN
+        try:
+            dd.subprocess.Popen = lambda command, **kwargs: FakeProc()
+            dd.DUSTBAKE_BIN = "/bin/dustbake"
+            code = self.store._run_pipeline(job)
+        finally:
+            dd.subprocess.Popen = saved_popen
+            dd.DUSTBAKE_BIN = saved_bin
+        self.assertEqual(code, 2)
+        record = self.store._read(job_id)
+        self.assertEqual(record["seed"], 123456789)
+        self.assertIs(record["seed_pinned"], True)
+
+    def test_missing_moss_seed_sidecar_leaves_record_unchanged(self):
+        import dustbake_dashboard as dd
+        job_id = "1a2b3c4d5e6f"
+        job_dir = self.store.root / job_id
+        (job_dir / "source").mkdir(parents=True)
+        (job_dir / "out").mkdir()
+        (job_dir / "source" / "model.glb").write_bytes(b"glb")
+        job = {"id": job_id, "filename": "model.glb", "description": "a thing",
+               "views": 4, "atlas": 512, "status": "running",
+               "created_at": "2026-12-15T00:00:00-05:00"}
+        self.store._write(job_id, job)
+
+        class FakeProc:
+            pid = 0
+            stdout = iter(())
+
+            def wait(self, timeout=None):
+                return 2
+
+        saved_popen = dd.subprocess.Popen
+        saved_bin = dd.DUSTBAKE_BIN
+        try:
+            dd.subprocess.Popen = lambda command, **kwargs: FakeProc()
+            dd.DUSTBAKE_BIN = "/bin/dustbake"
+            self.store._run_pipeline(job)
+        finally:
+            dd.subprocess.Popen = saved_popen
+            dd.DUSTBAKE_BIN = saved_bin
+        record = self.store._read(job_id)
+        self.assertNotIn("seed", record)
+        self.assertNotIn("seed_pinned", record)
 
 
 if __name__ == "__main__":

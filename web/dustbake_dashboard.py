@@ -262,7 +262,7 @@ class JobStore:
                 self._auto_repair(job["id"])
 
     def create(self, filename: str, description: str, views: int, atlas: int, payload: bytes, extra: dict | None = None,
-               requested_by: str | None = None) -> dict:
+               requested_by: str | None = None, control: str | None = None) -> dict:
         if not SAFE_INPUT_NAME.fullmatch(filename or ""):
             raise ValueError("Use a simple filename with letters, digits, dot, underscore or dash")
         suffix = Path(filename).suffix.lower()
@@ -275,6 +275,11 @@ class JobStore:
         description = (description or "").strip()
         if not description or len(description) > 1000:
             raise ValueError("Description must contain 1–1000 characters")
+        # (b) control/lifecycle metadata (e.g. "restart-survival control") is a separate
+        # record field, never sent to MOSS as part of the appearance prompt (--desc).
+        control = (control or "").strip() if isinstance(control, str) else ""
+        if len(control) > 200:
+            raise ValueError("Control label is limited to 200 characters")
         if views not in (4, 8, 16):
             raise ValueError("Views must be 4, 8 or 16")
         if atlas not in (512, 1024, 2048):
@@ -299,6 +304,7 @@ class JobStore:
             "id": job_id,
             "filename": filename,
             "description": description,
+            "control": control or None,
             "views": views,
             "atlas": atlas,
             "status": "queued",
@@ -333,6 +339,17 @@ class JobStore:
         job.update(changes)
         self._write(job_id, job)
         return job
+
+    def _record_moss_seed(self, job_id: str, out: Path) -> None:
+        """Persist the seed moss_one.py wrote beside moss.png (moss.seed.json)."""
+        try:
+            doc = json.loads((out / "moss.seed.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return
+        seed = doc.get("seed") if isinstance(doc, dict) else None
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            return
+        self._update(job_id, seed=seed, seed_pinned=bool(doc.get("seed_pinned", False)))
 
     # --- flags (ticket #1173) -------------------------------------------------------------
     # A flag is the USER'S verdict on a generation, and it lives BESIDE the record, never in
@@ -883,6 +900,7 @@ class JobStore:
                     log.write(line)
                     log.flush()
                 code = process.wait(timeout=1800)
+                self._record_moss_seed(job["id"], out)
                 if code == 0:
                     depth_size = png_dimensions(out / "depth.png")
                     moss_size = png_dimensions(out / "moss.png")
@@ -915,6 +933,7 @@ class JobStore:
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGTERM)
                 process.wait(timeout=15)
+                self._record_moss_seed(job["id"], out)
                 raise
 
 
@@ -1465,7 +1484,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                                       HTTPStatus.UNAUTHORIZED)
                 job = store.create(str(value.get("filename", "")), str(value.get("description", "")),
                                    int(value.get("views", 16)), int(value.get("atlas", 1024)), payload,
-                                   requested_by=reader)
+                                   requested_by=reader, control=str(value.get("control") or ""))
                 return self._json(job, HTTPStatus.ACCEPTED)
             except (ValueError, binascii.Error, json.JSONDecodeError) as exc:
                 return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)

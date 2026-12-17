@@ -192,6 +192,39 @@ class AutoRepairTest(unittest.TestCase):
             if saved is not None:
                 os.environ["DUSTBAKE_AUTO_REPAIR"] = saved
 
+    def test_repair_keeps_the_control_label_and_pinned_seed(self):
+        """th-2j7 (f6381c51efda -> 7e31b1c04bdb): a repair is the same request
+        run again; a pinned A/B control must not silently lose its seed."""
+        import os
+        from dustbake_dashboard import JobStore
+        saved = os.environ.pop("DUSTBAKE_AUTO_REPAIR", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                store = JobStore(Path(tmp), mock=True)
+                run_id = "abcdef012345"
+                run = Path(tmp) / run_id
+                (run / "out").mkdir(parents=True)
+                (run / "source").mkdir()
+                (run / "source" / "x.glb").write_bytes(b"glb")
+                (run / "out" / "run.log").write_text("Error: moss generation failed\n")
+                (run / "status.json").write_text(json.dumps({
+                    "id": run_id, "status": "failed", "error": None, "exit_code": 1,
+                    "filename": "x.glb", "description": "a thing", "views": 4,
+                    "atlas": 512, "created_at": "2026-12-16T00:00:00-05:00",
+                    "control": "office-chair dense A/B pinned seed 424242",
+                    "seed_requested": 424242,
+                    "repair_of": None, "repair_class": None, "repair_attempt": None,
+                    "repair_trigger": None,
+                }))
+                store._auto_repair(run_id)
+                new = [j for j in store.list() if j.get("repair_of") == run_id]
+                self.assertEqual(len(new), 1)
+                self.assertEqual(new[0].get("control"), "office-chair dense A/B pinned seed 424242")
+                self.assertEqual(new[0].get("seed_requested"), 424242)
+        finally:
+            if saved is not None:
+                os.environ["DUSTBAKE_AUTO_REPAIR"] = saved
+
 
 if __name__ == "__main__":
     unittest.main()

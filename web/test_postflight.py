@@ -73,6 +73,27 @@ class PostflightPanelsTest(unittest.TestCase):
         self.assertTrue(metrics["ok"], metrics["failures"])
         self.assertEqual(len(metrics["views"]), 3)
 
+    def test_low_contrast_view_is_keyed_against_the_flat_background(self):
+        """th-2j7: a worn grey chair lit within 25 levels of the grey backdrop.
+
+        The 25-level key erased the object and scored IoU 0.199/0.192 on views
+        045/135 (floor 0.20); the flat border has 0-1 levels of noise, so the
+        key must separate a diff-20 object and pass.
+        """
+        img = sheet([(100, 100, 400, 400)] * 4, (7, 9, 12))
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            Image.fromarray(img).save(out / "moss.png")
+            view = np.full((300, 400, 3), (69, 69, 75), dtype=np.uint8)
+            view[50:250, 100:300] = (50, 50, 55)   # diff 20 from bg: inside the old 25 key
+            for name in ("view_045.png", "view_135.png", "view_225.png"):
+                Image.fromarray(view).save(out / name)
+            metrics = postflight.correspondence(out)
+        self.assertTrue(metrics["ok"], metrics["failures"])
+        for row in metrics["views"]:
+            self.assertGreater(row["iou"], 0.9)
+            self.assertGreater(row["bg_fraction"], 0.05)
+
 
 if __name__ == "__main__":
     unittest.main()

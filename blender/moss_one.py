@@ -4,6 +4,23 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import comfy
 from moss_depth import graph
 
+def choose_seed(environ=None):
+    """MOSS_SEED pins the seed for an A/B pair; otherwise random (was hard-coded 7)."""
+    env = os.environ if environ is None else environ
+    raw = env.get("MOSS_SEED")
+    if raw is not None and str(raw).strip() != "":
+        return int(raw), True
+    return random.randrange(0, 2**31 - 1), False
+
+def write_seed_record(out, seed, seed_pinned):
+    """Write the seed beside the MOSS sheet (moss.seed.json) so status.json can carry it."""
+    path = os.path.splitext(out)[0] + ".seed.json"
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"seed": int(seed), "seed_pinned": bool(seed_pinned)}, fh)
+    os.replace(tmp, path)
+    return path
+
 def main():
     src, out, prompt, res = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
     if prompt.strip() in ("", "-"): prompt = None
@@ -38,7 +55,7 @@ def main():
         return 3
     # seed: was hard-coded 7 (every run identical). Random by default now so a retry
     # explores; MOSS_SEED=<n> pins it for reproducibility.
-    seed = int(os.environ.get("MOSS_SEED", random.randrange(0, 2**31 - 1)))
+    seed, seed_pinned = choose_seed()
     print('moss: seed', seed)
 
     def submit(w, h):
@@ -140,8 +157,13 @@ def main():
                     print('moss: download failed after %d tries: %s: %s'
                           % (connect_tries, type(ex).__name__, ex))
                     return 3
+                try:
+                    write_seed_record(out, seed, seed_pinned)
+                except OSError as ex:
+                    print('moss: seed record failed:', type(ex).__name__, ex)
                 print('moss: got', out, round(time.time() - t0, 1), 's'); return 0
         time.sleep(2)
     print('moss: TIMEOUT'); return 3
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

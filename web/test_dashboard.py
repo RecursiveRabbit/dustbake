@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import tempfile
 import threading
 import time
@@ -770,6 +771,85 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(status, 202)
         self.assertIsNone(plain["control"])
         self.wait(plain["id"])
+
+    def test_seed_requested_is_validated_and_persisted(self):
+        payload = base64.b64encode(b"glb").decode()
+        base = {"filename": "tiny.glb", "description": "a worn grey fabric office chair",
+                "views": 4, "atlas": 512, "data_b64": payload}
+        status, job = self.json_request("/api/jobs", "POST", dict(base, seed_requested=424242))
+        self.assertEqual(status, 202)
+        self.assertEqual(job["seed_requested"], 424242)
+        self.wait(job["id"])
+        _, view = self.json_request(f"/api/jobs/{job['id']}")
+        self.assertEqual(view["seed_requested"], 424242)
+        status, plain = self.json_request("/api/jobs", "POST", base)
+        self.assertEqual(status, 202)
+        self.assertIsNone(plain["seed_requested"])
+        self.wait(plain["id"])
+        status, zero = self.json_request("/api/jobs", "POST", dict(base, seed_requested=0))
+        self.assertEqual(status, 202)
+        self.wait(zero["id"])
+        for bad in ("42", 424242.0, True, -1, 2 ** 31, [1]):
+            status, error = self.json_request("/api/jobs", "POST", dict(base, seed_requested=bad))
+            self.assertEqual(status, 400, repr(bad))
+            self.assertIn("seed_requested", error["error"])
+
+    def test_seed_requested_sets_moss_seed_only_in_that_jobs_child_env(self):
+        import dustbake_dashboard as dd
+        saved_popen = dd.subprocess.Popen
+        saved_bin = dd.DUSTBAKE_BIN
+        saved_env = os.environ.get("MOSS_SEED")
+        seen = []
+
+        class FakeProc:
+            pid = 0
+            stdout = iter(())
+
+            def wait(self, timeout=None):
+                return 2
+
+        def prepare(job_id, seed_requested):
+            job_dir = self.store.root / job_id
+            (job_dir / "source").mkdir(parents=True)
+            out = job_dir / "out"
+            out.mkdir()
+            (job_dir / "source" / "model.glb").write_bytes(b"glb")
+            if seed_requested is not None:
+                (out / "moss.seed.json").write_text(
+                    json.dumps({"seed": seed_requested, "seed_pinned": True}), encoding="utf-8")
+            job = {"id": job_id, "filename": "model.glb", "description": "a thing",
+                   "views": 4, "atlas": 512, "status": "running",
+                   "created_at": "2026-12-15T00:00:00-05:00"}
+            if seed_requested is not None:
+                job["seed_requested"] = seed_requested
+            self.store._write(job_id, job)
+            return job
+
+        def fake_popen(command, **kwargs):
+            seen.append(dict(kwargs.get("env") or {}))
+            return FakeProc()
+
+        try:
+            os.environ["MOSS_SEED"] = "7"  # a stray service env must not leak to ordinary jobs
+            dd.subprocess.Popen = fake_popen
+            dd.DUSTBAKE_BIN = "/bin/dustbake"
+            self.store._run_pipeline(prepare("aaaaaaaaaaaa", None))
+            self.store._run_pipeline(prepare("bbbbbbbbbbbb", 424242))
+            self.store._run_pipeline(prepare("cccccccccccc", 0))
+        finally:
+            dd.subprocess.Popen = saved_popen
+            dd.DUSTBAKE_BIN = saved_bin
+            if saved_env is None:
+                os.environ.pop("MOSS_SEED", None)
+            else:
+                os.environ["MOSS_SEED"] = saved_env
+        self.assertEqual(len(seen), 3)
+        self.assertNotIn("MOSS_SEED", seen[0])
+        self.assertEqual(seen[1].get("MOSS_SEED"), "424242")
+        self.assertEqual(seen[2].get("MOSS_SEED"), "0")
+        rec = self.store._read("bbbbbbbbbbbb")
+        self.assertEqual(rec["seed"], 424242)
+        self.assertIs(rec["seed_pinned"], True)
 
     def test_moss_seed_sidecar_is_persisted_in_the_job_record(self):
         """moss_one.py writes moss.seed.json beside moss.png; the worker persists seed + seed_pinned."""

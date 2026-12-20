@@ -252,6 +252,41 @@ class TicketingTest(unittest.TestCase):
         self.assertEqual(len(self.client.closed), n_closed)
         self.assertEqual(len(self.client.reopened), n_reopened)
 
+    def test_review_reject_files_a_bead_and_review_reject_reopens_the_same_bead(self):
+        """#1233: a review reject opens the ticket path; accept+corrections flags too."""
+        self.write_job("cccccccccccc", status="succeeded", exit_code=0, error=None,
+                       postflight=self._passed_postflight(),
+                       created_at="2026-12-15T07:00:00-05:00",
+                       finished_at="2026-12-15T07:01:00-05:00")
+        self.store.add_review("cccccccccccc", "reject", "the seat is melted",
+                              "keep the cushion shape", "evans")
+        self.sweep()
+        self.assertEqual(len(self.client.created), 1)
+        self.assertIn("review: reject", self.client.created[0]["description"])
+        self.assertIn("the seat is melted", self.client.created[0]["description"])
+        bead_id = self.client.created[0]["id"]
+        # accept with non-empty corrections on a fresh succeeded job also files via flag
+        self.write_job("dddddddddddd", status="succeeded", exit_code=0, error=None,
+                       postflight=self._passed_postflight(),
+                       created_at="2026-12-15T07:10:00-05:00",
+                       finished_at="2026-12-15T07:11:00-05:00")
+        result = self.store.add_review("dddddddddddd", "accept", "close", "make it grey", "squid")
+        self.assertIsNotNone(result["flag"])
+        self.sweep()
+        self.assertEqual(len(self.client.created), 2)
+        # requester accepts the first job's result -> bead closes; a later review reject reopens SAME bead
+        self.store.add_acceptance("cccccccccccc", "dova", "read and accepted")
+        self.sweep()
+        self.assertEqual(len(self.client.closed), 1)
+        self.assertEqual(self.client.closed[0]["bead"], bead_id)
+        self.store.add_review("cccccccccccc", "reject", "not a chair", "", "evans")
+        self.sweep()
+        self.assertEqual(len(self.client.created), 2)
+        self.assertEqual(len(self.client.reopened), 1)
+        self.assertEqual(self.client.reopened[0]["bead"], bead_id)
+        record = json.loads((self.root / "cccccccccccc" / "ticket.json").read_text())
+        self.assertEqual(record["phase"], "reopened")
+
     def test_backfill_files_every_failed_root_once_and_never_duplicates(self):
         # an old failed job (before the #1218 filing went live) and a new one already filed
         self.write_job("111111111111", finished_at="2026-12-13T19:00:00-05:00",

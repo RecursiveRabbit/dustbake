@@ -413,6 +413,99 @@ class JobStore:
                              "by": entry.get("by"), "whats_wrong": entry.get("whats_wrong")})
         return sorted(rows, key=lambda row: row.get("at") or "", reverse=True)
 
+    # --- operator review (ticket #1233, Evans 2026-12-20) ---------------------------------
+    # /review is the rating place in the Dustbake interface: one append-only `review.json`
+    # per run, beside flag/acceptance and never in status, postflight, grade or acceptance.
+    # A reject or a non-empty corrections request also writes the existing flag record
+    # (flag.json), which is what files/reopens the bead through ticketing.sweep.
+
+    def review_path(self, job_id: str) -> Path:
+        if not SAFE_JOB_ID.fullmatch(job_id):
+            raise ValueError("Bad job id")
+        return self.root / job_id / "review.json"
+
+    def read_review(self, job_id: str) -> dict | None:
+        try:
+            with self.review_path(job_id).open(encoding="utf-8") as handle:
+                value = json.load(handle)
+            return value if isinstance(value, dict) else None
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+
+    def add_review(self, job_id: str, rating: str, reason: str = "", corrections: str = "",
+                   by: str | None = None) -> dict:
+        """Record one operator rating (accept|reject) + reason/corrections beside the job."""
+        self._read(job_id)   # ValueError on a bad id, OSError if there is no such job
+        rating = (rating or "").strip().lower()
+        if rating not in ("accept", "reject"):
+            raise ValueError("rating must be accept or reject")
+        reason = (reason or "").strip()
+        corrections = (corrections or "").strip()
+        if len(reason) > 1000:
+            raise ValueError("reason is limited to 1000 characters")
+        if len(corrections) > 1000:
+            raise ValueError("corrections are limited to 1000 characters")
+        who = (by or "").strip()[:80] or None
+        record = self.read_review(job_id) or {"job": job_id, "reviews": []}
+        reviews = record.get("reviews") if isinstance(record.get("reviews"), list) else []
+        entry = {"at": now_us(), "by": who, "rating": rating,
+                 "reason": reason, "corrections": corrections}
+        reviews = reviews + [entry]
+        atomic_json(self.review_path(job_id), {"job": job_id, "reviews": reviews})
+        flag_record = None
+        if rating == "reject" or corrections:
+            parts = ["review: " + rating]
+            if reason:
+                parts.append("reason: " + reason)
+            if corrections:
+                parts.append("corrections: " + corrections)
+            flag_record = self.add_flag(job_id, " · ".join(parts)[:2000], who)
+        return {"job": job_id, "at": entry["at"], "by": who, "rating": rating,
+                "reason": reason, "corrections": corrections, "count": len(reviews),
+                "flag": flag_record}
+
+    def reviews(self) -> list[dict]:
+        """Every review across every job, newest first: the survey's one-request read."""
+        rows = []
+        for path in self.root.glob("*/review.json"):
+            try:
+                with path.open(encoding="utf-8") as handle:
+                    record = json.load(handle)
+            except (OSError, json.JSONDecodeError):
+                continue
+            job_id = path.parent.name
+            try:
+                job = self._read(job_id)
+            except (OSError, ValueError, json.JSONDecodeError):
+                job = {"id": job_id}
+            for entry in record.get("reviews") or []:
+                if not isinstance(entry, dict):
+                    continue
+                rows.append({"job": job_id, "filename": job.get("filename"),
+                             "description": job.get("description"),
+                             "status": job.get("status"), "at": entry.get("at"),
+                             "by": entry.get("by"), "rating": entry.get("rating"),
+                             "reason": entry.get("reason"),
+                             "corrections": entry.get("corrections")})
+        return sorted(rows, key=lambda row: row.get("at") or "", reverse=True)
+
+    def review_queue(self, first_ids: list[str] | None = None) -> list[dict]:
+        """Review order: shadow candidates first (as listed), then failed, then succeeded."""
+        jobs = self.list()
+        by_id = {job["id"]: job for job in jobs}
+        ordered, seen = [], set()
+        for job_id in (first_ids or []):
+            if job_id in by_id and job_id not in seen:
+                ordered.append(by_id[job_id]); seen.add(job_id)
+        rest = [job for job in jobs if job["id"] not in seen]
+        def newest(job):
+            return (job.get("created_at") or "", job.get("id") or "")
+        failed = sorted([j for j in rest if j.get("status") == "failed"], key=newest, reverse=True)
+        succeeded = sorted([j for j in rest if j.get("status") == "succeeded"], key=newest, reverse=True)
+        other = sorted([j for j in rest if j.get("status") not in ("failed", "succeeded")],
+                       key=newest, reverse=True)
+        return ordered + failed + succeeded + other
+
     # --- acceptance and the request state (lifecycle standard, #1174 / #1173) ---------------
     # `status` is the pipeline's own record and no user act rewrites it. The REQUEST state is
     # DERIVED from the files: a generated artifact is OPEN (`generated_unverified`) until a named
@@ -659,6 +752,9 @@ class JobStore:
         record = self.read_flag(job.get("id", ""))
         flags = (record or {}).get("flags") or []
         job["flag"] = dict(flags[-1], count=len(flags)) if flags else None
+        review_record = self.read_review(job.get("id", ""))
+        reviews = (review_record or {}).get("reviews") or []
+        job["review"] = dict(reviews[-1], count=len(reviews)) if reviews else None
         job["request"] = self._request_state(job)
         # #1174 clause 3 (amended) / #1218: the failed-generation ticket and Kevu's beat need
         # the classifier class and the actual failure sentence (from the log when `error` is
@@ -973,6 +1069,16 @@ def binary_fingerprint() -> dict:
             "mtime": datetime.fromtimestamp(st.st_mtime, ZoneInfo("America/Detroit")).isoformat(timespec="seconds")}
 
 
+def review_shadow_ids() -> list[str]:
+    """Queue order file: shadow candidates first (ticket #1233)."""
+    path = REPO / "web" / "review_shadow.json"
+    try:
+        ids = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return []
+    return [str(x) for x in ids] if isinstance(ids, list) else []
+
+
 def repo_head() -> str:
     try:
         return subprocess.check_output(["git", "-C", str(REPO), "rev-parse", "--short=8", "HEAD"],
@@ -1163,7 +1269,9 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                             "POST /api/jobs/<id>/delegate {\"delegate\": \"<reader>\"} + requester token",
                             "POST /api/jobs/<id>/claim + reader token (claim an unowned job)",
                             "POST /api/jobs/<id>/supersede {\"successor\": \"<job id>\", \"evidence\": \"...\"} + requester/delegate token (#1174)",
-                            "GET /api/flags", "GET /api/open", "GET /renders", "GET /open",
+                            "GET /api/flags", "GET /api/reviews", "GET /review",
+                            "POST /api/jobs/<id>/review {\"rating\": \"accept\"|\"reject\", \"reason\": \"...\", \"corrections\": \"...\", \"by\": \"...\"}",
+                            "GET /api/open", "GET /renders", "GET /open",
                             "GET /api/jobs/<id>/failure", "POST /repair {\"job\": \"<run id>\"}",
                             "GET /api/jobs/<id>/grade",
                             "GET /api/jobs/<id>", "GET /api/jobs/<id>/files", "GET /api/jobs/<id>/files/<name>",
@@ -1186,6 +1294,20 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 if not page.is_file():
                     return self._json({"error": "renders.html is not installed"}, HTTPStatus.NOT_FOUND)
                 return self._bytes(page.read_bytes(), "text/html; charset=utf-8")
+            if path in ("/review", "/review.html"):
+                page = REPO / "web" / "review.html"
+                if not page.is_file():
+                    return self._json({"error": "review.html is not installed"}, HTTPStatus.NOT_FOUND)
+                return self._bytes(page.read_bytes(), "text/html; charset=utf-8")
+            if path == "/api/reviews":
+                first = review_shadow_ids()
+                queue = store.review_queue(first)
+                for row in queue:
+                    try:
+                        row["files"] = store.files(row["id"])
+                    except (OSError, ValueError):
+                        row["files"] = []
+                return self._json({"reviews": store.reviews(), "shadow_first": first, "queue": queue})
             bundle_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/bundle\.zip", path)
             if bundle_match:
                 try:
@@ -1322,6 +1444,29 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
             try:
                 stored = store.add_flag(job_id, str(value.get("whats_wrong") or ""),
                                         str(value.get("by") or ""))
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            except OSError:
+                return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
+            return self._json(stored, HTTPStatus.CREATED)
+
+        def _review(self, job_id: str) -> None:
+            """POST /api/jobs/<id>/review {"rating": "accept"|"reject", "reason": ...,"corrections": ...,"by": ...} -> 201.
+
+            Append-only review.json beside the record; never mutates status, postflight, grade
+            or acceptance. A reject or non-empty corrections also writes the flag path
+            (flag.json), which files/reopens the bead through ticketing.sweep; accept is the
+            rating only (lifecycle acceptance stays reader-token).
+            """
+            try:
+                value = self._read_json()
+            except (ValueError, json.JSONDecodeError) as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            try:
+                stored = store.add_review(job_id, str(value.get("rating") or ""),
+                                          str(value.get("reason") or ""),
+                                          str(value.get("corrections") or ""),
+                                          str(value.get("by") or ""))
             except ValueError as exc:
                 return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except OSError:
@@ -1474,6 +1619,9 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
             flag_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/flag", path)
             if flag_match:
                 return self._flag(flag_match.group(1))
+            review_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/review", path)
+            if review_match:
+                return self._review(review_match.group(1))
             accept_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/accept", path)
             if accept_match:
                 return self._accept(accept_match.group(1))

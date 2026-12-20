@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dustbake — review</title>
+<style>
+:root { color-scheme: dark; --bg:#111512; --panel:#1b211c; --ink:#eef4e9; --muted:#a5b2a3; --line:#354137; --accent:#9fe870; --warn:#ffd580; --bad:#ff9c8a; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui,-apple-system,sans-serif; }
+main { max-width:1240px; margin:auto; padding:28px 18px 80px; }
+header { display:flex; justify-content:space-between; align-items:end; gap:20px; border-bottom:1px solid var(--line); padding-bottom:22px; margin-bottom:22px; }
+h1 { margin:0; font-size:30px; letter-spacing:-.04em; } h2 { font-size:18px; margin:0 0 4px; }
+a { color:var(--accent); } .muted { color:var(--muted); font-size:14px; }
+.job { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px; margin:16px 0; }
+.job-head { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; }
+.badge { display:inline-block; border:1px solid var(--line); border-radius:99px; padding:2px 8px; font-size:12px; color:var(--accent); }
+.badge.shadow { color:var(--warn); border-color:#6b5a2e; }
+.prompt { margin:8px 0 4px; }
+.meta { color:var(--muted); font-size:13px; margin:2px 0; }
+.views { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-top:10px; }
+.views figure { margin:0; background:#0d100e; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+.views img { width:100%; height:auto; display:block; }
+.views figcaption { font-size:11px; color:var(--muted); padding:2px 5px; }
+.review-form { display:grid; grid-template-columns:auto 1fr; gap:8px 12px; margin-top:12px; align-items:start; }
+.review-form label { color:var(--muted); font-size:13px; }
+.review-form input, .review-form textarea, .review-form select { width:100%; background:#0d100e; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:6px 8px; font:inherit; }
+.review-form textarea { min-height:56px; resize:vertical; }
+.review-form .actions { grid-column:1 / -1; display:flex; gap:10px; align-items:center; }
+button { background:#263a24; color:var(--ink); border:1px solid #3f5a3c; border-radius:8px; padding:7px 14px; font:inherit; cursor:pointer; }
+button:hover { background:#314a2e; }
+.last { margin-top:8px; font-size:13px; color:var(--warn); }
+.status-msg { color:var(--accent); font-size:13px; }
+.empty { color:var(--muted); }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div>
+    <h1>Dustbake — review</h1>
+    <p class="muted">Rate generated jobs: <b>accept</b> or <b>reject</b> plus a short reason and any corrections. Accept is a rating only; a reject or non-empty corrections opens a ticket through the flag/bead path (an existing bead reopens). Lifecycle acceptance stays reader-token.</p>
+  </div>
+  <nav><a href="./index.html">work surface ↗</a> · <a href="./renders.html">renders ↗</a></nav>
+</header>
+<p class="muted" id="summary">reading…</p>
+<div id="queue"></div>
+</main>
+<script type="module">
+const api = async (path, options = {}) => {
+  const response = await fetch(path, options);
+  const value = await response.json();
+  if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
+  return value;
+};
+const el = (tag, text) => { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; return node; };
+const fileUrl = (job, name) => `/api/jobs/${job.id}/files/${encodeURIComponent(name)}`;
+
+function fmtPostflight(job) {
+  if (job.postflight === null || job.postflight === undefined) return 'postflight: null';
+  const pf = job.postflight;
+  const ious = (pf.views || []).map(v => (v.iou === null || v.iou === undefined) ? '—' : Number(v.iou).toFixed(3)).join(' / ');
+  const failures = (pf.failures || []).length;
+  return `postflight: ${pf.ok ? 'ok' : 'failed'} · IoUs ${ious || '—'} · failures ${failures}` +
+    (failures ? ` (${(pf.failures || []).join('; ')})` : '');
+}
+
+function card(job, shadowFirst) {
+  const box = el('article'); box.className = 'job'; box.dataset.job = job.id;
+  const head = el('div'); head.className = 'job-head';
+  head.append(el('strong', job.id), el('span', job.filename));
+  const status = el('span', job.status); status.className = 'badge'; head.append(status);
+  if (shadowFirst.has(job.id)) { const s = el('span', 'shadow candidate'); s.className = 'badge shadow'; head.append(s); }
+  if (job.control) { const c = el('span', 'control: ' + job.control); c.className = 'badge'; head.append(c); }
+  box.append(head);
+  box.append(el('p', job.description)); box.lastChild.className = 'prompt';
+
+  const meta = el('p');
+  meta.className = 'meta';
+  meta.append(`${job.views} views · atlas ${job.atlas} · created ${job.created_at}` +
+    (job.seed !== undefined && job.seed !== null ? ` · seed ${job.seed}${job.seed_pinned ? ' (pinned)' : ''}` : '') +
+    (job.seed_requested !== undefined && job.seed_requested !== null ? ` · seed_requested ${job.seed_requested}` : ''));
+  box.append(meta);
+  box.append(el('p', fmtPostflight(job))); box.lastChild.className = 'meta';
+  const g = job.grade || {};
+  box.append(el('p', g.graded ? `graded at ${g.graded_at || '—'}` : 'not graded')); box.lastChild.className = 'meta';
+
+  const files = job.files || [];
+  const views = files.filter(n => /^view_\d{3}\.png$/i.test(n)).sort().slice(0, 4);
+  const shots = views.length ? views : files.filter(n => /^thumb_\d{3}\.jpg$/i.test(n)).sort().slice(0, 4);
+  const grid = el('div'); grid.className = 'views';
+  for (const name of shots) {
+    const fig = el('figure');
+    const img = el('img'); img.loading = 'lazy'; img.alt = `${job.id} — ${name}`; img.src = fileUrl(job, name);
+    fig.append(img, el('figcaption', name.replace(/\.[^.]+$/, '')));
+    grid.append(fig);
+  }
+  box.append(grid);
+
+  const links = el('p'); links.className = 'meta';
+  const viewer = el('a', 'open in 3D viewer ↗'); viewer.href = `/viewer.html?id=${encodeURIComponent(job.id)}`; links.append(viewer);
+  links.append(' · ');
+  const apiLink = el('a', 'job API'); apiLink.href = `/api/jobs/${encodeURIComponent(job.id)}`; links.append(apiLink);
+  if (files.includes('spin.gif')) { links.append(' · '); const spin = el('a', 'spin.gif'); spin.href = fileUrl(job, 'spin.gif'); links.append(spin); }
+  if (g.graded) { links.append(' · '); const gr = el('a', 'grade record'); gr.href = g.url || `/api/jobs/${job.id}/grade`; links.append(gr); }
+  box.append(links);
+
+  if (job.review) {
+    const last = el('p', `last review: ${job.review.rating} by ${job.review.by || '—'} at ${job.review.at}` +
+      (job.review.reason ? ` — ${job.review.reason}` : '') +
+      (job.review.corrections ? ` · corrections: ${job.review.corrections}` : '') +
+      (job.review.count > 1 ? ` (${job.review.count} reviews)` : ''));
+    last.className = 'last'; box.append(last);
+  }
+
+  const form = el('form'); form.className = 'review-form';
+  const lbl1 = el('label', 'Rating'); lbl1.htmlFor = `rating-${job.id}`;
+  const sel = el('select'); sel.id = `rating-${job.id}`; sel.name = 'rating';
+  for (const v of ['accept', 'reject']) { const o = el('option', v); o.value = v; sel.append(o); }
+  const lbl2 = el('label', 'Reason'); lbl2.htmlFor = `reason-${job.id}`;
+  const reason = el('input'); reason.id = `reason-${job.id}`; reason.maxLength = 1000; reason.placeholder = 'short reason (required for the label)';
+  const lbl3 = el('label', 'Corrections'); lbl3.htmlFor = `corrections-${job.id}`;
+  const corrections = el('textarea'); corrections.id = `corrections-${job.id}`; corrections.maxLength = 1000; corrections.placeholder = 'what should be corrected (optional)';
+  const lbl4 = el('label', 'By'); lbl4.htmlFor = `by-${job.id}`;
+  const by = el('input'); by.id = `by-${job.id}`; by.maxLength = 80; by.placeholder = 'your name'; by.value = localStorage.getItem('dustbake-review-by') || '';
+  const actions = el('div'); actions.className = 'actions';
+  const submit = el('button', 'Submit review'); submit.type = 'submit';
+  const msg = el('span'); msg.className = 'status-msg';
+  actions.append(submit, msg);
+  form.append(lbl1, sel, lbl2, reason, lbl3, corrections, lbl4, by, actions);
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    if (by.value.trim()) localStorage.setItem('dustbake-review-by', by.value.trim());
+    submit.disabled = true; msg.textContent = 'saving…';
+    try {
+      await api(`/api/jobs/${encodeURIComponent(job.id)}/review`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+        body: JSON.stringify({ rating: sel.value, reason: reason.value, corrections: corrections.value, by: by.value }),
+      });
+      msg.textContent = 'saved';
+      await load();
+    } catch (error) { msg.textContent = 'error: ' + error.message; submit.disabled = false; }
+  });
+  box.append(form);
+  return box;
+}
+
+async function load() {
+  const summary = document.getElementById('summary');
+  const queueEl = document.getElementById('queue');
+  try {
+    const data = await api('/api/reviews');
+    const queue = data.queue || [];
+    const shadowFirst = new Set(data.shadow_first || []);
+    const nf = queue.filter(j => !shadowFirst.has(j.id) && j.status === 'failed').length;
+    const ns = queue.filter(j => !shadowFirst.has(j.id) && j.status === 'succeeded').length;
+    summary.textContent = `${queue.length} jobs in the queue — ${shadowFirst.size} shadow candidates first, then ${nf} failed, then ${ns} succeeded · ${(data.reviews || []).length} reviews recorded`;
+    queueEl.replaceChildren(...queue.map(j => card(j, shadowFirst)));
+  } catch (error) {
+    summary.textContent = 'could not read /api/reviews: ' + error.message;
+  }
+}
+load();
+</script>
+</body>
+</html>

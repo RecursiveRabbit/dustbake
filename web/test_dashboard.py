@@ -772,6 +772,103 @@ class DashboardTest(unittest.TestCase):
         self.assertIsNone(plain["control"])
         self.wait(plain["id"])
 
+    def test_review_accept_records_rating_beside_the_record_only(self):
+        """#1233: accept is a rating only — no flag, no request-state or record change."""
+        job = self.store.create("tiny.glb", "a worn grey fabric office chair", 4, 512, b"glb")
+        self.wait(job["id"])
+        jid = job["id"]
+        before = self.store._read(jid)
+        status, stored = self.json_request(f"/api/jobs/{jid}/review", "POST", {
+            "rating": "accept", "reason": "looks like a chair", "corrections": "", "by": "evans",
+        }, origin=self.base)
+        self.assertEqual(status, 201)
+        self.assertEqual(stored["rating"], "accept")
+        self.assertIsNone(stored["flag"])
+        self.assertEqual(stored["count"], 1)
+        review_file = self.store.root / jid / "review.json"
+        self.assertTrue(review_file.is_file())
+        self.assertEqual(json.loads(review_file.read_text())["reviews"][0]["rating"], "accept")
+        self.assertFalse((self.store.root / jid / "flag.json").exists())
+        self.assertFalse((self.store.root / jid / "accept.json").exists())
+        after = self.store._read(jid)
+        for key in ("status", "exit_code", "postflight", "error"):
+            self.assertEqual(before.get(key), after.get(key), key)
+        _, view = self.json_request(f"/api/jobs/{jid}")
+        self.assertEqual(view["review"]["rating"], "accept")
+        self.assertEqual(view["review"]["by"], "evans")
+        self.assertEqual(view["request"]["state"], "generated_unverified")
+        _, listing = self.json_request("/api/reviews")
+        self.assertEqual(listing["reviews"][0]["job"], jid)
+        self.assertEqual(listing["reviews"][0]["rating"], "accept")
+        self.assertEqual(listing["reviews"][0]["reason"], "looks like a chair")
+
+    def test_review_reject_and_corrections_write_the_flag_path(self):
+        """#1233: reject or non-empty corrections opens the ticket via flag.json; status stays."""
+        job = self.store.create("tiny.glb", "a machined brass control knob", 4, 512, b"glb")
+        self.wait(job["id"])
+        jid = job["id"]
+        status, stored = self.json_request(f"/api/jobs/{jid}/review", "POST", {
+            "rating": "reject", "reason": "the knurl is melted",
+            "corrections": "keep the knurling straight", "by": "evans",
+        }, origin=self.base)
+        self.assertEqual(status, 201)
+        self.assertIsNotNone(stored["flag"])
+        flag = self.store.read_flag(jid)
+        self.assertEqual(len(flag["flags"]), 1)
+        text = flag["flags"][0]["whats_wrong"]
+        self.assertIn("review: reject", text)
+        self.assertIn("the knurl is melted", text)
+        self.assertIn("keep the knurling straight", text)
+        self.assertEqual(flag["flags"][0]["by"], "evans")
+        _, view = self.json_request(f"/api/jobs/{jid}")
+        self.assertEqual(view["status"], "succeeded")
+        self.assertTrue(view["request"]["open"])
+        self.assertEqual(view["request"]["state"], "failed")
+        self.assertEqual(view["review"]["rating"], "reject")
+        # accept + non-empty corrections also goes through the flag path
+        job2 = self.store.create("tiny.glb", "a worn office chair", 4, 512, b"glb")
+        self.wait(job2["id"])
+        status, stored2 = self.json_request(f"/api/jobs/{job2['id']}/review", "POST", {
+            "rating": "accept", "reason": "close", "corrections": "make the fabric grey", "by": "squid",
+        }, origin=self.base)
+        self.assertEqual(status, 201)
+        self.assertIsNotNone(stored2["flag"])
+        self.assertIn("corrections: make the fabric grey", self.store.read_flag(job2["id"])["flags"][0]["whats_wrong"])
+        # validation and 404
+        status, err = self.json_request(f"/api/jobs/{jid}/review", "POST", {"rating": "maybe"}, origin=self.base)
+        self.assertEqual(status, 400)
+        self.assertIn("accept or reject", err["error"])
+        status, _ = self.json_request(f"/api/jobs/{jid}/review", "POST", {"rating": "accept", "reason": "x" * 1001}, origin=self.base)
+        self.assertEqual(status, 400)
+        status, _ = self.json_request("/api/jobs/000000000000/review", "POST", {"rating": "reject"}, origin=self.base)
+        self.assertEqual(status, 404)
+
+    def test_review_page_is_served_and_queue_puts_shadow_candidates_first(self):
+        for path in ("/review", "/review.html"):
+            status, body = self.request(path)
+            self.assertEqual(status, 200, path)
+            self.assertIn(b"review", body.lower())
+        # fixture jobs: a shadow candidate, another failed job, another succeeded job
+        shadow_id = json.loads((Path(__file__).resolve().parent / "review_shadow.json").read_text())[0]
+        def write(jid, status, created):
+            job_dir = self.store.root / jid
+            (job_dir / "out").mkdir(parents=True, exist_ok=True)
+            doc = {"id": jid, "filename": "m.glb", "description": "x", "views": 4, "atlas": 512,
+                   "status": status, "created_at": created, "started_at": None, "finished_at": None,
+                   "exit_code": 0 if status == "succeeded" else 1, "error": None, "files": []}
+            if status == "failed":
+                doc["error"] = "sculta: compile failed (exit 1)"
+            (job_dir / "status.json").write_text(json.dumps(doc))
+        write(shadow_id, "succeeded", "2026-12-15T10:00:00-05:00")
+        write("dddd11112222", "failed", "2026-12-15T11:00:00-05:00")
+        write("eeee11112222", "succeeded", "2026-12-15T12:00:00-05:00")
+        _, data = self.json_request("/api/reviews")
+        self.assertEqual(data["shadow_first"][0], shadow_id)
+        ids = [row["id"] for row in data["queue"]]
+        self.assertEqual(ids[0], shadow_id)
+        self.assertLess(ids.index("dddd11112222"), ids.index("eeee11112222"))
+        self.assertIn("files", data["queue"][0])
+
     def test_seed_requested_is_validated_and_persisted(self):
         payload = base64.b64encode(b"glb").decode()
         base = {"filename": "tiny.glb", "description": "a worn grey fabric office chair",

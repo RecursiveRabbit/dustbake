@@ -843,6 +843,12 @@ class DashboardTest(unittest.TestCase):
         status, _ = self.json_request("/api/jobs/000000000000/review", "POST", {"rating": "reject"}, origin=self.base)
         self.assertEqual(status, 404)
 
+    def test_index_nav_links_to_the_review_page(self):
+        status, body = self.request("/")
+        self.assertEqual(status, 200)
+        self.assertIn(b'./review.html', body)
+        self.assertIn(b'review', body.lower())
+
     def test_review_page_is_served_and_queue_puts_shadow_candidates_first(self):
         for path in ("/review", "/review.html"):
             status, body = self.request(path)

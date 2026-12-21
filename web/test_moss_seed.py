@@ -127,6 +127,28 @@ class MossSeedTest(unittest.TestCase):
         self.assertEqual(off, m.DEFAULT_PREFIX + "a worn grey fabric office chair")
         self.assertEqual(src_off, "moss_one.py")
 
+    def test_parts_never_contradict_named_material_or_colour(self):
+        m = load_moss_one()
+        # fabric chair keeps wood+metal defaults and never duplicates fabric
+        self.assertEqual(m.missing_material_parts("a worn grey fabric office chair"),
+                         "worn wood frame, scuffed metal base")
+        # a stone chair gets NO wood/fabric/metal parts
+        self.assertIsNone(m.missing_material_parts("a worn stone office chair"))
+        stone, _ = m.moss_prompt_text("a worn stone office chair", {}, mode="parts")
+        for frag in ("worn wood frame", "padded fabric upholstery", "scuffed metal base"):
+            self.assertNotIn(frag, stone)
+        self.assertIn(m.ENRICH_CLAUSE, stone)
+        # leather armchair with brass studs + oak legs: all categories already named
+        self.assertIsNone(m.missing_material_parts("a red leather armchair with brass studs, dark oak legs"))
+        arm, _ = m.moss_prompt_text("a red leather armchair with brass studs, dark oak legs", {}, mode="parts")
+        for frag in ("worn wood frame", "padded fabric upholstery", "scuffed metal base"):
+            self.assertNotIn(frag, arm)
+        # brass knob does not gain a duplicate generic metal/plastic housing clause
+        self.assertIsNone(m.missing_material_parts("a machined brass control knob"))
+        # bare chair keeps the full default
+        self.assertEqual(m.missing_material_parts("a chair"),
+                         "worn wood frame, padded fabric upholstery, scuffed metal base")
+
     def test_neutral_pos_mode_for_no_description(self):
         m = load_moss_one()
         old, src_old = m.moss_prompt_text("-", {})

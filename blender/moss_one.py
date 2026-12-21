@@ -116,23 +116,67 @@ def _object_clause_for(text):
     return None
 
 
+# Material categories/synonyms (oak≈wood, leather≈fabric, brass/steel≈metal) so a
+# parts default never contradicts a material the requester named.
+_MATERIAL_CATEGORIES = {
+    "wood": ("wood", "wooden", "oak", "pine", "birch", "walnut", "mahogany", "plywood",
+             "bamboo", "wicker", "rattan", "cork", "paper", "cardboard", "straw"),
+    "metal": ("metal", "metallic", "steel", "iron", "brass", "bronze", "copper", "aluminium",
+              "aluminum", "chrome", "tin", "zinc", "pewter", "titanium", "gunmetal",
+              "cast-iron", "cast iron"),
+    "fabric": ("fabric", "cloth", "textile", "canvas", "denim", "linen", "cotton", "wool",
+               "felt", "velvet", "tweed", "leather", "suede"),
+    "plastic": ("plastic", "rubber", "vinyl", "nylon", "polyester", "resin", "acrylic",
+                "foam", "mesh"),
+    "glass": ("glass",),
+    "ceramic": ("ceramic", "porcelain", "clay", "terracotta"),
+    "stone": ("stone", "marble", "granite", "slate", "concrete", "cement", "plaster", "brick"),
+    "bone": ("bone",),
+}
+_FINISH_WORDS = {"paint", "painted", "enamel", "enamelled", "varnish", "varnished",
+                 "lacquer", "lacquered", "rust", "rusty", "rusted", "corroded",
+                 "tarnished", "patina"}
+_CATEGORY_OF = {word: cat for cat, words in _MATERIAL_CATEGORIES.items() for word in words}
+
+
 def _material_words(text):
     return {m.group(0).lower() for m in _MATERIAL_CUE.finditer(text or "")}
+
+
+def _material_categories(text):
+    cats = set()
+    for word in _material_words(text):
+        cat = _CATEGORY_OF.get(word)
+        if cat:
+            cats.add(cat)
+    return cats
 
 
 def missing_material_parts(text):
     """For a known object noun, the clause parts whose materials the description lacks.
 
-    "a worn grey fabric office chair" names fabric but not the frame/base, so this
-    returns "worn wood frame, scuffed metal base" (the legs stop being grey)."""
+    Only adds when every material the description names belongs to the object's own
+    default material set (categories/synonyms: oak≈wood, leather≈fabric, brass≈metal);
+    a stone chair, leather+brass+oak armchair or brass knob gets no contradictory parts.
+    "a worn grey fabric office chair" names fabric but not frame/base, so this returns
+    "worn wood frame, scuffed metal base" (the legs stop being grey)."""
     hinted = _object_clause_for(text)
     if not hinted:
         return None
-    present = _material_words(text)
+    default_cats = _material_categories(hinted)
+    named_categories = _material_categories(text)
+    for word in _material_words(text):
+        cat = _CATEGORY_OF.get(word)
+        if cat is None:
+            if word in _FINISH_WORDS:
+                continue
+            return None   # an uncategorised material word: be conservative
+        if cat not in default_cats:
+            return None
     missing = []
     for part in [p.strip() for p in hinted.split(",") if p.strip()]:
-        words = _material_words(part)
-        if words and any(w in present for w in words):
+        part_cats = _material_categories(part)
+        if part_cats & named_categories:
             continue
         missing.append(part)
     return ", ".join(missing) if missing else None

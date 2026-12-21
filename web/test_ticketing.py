@@ -252,45 +252,60 @@ class TicketingTest(unittest.TestCase):
         self.assertEqual(len(self.client.closed), n_closed)
         self.assertEqual(len(self.client.reopened), n_reopened)
 
-    def test_review_reject_files_a_bead_and_review_reject_reopens_the_same_bead(self):
-        """#1233: a review reject opens the ticket path; accept+corrections stays rating-only."""
-        self.write_job("cccccccccccc", status="succeeded", exit_code=0, error=None,
-                       postflight=self._passed_postflight(),
-                       created_at="2026-12-15T07:00:00-05:00",
-                       finished_at="2026-12-15T07:01:00-05:00")
-        self.store.add_review("cccccccccccc", "reject", "the seat is melted",
-                              "keep the cushion shape", "evans")
+    def test_review_reject_files_by_reason_and_grouping(self):
+        """2026-12-20: review rejects route to one bead per canonical reason, not per job;
+        same reason (case/whitespace folded) -> same bead + another job comment; new reason -> new bead."""
+        for jid, t in (("aaaa11112222", "07:00"), ("bbbb11112222", "07:10"), ("cccc11112222", "07:20")):
+            self.write_job(jid, status="succeeded", exit_code=0, error=None,
+                           postflight=self._passed_postflight(),
+                           created_at="2026-12-15T%s:00-05:00" % t,
+                           finished_at="2026-12-15T%s:30-05:00" % t)
+        self.store.add_review("aaaa11112222", "reject", "Boring", "the seat is melted", "evans")
         self.sweep()
         self.assertEqual(len(self.client.created), 1)
-        self.assertIn("review: reject", self.client.created[0]["description"])
-        self.assertIn("the seat is melted", self.client.created[0]["description"])
-        bead_id = self.client.created[0]["id"]
-        # accept with non-empty corrections on a fresh succeeded job is rating-only: no flag, no bead
-        self.write_job("dddddddddddd", status="succeeded", exit_code=0, error=None,
+        bead = self.client.created[0]
+        self.assertEqual(bead["title"], "review reason: Boring")
+        self.assertEqual(bead["external_ref"], "dustbake:review-reason:boring")
+        self.assertEqual(bead["labels"], ["kevu"])
+        texts = [c["text"] for c in self.client.comments if c["bead"] == bead["id"]]
+        self.assertEqual(len(texts), 1)
+        self.assertIn("aaaa11112222", texts[0])
+        self.assertIn("keep the cushion shape" if False else "the seat is melted", texts[0])
+        self.assertIn("/review#job-aaaa11112222", texts[0])
+        self.assertFalse((self.root / "aaaa11112222" / "ticket.json").exists())  # no per-job bead
+        # same reason, different case/whitespace -> same bead + second job comment
+        self.store.add_review("bbbb11112222", "reject", "  boring  ", "flat grey", "evans")
+        self.sweep()
+        self.assertEqual(len(self.client.created), 1)
+        texts = [c["text"] for c in self.client.comments if c["bead"] == bead["id"]]
+        self.assertEqual(len(texts), 2)
+        self.assertIn("bbbb11112222", texts[1])
+        self.assertIn("flat grey", texts[1])
+        # a new reason -> a new bead
+        self.store.add_review("cccc11112222", "reject", "Dial Block", "blocks repeat", "evans")
+        self.sweep()
+        self.assertEqual(len(self.client.created), 2)
+        self.assertEqual(self.client.created[1]["title"], "review reason: Dial Block")
+        self.assertEqual(self.client.created[1]["external_ref"], "dustbake:review-reason:dial block")
+        # sweep again is a no-op (no duplicate comments/beads)
+        n = len(self.client.comments)
+        self.sweep()
+        self.assertEqual(len(self.client.created), 2)
+        self.assertEqual(len(self.client.comments), n)
+        # accept with corrections on a fresh job is rating-only: no flag, no bead
+        self.write_job("dddd11112222", status="succeeded", exit_code=0, error=None,
                        postflight=self._passed_postflight(),
-                       created_at="2026-12-15T07:10:00-05:00",
-                       finished_at="2026-12-15T07:11:00-05:00")
-        result = self.store.add_review("dddddddddddd", "accept", "close", "Looks great.", "squid")
+                       created_at="2026-12-15T07:30:00-05:00",
+                       finished_at="2026-12-15T07:31:00-05:00")
+        result = self.store.add_review("dddd11112222", "accept", "close", "Looks great.", "squid")
         self.assertIsNone(result["flag"])
-        self.assertIsNone(self.store.read_flag("dddddddddddd"))
+        self.assertIsNone(self.store.read_flag("dddd11112222"))
         self.sweep()
-        self.assertEqual(len(self.client.created), 1)
-        # requester accepts the first job's result -> bead closes; a later review reject reopens SAME bead
-        self.store.add_acceptance("cccccccccccc", "dova", "read and accepted")
-        self.sweep()
-        self.assertEqual(len(self.client.closed), 1)
-        self.assertEqual(self.client.closed[0]["bead"], bead_id)
-        self.store.add_review("cccccccccccc", "reject", "not a chair", "", "evans")
-        self.sweep()
-        self.assertEqual(len(self.client.created), 1)
-        self.assertEqual(len(self.client.reopened), 1)
-        self.assertEqual(self.client.reopened[0]["bead"], bead_id)
-        record = json.loads((self.root / "cccccccccccc" / "ticket.json").read_text())
-        self.assertEqual(record["phase"], "reopened")
+        self.assertEqual(len(self.client.created), 2)
 
-    def test_review_reject_then_succeeded_rerun_still_files_the_bead(self):
-        """Evans 2026-12-20: a review reject opens a ticket even when the auto re-run
-        already succeeded and the request reads `updated` (the Dial Block report)."""
+    def test_review_reject_then_succeeded_rerun_still_files_the_reason_bead(self):
+        """Evans 2026-12-20: a review reject still files its reason bead even when the auto
+        re-run already succeeded and the request reads `updated` (the Dial Block report)."""
         self.write_job("7777aaaa7777", status="succeeded", exit_code=0, error=None,
                        postflight=self._passed_postflight(),
                        created_at="2026-12-15T07:00:00-05:00",
@@ -307,13 +322,32 @@ class TicketingTest(unittest.TestCase):
         self.assertEqual(view["request"]["state"], "updated")
         result = self.sweep()
         self.assertEqual(len(self.client.created), 1, result)
-        self.assertIn("Dial block", self.client.created[0]["description"])
-        record = json.loads((self.root / "7777aaaa7777" / "ticket.json").read_text())
-        self.assertEqual(record["bead"]["id"], self.client.created[0]["id"])
-        self.assertEqual(record["phase"], "failed")
-        # no duplicate bead on the next sweep
+        self.assertEqual(self.client.created[0]["external_ref"], "dustbake:review-reason:dial block")
+        self.assertEqual(self.client.created[0]["title"], "review reason: Dial block")
+        self.assertTrue(any("the block repeats" in c["text"] for c in self.client.comments))
+        self.assertFalse((self.root / "7777aaaa7777" / "ticket.json").exists())
+        # no duplicate bead/comment on the next sweep
+        n = len(self.client.comments)
         self.sweep()
         self.assertEqual(len(self.client.created), 1)
+        self.assertEqual(len(self.client.comments), n)
+
+    def test_review_reject_before_boundary_stays_on_per_job_bead(self):
+        """Minimal dedupe rule: rejects before `review_reason_since` keep the old per-job path."""
+        self.write_job("9999aaaa9999", status="succeeded", exit_code=0, error=None,
+                       postflight=self._passed_postflight(),
+                       created_at="2026-12-15T07:00:00-05:00",
+                       finished_at="2026-12-15T07:01:00-05:00")
+        self.store.add_review("9999aaaa9999", "reject", "Boring", "old reject", "evans")
+        # age the review record before the reason boundary
+        rp = self.root / "9999aaaa9999" / "review.json"
+        doc = json.loads(rp.read_text()); doc["reviews"][-1]["at"] = "2026-12-15T07:00:10-05:00"
+        rp.write_text(json.dumps(doc))
+        (self.root / "tickets-state.json").write_text(json.dumps(
+            {"review_reason_since": "2026-12-15T07:30:00-05:00"}))
+        self.sweep()
+        self.assertEqual(len(self.client.created), 1)
+        self.assertEqual(self.client.created[0]["external_ref"], "dustbake:9999aaaa9999")
 
     def test_attempt_cap_posts_a_pipeline_prompt_source_work_comment(self):
         """Ruling 2026-12-20: at the cap the ticket asks for work, never a terminal failed record."""

@@ -543,6 +543,25 @@ class JobStore:
                              "corrections": entry.get("corrections")})
         return sorted(rows, key=lambda row: row.get("at") or "", reverse=True)
 
+    def review_reasons(self) -> list[dict]:
+        """Distinct previous review reasons: case/whitespace-folded, first spelling,
+        ordered by use count then most recent."""
+        groups = {}
+        for row in reversed(self.reviews()):   # oldest first -> first spelling kept
+            display = " ".join(str(row.get("reason") or "").split())
+            if not display:
+                continue
+            key = display.lower()
+            g = groups.setdefault(key, {"reason": display, "key": key, "count": 0, "last_at": ""})
+            g["count"] += 1
+            at = str(row.get("at") or "")
+            if at > g["last_at"]:
+                g["last_at"] = at
+        out = sorted(groups.values(), key=lambda g: g["key"])
+        out.sort(key=lambda g: g["last_at"], reverse=True)
+        out.sort(key=lambda g: g["count"], reverse=True)
+        return out
+
     def review_queue(self, first_ids: list[str] | None = None) -> list[dict]:
         """Review order: most recent first (created_at descending, id as tie-break).
 
@@ -1508,7 +1527,10 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                         row["files"] = store.files(row["id"])
                     except (OSError, ValueError):
                         row["files"] = []
-                return self._json({"reviews": store.reviews(), "shadow_first": first, "queue": queue})
+                return self._json({"reviews": store.reviews(), "reasons": store.review_reasons(),
+                                   "shadow_first": first, "queue": queue})
+            if path == "/api/review-reasons":
+                return self._json({"reasons": store.review_reasons()})
             bundle_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/bundle\.zip", path)
             if bundle_match:
                 try:

@@ -95,26 +95,26 @@ class ClassifierTest(unittest.TestCase):
 
 
 class RepairPlanTest(unittest.TestCase):
-    def test_plan_refuses_a_class_with_no_mechanical_repair(self):
+    def test_plan_offers_a_rerun_for_any_class(self):
+        """Ruling 2026-12-20: every failed generation gets a new attempt on the current pipeline."""
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp, error="error: unexpected argument '--out' found")
             p = repairs.plan(r)
-            self.assertIsNone(p["attempt"])
-            self.assertTrue(p["reason"])
+            self.assertIn("re-run on the current pipeline and prompt", p["attempt"])
+            self.assertIsNone(p["reason"])
 
     def test_plan_names_the_attempt_for_a(self):
-        """Class A is resubmissible now that cameras are fitted to the bbox (issue #1)."""
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp, error="RuntimeError: correspondence failure: view_045.png is empty: object covers 0.00% of the frame")
             p = repairs.plan(r)
-            self.assertIn("resubmit", p["attempt"])
+            self.assertIn("re-run on the current pipeline and prompt", p["attempt"])
             self.assertIsNone(p["reason"])
 
     def test_plan_names_the_attempt_for_c(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp, error="interrupted by a service restart; the run directory is kept")
             p = repairs.plan(r)
-            self.assertIn("resubmit", p["attempt"])
+            self.assertIn("re-run on the current pipeline and prompt", p["attempt"])
 
 
     def test_a_succeeded_job_is_named_not_failed_never_G(self):
@@ -166,28 +166,45 @@ class AutoRepairTest(unittest.TestCase):
                 self.assertEqual(new[0].get("repair_class"), "F")
                 self.assertEqual(new[0].get("repair_attempt"), 1)
                 self.assertEqual(new[0].get("repair_trigger"), "auto")
-                # one attempt per original: calling again adds nothing
+                # same failed run again is not a second child while one exists/active
                 store._auto_repair(run_id)
                 self.assertEqual(len([j for j in store.list() if j.get("repair_of") == run_id]), 1)
-                # a repair run is never repaired again
+                # a failed successor chains to a new attempt up to the cap (ruling 2026-12-20)
                 repair_id = new[0]["id"]
+                (Path(tmp) / repair_id / "out").mkdir(exist_ok=True)
+                (Path(tmp) / repair_id / "source").mkdir(exist_ok=True)
+                (Path(tmp) / repair_id / "source" / "x.glb").write_bytes(b"glb")
                 (Path(tmp) / repair_id / "out" / "run.log").write_text("Error: moss generation failed\n")
                 repaired = store._read(repair_id)
                 repaired["status"] = "failed"
                 repaired["error"] = None
                 store._write(repair_id, repaired)
                 store._auto_repair(repair_id)
-                self.assertEqual(len([j for j in store.list() if j.get("repair_of") == repair_id]), 0)
-                # a class with no mechanical repair creates nothing
+                self.assertEqual(len([j for j in store.list() if j.get("repair_of") == repair_id]), 1)
+                # any class gets one attempt (D too); a repeated non-mechanical class stops chaining
                 other = "cdef01234567"
-                (Path(tmp) / other / "out").mkdir(parents=True)
+                otherout = Path(tmp) / other / "out"; otherout.mkdir(parents=True)
+                (Path(tmp) / other / "source").mkdir()
+                (Path(tmp) / other / "source" / "x.glb").write_bytes(b"glb")
+                (otherout / "run.log").write_text("sculta: compile failed (exit 1)\n")
                 (Path(tmp) / other / "status.json").write_text(json.dumps({
                     "id": other, "status": "failed",
-                    "error": "RuntimeError: correspondence failure: view_045.png is empty: object covers 0.00% of the frame",
+                    "error": "sculta: compile failed (exit 1)",
                     "filename": "x.glb", "description": "a", "views": 4, "atlas": 512,
                     "created_at": "2026-12-14T00:00:00-05:00"}))
                 store._auto_repair(other)
-                self.assertEqual(len([j for j in store.list() if j.get("repair_of") == other]), 0)
+                first = [j for j in store.list() if j.get("repair_of") == other]
+                self.assertEqual(len(first), 1)
+                # the D successor fails the same way -> never chained again, needs pipeline/source work
+                did = first[0]["id"]
+                (Path(tmp) / did / "out").mkdir(exist_ok=True)
+                (Path(tmp) / did / "out" / "run.log").write_text("sculta: compile failed (exit 1)\n")
+                drec = store._read(did); drec["status"] = "failed"; drec["error"] = "sculta: compile failed (exit 1)"
+                store._write(did, drec)
+                result = repairs.attempt(store, did, trigger="auto")
+                self.assertFalse(result["attempted"])
+                self.assertTrue(result["needs_work"])
+                self.assertEqual(len([j for j in store.list() if j.get("repair_of") == did]), 0)
         finally:
             if saved is not None:
                 os.environ["DUSTBAKE_AUTO_REPAIR"] = saved
@@ -228,6 +245,44 @@ class AutoRepairTest(unittest.TestCase):
         finally:
             if saved is not None:
                 os.environ["DUSTBAKE_AUTO_REPAIR"] = saved
+
+
+    def test_attempt_cap_bounds_the_chain(self):
+        import os
+        from dustbake_dashboard import JobStore
+        saved = os.environ.get("DUSTBAKE_RERUN_CAP")
+        os.environ["DUSTBAKE_RERUN_CAP"] = "2"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                store = JobStore(Path(tmp), mock=True)
+                root = "111111111111"
+                run = Path(tmp) / root
+                (run / "out").mkdir(parents=True); (run / "source").mkdir()
+                (run / "source" / "x.glb").write_bytes(b"glb")
+                (run / "out" / "run.log").write_text("Error: moss generation failed\n")
+                (run / "status.json").write_text(json.dumps({
+                    "id": root, "status": "failed", "error": None, "exit_code": 1,
+                    "filename": "x.glb", "description": "x", "views": 4, "atlas": 512,
+                    "created_at": "2026-12-14T00:00:00-05:00"}))
+                child = "222222222222"
+                cdir = Path(tmp) / child
+                (cdir / "out").mkdir(parents=True); (cdir / "source").mkdir()
+                (cdir / "source" / "x.glb").write_bytes(b"glb")
+                (cdir / "out" / "run.log").write_text("Error: moss generation failed\n")
+                (cdir / "status.json").write_text(json.dumps({
+                    "id": child, "status": "failed", "error": None, "exit_code": 1,
+                    "filename": "x.glb", "description": "x", "views": 4, "atlas": 512,
+                    "created_at": "2026-12-14T01:00:00-05:00", "repair_of": root,
+                    "repair_class": "F", "repair_attempt": 1, "repair_trigger": "auto"}))
+                second = repairs.attempt(store, child, trigger="auto")
+                self.assertFalse(second["attempted"])
+                self.assertTrue(second["cap_reached"])
+                self.assertIn("attempt cap reached (2/2)", second["reason"])
+        finally:
+            if saved is None:
+                os.environ.pop("DUSTBAKE_RERUN_CAP", None)
+            else:
+                os.environ["DUSTBAKE_RERUN_CAP"] = saved
 
 
 if __name__ == "__main__":

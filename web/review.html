@@ -70,10 +70,17 @@ function fmtPostflight(job) {
 }
 
 function card(job, shadowFirst) {
-  const box = el('article'); box.className = 'job'; box.dataset.job = job.id;
+  const box = el('article'); box.className = 'job'; box.id = 'job-' + job.id; box.dataset.job = job.id;
   const head = el('div'); head.className = 'job-head';
   head.append(el('strong', job.id), el('span', job.filename));
-  const status = el('span', job.status); status.className = 'badge'; head.append(status);
+  const reqState = (job.request || {}).state || job.status;
+  const stateText = ({
+    repair_queue: 'in repair queue', needs_work: 'needs pipeline/prompt/source work',
+    re_running: 're-running', updated: 'updated / succeeded', generated_unverified: 'succeeded · awaiting review',
+    achieved: 'achieved', superseded: 'superseded', received: 'received', running: 'running'
+  })[reqState] || reqState;
+  const status = el('span', stateText); status.className = 'badge'; head.append(status);
+  const runBadge = el('span', 'run: ' + job.status); runBadge.className = 'badge'; head.append(runBadge);
   if (shadowFirst.has(job.id)) { const s = el('span', 'shadow candidate'); s.className = 'badge shadow'; head.append(s); }
   if (job.control) { const c = el('span', 'control: ' + job.control); c.className = 'badge'; head.append(c); }
   box.append(head);
@@ -86,6 +93,16 @@ function card(job, shadowFirst) {
     (job.seed_requested !== undefined && job.seed_requested !== null ? ` · seed_requested ${job.seed_requested}` : ''));
   box.append(meta);
   box.append(el('p', fmtPostflight(job))); box.lastChild.className = 'meta';
+  box.append(el('p', `request: ${reqState} · attempts ${job.attempts || 1}/${
+    (job.request || {}).attempt_cap || 5}` +
+    ((job.request || {}).reason ? ` — ${job.request.reason}` : '') +
+    (job.successor ? ` · successor ${job.successor}` : ''))); box.lastChild.className = 'meta';
+  if (job.successor) {
+    const succ = el('p'); succ.className = 'meta';
+    const a = el('a', 'new attempt / successor: ' + job.successor + ' ↗');
+    a.href = '#job-' + job.successor;
+    succ.append(a); box.append(succ);
+  }
   const g = job.grade || {};
   box.append(el('p', g.graded ? `graded at ${g.graded_at || '—'}` : 'not graded')); box.lastChild.className = 'meta';
 

@@ -62,6 +62,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import failure_classifier
+import repairs
 
 HOUSE_TZ = ZoneInfo("America/Detroit")
 DEFAULT_BD = "/mnt/storage/beads/bin/bd"
@@ -744,7 +745,7 @@ def sweep(store, client=None, now: datetime | None = None, since: datetime | Non
         try:
             record = read_ticket(store, root_id)
             if record is None:
-                if req.get("state") != "failed":
+                if req.get("state") not in ("failed", "repair_queue", "needs_work"):
                     continue
                 when = _parse_stamp(req.get("updated_at"))
                 if since_dt and when and when < since_dt:
@@ -758,6 +759,22 @@ def sweep(store, client=None, now: datetime | None = None, since: datetime | Non
             moved = _apply_lifecycle(store, client, root, record, group, now_dt)
             if moved:
                 actions.append({"job": root_id, "action": "lifecycle", "moves": moved})
+            # #1233 ruling 2026-12-20: at the attempt cap the ticket asks for
+            # pipeline/prompt/source work instead of a terminal failed record.
+            cap = repairs.attempt_cap()
+            if len(group) >= cap:
+                events = record.setdefault("events", {})
+                key = "attempt_cap:%d" % len(group)
+                bead_id = (record.get("bead") or {}).get("id")
+                if key not in events and bead_id:
+                    client.comment(
+                        bead_id,
+                        "Attempt cap reached (%d/%d attempts for this request). No further automatic "
+                        "attempt is made; this request needs pipeline/prompt/source work."
+                        % (len(group), cap))
+                    events[key] = now_dt.isoformat(timespec="seconds")
+                    actions.append({"job": root_id, "action": "attempt_cap", "attempts": len(group)})
+                    write_ticket(store, root_id, record)
             write_ticket(store, root_id, record)
         except Exception as exc:  # a board fault must not take the sweep down
             errors.append({"job": root_id, "error": "%s: %s" % (type(exc).__name__, exc)})

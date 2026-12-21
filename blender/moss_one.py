@@ -2,7 +2,40 @@
 import sys, os, json, time, random, urllib.error
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import comfy
-from moss_depth import graph
+from moss_depth import graph, POS, NEG, UNET, LORA, CLIP, VAE
+
+DEFAULT_PREFIX = "Preview of unlit textured game asset against a solid flat black background.\n\n"
+
+def moss_prompt_text(description, environ=None):
+    """The verbatim prompt actually sent to MOSS, plus its source.
+
+    A description gets the system prefix (unless it already starts with it); no
+    description falls back to moss_depth.POS, exactly as graph() resolves prompt or POS.
+    """
+    env = os.environ if environ is None else environ
+    text = (description or "").strip()
+    if text in ("", "-"):
+        return POS, "moss_depth.POS"
+    prefix = env.get("MOSS_PREFIX", DEFAULT_PREFIX)
+    if not text.startswith("Preview of unlit textured game asset"):
+        text = prefix + text
+    return text, "moss_one.py"
+
+def generator_pointers():
+    return {"workflow": "blender/tools/moss_depth.py", "unet": UNET, "lora": LORA,
+            "clip": CLIP, "vae": VAE, "steps": 30, "cfg": 4.0}
+
+def write_prompt_record(out, prompt_sent, prompt_source, neg, seed, seed_pinned):
+    """Write the verbatim MOSS prompt/NEG/seed/pointers beside moss.png (moss.prompt.json)."""
+    path = os.path.splitext(out)[0] + ".prompt.json"
+    payload = {"prompt": prompt_sent, "neg": neg, "seed": int(seed),
+               "seed_pinned": bool(seed_pinned), "source": prompt_source,
+               "generator": generator_pointers()}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=1)
+    os.replace(tmp, path)
+    return path
 
 def choose_seed(environ=None):
     """MOSS_SEED pins the seed for an A/B pair; otherwise random (was hard-coded 7)."""
@@ -24,10 +57,9 @@ def write_seed_record(out, seed, seed_pinned):
 def main():
     src, out, prompt, res = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
     if prompt.strip() in ("", "-"): prompt = None
+    prompt_sent, prompt_source = moss_prompt_text(prompt)
     if prompt:
-        PREFIX = os.environ.get("MOSS_PREFIX", "Preview of unlit textured game asset against a solid flat black background.\n\n")
-        if not prompt.startswith("Preview of unlit textured game asset"):
-            prompt = PREFIX + prompt  # let the graph use its own default; a long prompt steers the palette
+        prompt = prompt_sent  # let the graph use its own default; a long prompt steers the palette
     w, h = [int(v) for v in res.lower().split('x')]
     # ComfyUI can reset the connection while restarting after an OOM or while another
     # job holds the GPU. A reset during upload/submit/download used to abort this
@@ -159,6 +191,7 @@ def main():
                     return 3
                 try:
                     write_seed_record(out, seed, seed_pinned)
+                    write_prompt_record(out, prompt_sent, prompt_source, NEG, seed, seed_pinned)
                 except OSError as ex:
                     print('moss: seed record failed:', type(ex).__name__, ex)
                 print('moss: got', out, round(time.time() - t0, 1), 's'); return 0

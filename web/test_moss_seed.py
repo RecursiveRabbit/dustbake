@@ -35,6 +35,35 @@ class MossSeedTest(unittest.TestCase):
         self.assertLess(seed, 2 ** 31)
         self.assertIs(pinned, False)
 
+    def test_moss_prompt_text_prefixes_description_or_falls_back_to_pos(self):
+        m = load_moss_one()
+        prompt, source = m.moss_prompt_text("a worn grey fabric office chair", {})
+        self.assertEqual(prompt, m.DEFAULT_PREFIX + "a worn grey fabric office chair")
+        self.assertEqual(source, "moss_one.py")
+        prompt2, source2 = m.moss_prompt_text("a chair", {"MOSS_PREFIX": "X "})
+        self.assertEqual(prompt2, "X a chair")
+        self.assertEqual(m.moss_prompt_text("Preview of unlit textured game asset, plain", {})[0],
+                         "Preview of unlit textured game asset, plain")
+        for empty in (None, "", "-", "   "):
+            prompt3, source3 = m.moss_prompt_text(empty, {})
+            self.assertEqual(prompt3, m.POS)
+            self.assertEqual(source3, "moss_depth.POS")
+
+    def test_prompt_record_carries_verbatim_prompt_neg_seed_and_pointers(self):
+        m = load_moss_one()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "moss.png"
+            path = m.write_prompt_record(str(out), "PREFIX + a chair", "moss_one.py", "photo, text", 42, True)
+            self.assertEqual(Path(path), Path(tmp) / "moss.prompt.json")
+            doc = json.loads(Path(path).read_text(encoding="utf-8"))
+            self.assertEqual(doc["prompt"], "PREFIX + a chair")
+            self.assertEqual(doc["neg"], "photo, text")
+            self.assertEqual(doc["seed"], 42)
+            self.assertIs(doc["seed_pinned"], True)
+            self.assertEqual(doc["source"], "moss_one.py")
+            for key in ("unet", "lora", "clip", "vae"):
+                self.assertTrue(doc["generator"].get(key), key)
+
     def test_seed_record_is_written_beside_the_sheet(self):
         m = load_moss_one()
         with tempfile.TemporaryDirectory() as tmp:

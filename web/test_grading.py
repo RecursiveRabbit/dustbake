@@ -37,6 +37,45 @@ class GradeRuleTest(unittest.TestCase):
                 grading.grade(run)
             self.assertIn("intent", str(ctx.exception))
 
+    def test_moss_block_hashes_sheet_and_carries_verbatim_prompt_neg_seed_pointers(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "0123456789ab"
+            out = run / "out"; out.mkdir(parents=True)
+            (out / "moss.png").write_bytes(b"MOSSSHEET")
+            status = {"id": "0123456789ab", "seed": 42, "seed_pinned": True,
+                      "moss_prompt": "PREFIX + a chair", "moss_neg": "photo, text",
+                      "moss_source": "moss_one.py",
+                      "moss_generator": {"workflow": "moss_depth.py", "unet": "u"}}
+            block = grading.moss_identity(run, status, {}, "view_045.png")
+            self.assertEqual(block["image"], "moss.png")
+            self.assertIs(block["present"], True)
+            self.assertEqual(block["sha256"], hashlib.sha256(b"MOSSSHEET").hexdigest())
+            self.assertEqual(block["bytes"], 9)
+            self.assertEqual(block["prompt"], "PREFIX + a chair")
+            self.assertEqual(block["neg"], "photo, text")
+            self.assertEqual(block["seed"], 42)
+            self.assertIs(block["seed_pinned"], True)
+            self.assertEqual(block["source"], "moss_one.py")
+            self.assertEqual(block["generator"]["unet"], "u")
+            self.assertIs(block["recorded"], True)
+            self.assertEqual(block["rendered_view_measured"], "view_045.png")
+            # run.json fallback for prompt/neg/seed when status lacks them
+            fallback = grading.moss_identity(run, {},
+                                             {"moss_prompt": "R", "moss_neg": "N", "seed": 7}, "view_045.png")
+            self.assertEqual((fallback["prompt"], fallback["neg"], fallback["seed"]), ("R", "N", 7))
+            # pre-addendum job: sheet hashed, prompt not recorded
+            old = grading.moss_identity(run, {}, {}, "view_045.png")
+            self.assertIs(old["recorded"], False)
+            self.assertIsNone(old["prompt"])
+            self.assertIsNotNone(old["sha256"])
+            # no sheet at all
+            (out / "moss.png").unlink()
+            gone = grading.moss_identity(run, {}, {}, None)
+            self.assertIs(gone["present"], False)
+            self.assertIsNone(gone["sha256"])
+            grading.assert_no_verdict({"asset": {}, "moss": block})
+
     def test_module_constants_are_named(self):
         # the controls the alignment subtracts are printed in the record
         self.assertTrue(grading.FORMAT_LINE)

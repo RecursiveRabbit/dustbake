@@ -1034,6 +1034,8 @@ fn main() -> Result<()> {
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
             let evidence_block = std::fs::read_to_string(out.join("depth_views/fit.json")).ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+            let moss_meta = std::fs::read_to_string(out.join("moss.prompt.json")).ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
             let mut report = serde_json::json!({
                 "model": model.display().to_string(), "depth": depth.display().to_string(),
                 "cameras": cams.display().to_string(), "moss": moss.display().to_string(),
@@ -1042,6 +1044,14 @@ fn main() -> Result<()> {
             if let Some(f) = fit_block { report["fit"] = f; }
             if let Some(f) = evidence_block { report["evidence"] = f; }
             if let Some(f) = finish_block { report["finish"] = f; }
+            if let Some(m) = moss_meta {
+                report["moss_prompt"] = m.get("prompt").cloned().unwrap_or(serde_json::Value::Null);
+                report["moss_neg"] = m.get("neg").cloned().unwrap_or(serde_json::Value::Null);
+                report["seed"] = m.get("seed").cloned().unwrap_or(serde_json::Value::Null);
+                report["seed_pinned"] = m.get("seed_pinned").cloned().unwrap_or(serde_json::Value::Null);
+                report["moss_source"] = m.get("source").cloned().unwrap_or(serde_json::Value::Null);
+                report["moss_generator"] = m.get("generator").cloned().unwrap_or(serde_json::Value::Null);
+            }
             std::fs::write(out.join("run.json"), serde_json::to_string_pretty(&report)?)?;
             println!("run: done -> {}", out.join("run.json").display());
         }

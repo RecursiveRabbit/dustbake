@@ -18,10 +18,14 @@ a { color:var(--accent); } .muted { color:var(--muted); font-size:14px; }
 .badge.shadow { color:var(--warn); border-color:#6b5a2e; }
 .prompt { margin:8px 0 4px; }
 .meta { color:var(--muted); font-size:13px; margin:2px 0; }
+.sources { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin-top:10px; }
 .views { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-top:10px; }
-.views figure { margin:0; background:#0d100e; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
-.views img { width:100%; height:auto; display:block; }
-.views figcaption { font-size:11px; color:var(--muted); padding:2px 5px; }
+.sources figure, .views figure { margin:0; background:#0d100e; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+.sources img, .views img { width:100%; height:auto; display:block; }
+.sources figcaption, .views figcaption { font-size:11px; color:var(--muted); padding:2px 5px; }
+.moss-params { margin-top:10px; font-size:13px; color:var(--muted); }
+.moss-params summary { cursor:pointer; }
+.moss-params pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#0d100e; border:1px solid var(--line); border-radius:8px; padding:8px; margin:6px 0; color:var(--ink); font:12px/1.4 ui-monospace,SFMono-Regular,monospace; }
 .review-form { display:grid; grid-template-columns:auto 1fr; gap:8px 12px; margin-top:12px; align-items:start; }
 .review-form label { color:var(--muted); font-size:13px; }
 .review-form input, .review-form textarea, .review-form select { width:100%; background:#0d100e; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:6px 8px; font:inherit; }
@@ -73,7 +77,7 @@ function card(job, shadowFirst) {
   if (shadowFirst.has(job.id)) { const s = el('span', 'shadow candidate'); s.className = 'badge shadow'; head.append(s); }
   if (job.control) { const c = el('span', 'control: ' + job.control); c.className = 'badge'; head.append(c); }
   box.append(head);
-  box.append(el('p', job.description)); box.lastChild.className = 'prompt';
+  box.append(el('p', 'Prompt / description: ' + job.description)); box.lastChild.className = 'prompt';
 
   const meta = el('p');
   meta.className = 'meta';
@@ -86,6 +90,18 @@ function card(job, shadowFirst) {
   box.append(el('p', g.graded ? `graded at ${g.graded_at || '—'}` : 'not graded')); box.lastChild.className = 'meta';
 
   const files = job.files || [];
+  const sources = ['moss.png', 'depth.png'].filter(n => files.includes(n));
+  if (sources.length) {
+    const sgrid = el('div'); sgrid.className = 'sources';
+    for (const name of sources) {
+      const fig = el('figure');
+      const img = el('img'); img.loading = 'lazy'; img.alt = `${job.id} — ${name}`; img.src = fileUrl(job, name);
+      const cap = name === 'moss.png' ? 'moss.png — generated sheet (MOSS output)' : 'depth.png — depth input';
+      fig.append(img, el('figcaption', cap));
+      sgrid.append(fig);
+    }
+    box.append(sgrid);
+  }
   const views = files.filter(n => /^view_\d{3}\.png$/i.test(n)).sort().slice(0, 4);
   const shots = views.length ? views : files.filter(n => /^thumb_\d{3}\.jpg$/i.test(n)).sort().slice(0, 4);
   const grid = el('div'); grid.className = 'views';
@@ -96,6 +112,24 @@ function card(job, shadowFirst) {
     grid.append(fig);
   }
   box.append(grid);
+
+  const mp = el('details'); mp.className = 'moss-params';
+  mp.append(el('summary', (job.moss_prompt !== undefined && job.moss_prompt !== null)
+    ? 'MOSS prompt + NEG (verbatim)' : 'MOSS prompt not recorded (pre-addendum job)'));
+  if (job.moss_prompt !== undefined && job.moss_prompt !== null) {
+    mp.append(el('div', 'MOSS prompt sent:'));
+    mp.append(el('pre', job.moss_prompt));
+  }
+  if (job.moss_neg !== undefined && job.moss_neg !== null) {
+    mp.append(el('div', 'NEG:'));
+    mp.append(el('pre', job.moss_neg));
+  }
+  if (job.moss_source || job.moss_generator) {
+    mp.append(el('div', 'Generator / pointers:'));
+    mp.append(el('pre', JSON.stringify({ source: job.moss_source || null, generator: job.moss_generator || null,
+      seed: job.seed !== undefined ? job.seed : null, seed_pinned: job.seed_pinned === true }, null, 1)));
+  }
+  box.append(mp);
 
   const links = el('p'); links.className = 'meta';
   const viewer = el('a', 'open in 3D viewer ↗'); viewer.href = `/viewer.html?id=${encodeURIComponent(job.id)}`; links.append(viewer);

@@ -253,7 +253,7 @@ class TicketingTest(unittest.TestCase):
         self.assertEqual(len(self.client.reopened), n_reopened)
 
     def test_review_reject_files_a_bead_and_review_reject_reopens_the_same_bead(self):
-        """#1233: a review reject opens the ticket path; accept+corrections flags too."""
+        """#1233: a review reject opens the ticket path; accept+corrections stays rating-only."""
         self.write_job("cccccccccccc", status="succeeded", exit_code=0, error=None,
                        postflight=self._passed_postflight(),
                        created_at="2026-12-15T07:00:00-05:00",
@@ -265,15 +265,16 @@ class TicketingTest(unittest.TestCase):
         self.assertIn("review: reject", self.client.created[0]["description"])
         self.assertIn("the seat is melted", self.client.created[0]["description"])
         bead_id = self.client.created[0]["id"]
-        # accept with non-empty corrections on a fresh succeeded job also files via flag
+        # accept with non-empty corrections on a fresh succeeded job is rating-only: no flag, no bead
         self.write_job("dddddddddddd", status="succeeded", exit_code=0, error=None,
                        postflight=self._passed_postflight(),
                        created_at="2026-12-15T07:10:00-05:00",
                        finished_at="2026-12-15T07:11:00-05:00")
-        result = self.store.add_review("dddddddddddd", "accept", "close", "make it grey", "squid")
-        self.assertIsNotNone(result["flag"])
+        result = self.store.add_review("dddddddddddd", "accept", "close", "Looks great.", "squid")
+        self.assertIsNone(result["flag"])
+        self.assertIsNone(self.store.read_flag("dddddddddddd"))
         self.sweep()
-        self.assertEqual(len(self.client.created), 2)
+        self.assertEqual(len(self.client.created), 1)
         # requester accepts the first job's result -> bead closes; a later review reject reopens SAME bead
         self.store.add_acceptance("cccccccccccc", "dova", "read and accepted")
         self.sweep()
@@ -281,7 +282,7 @@ class TicketingTest(unittest.TestCase):
         self.assertEqual(self.client.closed[0]["bead"], bead_id)
         self.store.add_review("cccccccccccc", "reject", "not a chair", "", "evans")
         self.sweep()
-        self.assertEqual(len(self.client.created), 2)
+        self.assertEqual(len(self.client.created), 1)
         self.assertEqual(len(self.client.reopened), 1)
         self.assertEqual(self.client.reopened[0]["bead"], bead_id)
         record = json.loads((self.root / "cccccccccccc" / "ticket.json").read_text())

@@ -802,8 +802,8 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(listing["reviews"][0]["rating"], "accept")
         self.assertEqual(listing["reviews"][0]["reason"], "looks like a chair")
 
-    def test_review_reject_and_corrections_write_the_flag_path(self):
-        """#1233: reject or non-empty corrections opens the ticket via flag.json; status stays."""
+    def test_review_reject_writes_the_flag_path_and_accept_stays_rating_only(self):
+        """#1233: reject opens the ticket via flag.json; accept with corrections stays rating-only."""
         job = self.store.create("tiny.glb", "a machined brass control knob", 4, 512, b"glb")
         self.wait(job["id"])
         jid = job["id"]
@@ -825,15 +825,21 @@ class DashboardTest(unittest.TestCase):
         self.assertTrue(view["request"]["open"])
         self.assertEqual(view["request"]["state"], "failed")
         self.assertEqual(view["review"]["rating"], "reject")
-        # accept + non-empty corrections also goes through the flag path
+        # accept + non-empty corrections is still an accept: notes only, no flag, no failed state
         job2 = self.store.create("tiny.glb", "a worn office chair", 4, 512, b"glb")
         self.wait(job2["id"])
         status, stored2 = self.json_request(f"/api/jobs/{job2['id']}/review", "POST", {
-            "rating": "accept", "reason": "close", "corrections": "make the fabric grey", "by": "squid",
+            "rating": "accept", "reason": "close", "corrections": "Looks great.", "by": "squid",
         }, origin=self.base)
         self.assertEqual(status, 201)
-        self.assertIsNotNone(stored2["flag"])
-        self.assertIn("corrections: make the fabric grey", self.store.read_flag(job2["id"])["flags"][0]["whats_wrong"])
+        self.assertIsNone(stored2["flag"])
+        self.assertIsNone(self.store.read_flag(job2["id"]))
+        self.assertFalse((self.store.root / job2["id"] / "flag.json").exists())
+        _, view2 = self.json_request(f"/api/jobs/{job2['id']}")
+        self.assertEqual(view2["review"]["rating"], "accept")
+        self.assertEqual(view2["review"]["corrections"], "Looks great.")
+        self.assertEqual(view2["request"]["state"], "generated_unverified")
+        self.assertTrue(view2["request"]["open"])
         # validation and 404
         status, err = self.json_request(f"/api/jobs/{jid}/review", "POST", {"rating": "maybe"}, origin=self.base)
         self.assertEqual(status, 400)

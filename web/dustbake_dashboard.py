@@ -455,8 +455,9 @@ class JobStore:
     # --- operator review (ticket #1233, Evans 2026-12-20) ---------------------------------
     # /review is the rating place in the Dustbake interface: one append-only `review.json`
     # per run, beside flag/acceptance and never in status, postflight, grade or acceptance.
-    # A reject or a non-empty corrections request also writes the existing flag record
-    # (flag.json), which is what files/reopens the bead through ticketing.sweep.
+    # A reject writes the existing flag record (flag.json), which is what files/reopens
+    # the bead through ticketing.sweep. An accept is rating-only: any corrections text is
+    # kept as notes in review.json and never flags or reopens the request.
 
     def review_path(self, job_id: str) -> Path:
         if not SAFE_JOB_ID.fullmatch(job_id):
@@ -492,7 +493,7 @@ class JobStore:
         reviews = reviews + [entry]
         atomic_json(self.review_path(job_id), {"job": job_id, "reviews": reviews})
         flag_record = None
-        if rating == "reject" or corrections:
+        if rating == "reject":
             parts = ["review: " + rating]
             if reason:
                 parts.append("reason: " + reason)
@@ -1498,9 +1499,9 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
             """POST /api/jobs/<id>/review {"rating": "accept"|"reject", "reason": ...,"corrections": ...,"by": ...} -> 201.
 
             Append-only review.json beside the record; never mutates status, postflight, grade
-            or acceptance. A reject or non-empty corrections also writes the flag path
-            (flag.json), which files/reopens the bead through ticketing.sweep; accept is the
-            rating only (lifecycle acceptance stays reader-token).
+            or acceptance. A reject also writes the flag path (flag.json), which files/reopens
+            the bead through ticketing.sweep; accept is the rating only, and any corrections
+            text stays review notes (lifecycle acceptance stays reader-token).
             """
             try:
                 value = self._read_json()

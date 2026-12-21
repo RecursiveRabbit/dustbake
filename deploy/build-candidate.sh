@@ -38,7 +38,7 @@ echo "build: $COMMIT in $BUILD_IMAGE, $(du -sh "$WORK" | cut -f1) of source, car
 podman run --rm \
   -v "$WORK:/src" -v "$LH/.cargo:/root/.cargo" -v "$LH/.rustup:/root/.rustup" -w /src \
   -e PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-  "$BUILD_IMAGE" bash -c 'cargo build --release 2>&1 | tail -3'
+  "$BUILD_IMAGE" bash -c 'set -o pipefail; cargo build --release 2>&1 | tail -3'
 mkdir -p "$Q/candidate"
 cp -f "$WORK/target/release/dustbake" "$Q/candidate/dustbake"
 chmod 755 "$Q/candidate/dustbake"

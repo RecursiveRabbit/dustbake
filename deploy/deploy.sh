@@ -97,6 +97,28 @@ if [ -n "$BIN_CHANGED" ]; then
   if command -v cargo >/dev/null 2>&1; then
     echo "building: $BIN_CHANGED changed"
     ( cd "$RUN" && cargo build --release -q ) && cp -f "$RUN/target/release/dustbake" "$RUN/../runner/dustbake" && RESTARTED=yes
+  elif python3 -c 'import hashlib,json,os,sys
+cand,new=sys.argv[1],sys.argv[2]
+try:
+    info=json.load(open(os.path.join(cand,"candidate.json")))
+    b=os.path.join(cand,"dustbake")
+    ok=info.get("commit")==new and os.path.isfile(b)
+    if ok and info.get("binary_sha256"):
+        ok=hashlib.sha256(open(b,"rb").read()).hexdigest()==info["binary_sha256"]
+    sys.exit(0 if ok else 1)
+except Exception:
+    sys.exit(1)' "$QRG/candidate" "$NEW"
+  then
+    # 2026-12-20 (#1271): cargo is not on the z620 host PATH, so a src-change commit could
+    # pass the QR gate and then deploy WITHOUT its new binary. The gate already tested the
+    # staged candidate for exactly this commit (QRG/candidate/{dustbake,candidate.json});
+    # install that binary (commit + sha256 checked above).
+    NEW8=$(echo "$NEW" | cut -c1-8)
+    echo "candidate: $BIN_CHANGED changed; cargo not on PATH - installing the gate-tested candidate binary for $NEW8"
+    cp -f "$QRG/candidate/dustbake" "$RUN/../runner/dustbake"
+    chmod 755 "$RUN/../runner/dustbake"
+    echo "candidate: installed runner/dustbake $(sha256sum "$RUN/../runner/dustbake" | cut -c1-16)"
+    RESTARTED=yes
   else
     # 2026-12-15 (#1222): this branch used to be silent. src moved (92ca9c2 sheet_resolution,
     # 9240831 fitted cameras) and the runner binary stayed the 12-13 build, so every views<16

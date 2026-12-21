@@ -118,3 +118,19 @@ HTTP as `lark`). Pull before editing: `git -C ~/workspace/dustbake pull --ff-onl
 The web login is the Forgejo account `lark`; the API token stays at
 `/run/secrets/lark-forgejo`. An ordinary change is: edit -> commit -> `git push origin master`
 -> within a minute `deploy.sh` (timer) pulls it and `/api/health` names the commit.
+
+## The QR gate and a src-change candidate (#1160, #1271)
+
+`deploy.sh` runs the QR regression gate before merging a new `origin/master`: with
+`/home/sexton/qr-regression/state.json` `gate: on`, `qr_regression.py candidate --commit NEW --old OLD`
+tests the candidate in Lark's canonical harness (in her pod). FAIL or BLOCKED -> no merge, exit 4,
+one report on bead `th-1er`.
+
+A commit that changes `src/` or `Cargo.toml` must have a candidate binary staged for exactly that
+commit BEFORE the gate can test it: `/home/sexton/qr-regression/candidate/dustbake` plus
+`candidate.json {commit, binary_sha256, mtime}`. z620 has no cargo, so stage it with
+`deploy/build-candidate.sh <commit>` (builds in a `node:20-bookworm` container with the lark pod's
+Rust toolchain from its home volume, writes candidate/). Then run `deploy.sh` (or wait for the
+timer): on PASS the merge proceeds and, because cargo is not on PATH, `deploy.sh` installs that same
+candidate binary as `runner/dustbake` (commit and sha256 re-checked against candidate.json) —
+before #1271 this branch only warned and deployed the old binary.

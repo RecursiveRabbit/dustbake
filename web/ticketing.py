@@ -425,6 +425,25 @@ def build_description(store, root: dict, req: dict, group: list, verdict: dict, 
     lines.extend(_grade_lines(run_dir, conf["public_url"], job_id))
     lines.append("")
     lines.extend(_repair_lines(store, job_id, group, conf))
+    flags = []
+    if hasattr(store, "read_flag"):
+        for g in group:
+            gid = g.get("id")
+            if not gid:
+                continue
+            try:
+                flags += [(gid, f) for f in ((store.read_flag(gid) or {}).get("flags") or [])
+                          if isinstance(f, dict)]
+            except Exception:
+                pass
+    if flags:
+        lines.append("")
+        lines.append("**User report(s):**")
+        for gid, f in flags:
+            lines.append("- %s%s%s: %s" % (
+                f.get("at"), (" by " + str(f.get("by"))) if f.get("by") else "",
+                "" if gid == job_id else " (on attempt %s)" % gid,
+                _short(f.get("whats_wrong") or "", 400)))
     lines.append("")
     lines.append("**Links**")
     lines.append("- job: %s" % _job_url(conf, job_id))
@@ -745,8 +764,13 @@ def sweep(store, client=None, now: datetime | None = None, since: datetime | Non
         try:
             record = read_ticket(store, root_id)
             if record is None:
+                # A user reject (flag) is a report even when the automatic re-run already
+                # succeeded and the request reads `updated` (or is re-running): file it.
+                flagged = any(((store.read_flag(g.get("id")) or {}).get("flags") or [])
+                              for g in group if g.get("id")) if hasattr(store, "read_flag") else False
                 if req.get("state") not in ("failed", "repair_queue", "needs_work"):
-                    continue
+                    if not flagged or lifecycle(store, group)["phase"] not in ("failed", "reopened"):
+                        continue
                 when = _parse_stamp(req.get("updated_at"))
                 if since_dt and when and when < since_dt:
                     continue

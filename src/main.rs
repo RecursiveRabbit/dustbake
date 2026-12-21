@@ -1142,6 +1142,7 @@ fn main() -> Result<()> {
                 "groups95": st.groups95, "groups": st.groups,
                 "owner_fallback": st.owner_fallback,
                 "protected": st.protected, "protected_ok": st.protected_ok,
+                "group_targets": st.group_targets, "group_targets_ok": st.group_targets_ok,
                 "certainty_mean": st.certainty_mean, "certainty_p05": st.certainty_p05,
                 "certainty_p50": st.certainty_p50, "certainty_p95": st.certainty_p95,
             });

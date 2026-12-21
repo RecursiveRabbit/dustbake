@@ -34,6 +34,9 @@ pub const OBJECTIVE_SAMPLE_W: f64 = 0.4;
 pub const OBJECTIVE_GROUP_W: f64 = 0.6;
 /// Small retention weight for the four golden directions (ties and near-ties).
 pub const GOLDEN_BONUS: f64 = 0.005;
+/// Strong reward for closing a per-group coverage-floor shortfall (dominates
+/// ordinary certainty gains so no visible face is left behind).
+pub const GROUP_PENALTY: f64 = 20.0;
 pub const BUDGET_W: usize = 2048;
 pub const BUDGET_H: usize = 2048;
 pub const BUDGET_PX: usize = BUDGET_W * BUDGET_H;
@@ -87,6 +90,8 @@ pub struct PlanStats {
     pub owner_fallback: usize,
     pub protected: usize,
     pub protected_ok: usize,
+    pub group_targets: usize,
+    pub group_targets_ok: usize,
     pub certainty_mean: f64,
     pub certainty_p05: f64,
     pub certainty_p50: f64,
@@ -130,6 +135,8 @@ pub struct Optimization {
 // ---------------------------------------------------------------- catalog
 
 pub fn catalog() -> Vec<Template> {
+    // Full-budget templates only (exactly 2048x2048 = 4,194,304 px): the plan
+    // fills the VRAM canvas and maximizes certainty; no smaller-budget preference.
     let mut out: Vec<Template> = Vec::new();
     let mut push = |name: &'static str, w: usize, h: usize, rects: Vec<Rect>| {
         let px: usize = rects.iter().map(|r| r.w * r.h).sum();
@@ -139,33 +146,50 @@ pub fn catalog() -> Vec<Template> {
     let grid = |cols: usize, rows: usize, t: usize| -> Vec<Rect> {
         (0..cols * rows).map(|i| Rect { x: (i % cols) * t, y: (i / cols) * t, w: t, h: t }).collect()
     };
-    push("4x1-512", 2048, 512, grid(4, 1, 512));
-    push("2x2-512", 1024, 1024, grid(2, 2, 512));
-    push("hero1024+2x512", 1536, 1024, vec![
+    push("4x4-512", 2048, 2048, grid(4, 4, 512));
+    push("2x2-1024", 2048, 2048, grid(2, 2, 1024));
+    // 1x1-2048: one camera owns the whole canvas (exact partition, max tile).
+    push("1x1-2048", 2048, 2048, vec![Rect { x: 0, y: 0, w: 2048, h: 2048 }]);
+    // 1024 hero corner + 12 x 512 ring around the remaining L.
+    push("hero1024-corner+12x512", 2048, 2048, vec![
         Rect { x: 0, y: 0, w: 1024, h: 1024 },
         Rect { x: 1024, y: 0, w: 512, h: 512 },
+        Rect { x: 1536, y: 0, w: 512, h: 512 },
         Rect { x: 1024, y: 512, w: 512, h: 512 },
+        Rect { x: 1536, y: 512, w: 512, h: 512 },
+        Rect { x: 0, y: 1024, w: 512, h: 512 },
+        Rect { x: 512, y: 1024, w: 512, h: 512 },
+        Rect { x: 1024, y: 1024, w: 512, h: 512 },
+        Rect { x: 1536, y: 1024, w: 512, h: 512 },
+        Rect { x: 0, y: 1536, w: 512, h: 512 },
+        Rect { x: 512, y: 1536, w: 512, h: 512 },
+        Rect { x: 1024, y: 1536, w: 512, h: 512 },
+        Rect { x: 1536, y: 1536, w: 512, h: 512 },
     ]);
-    push("3x2-512", 1536, 1024, grid(3, 2, 512));
-    push("2x3-512", 1024, 1536, grid(2, 3, 512));
-    push("hero1024+4x512", 2048, 1024, vec![
-        Rect { x: 0, y: 0, w: 512, h: 512 },
-        Rect { x: 512, y: 0, w: 512, h: 512 },
-        Rect { x: 0, y: 512, w: 512, h: 512 },
-        Rect { x: 512, y: 512, w: 512, h: 512 },
+    // 1024 hero in the centre of a 4x4 ring of 512 tiles.
+    let mut hero_center = vec![Rect { x: 512, y: 512, w: 1024, h: 1024 }];
+    for gy in 0..4usize {
+        for gx in 0..4usize {
+            if (1..=2).contains(&gx) && (1..=2).contains(&gy) { continue; }
+            hero_center.push(Rect { x: gx * 512, y: gy * 512, w: 512, h: 512 });
+        }
+    }
+    push("hero1024-center+12x512", 2048, 2048, hero_center);
+    // Two 1024 heroes on top + eight 512 tiles below.
+    let mut two_hero = vec![
+        Rect { x: 0, y: 0, w: 1024, h: 1024 },
         Rect { x: 1024, y: 0, w: 1024, h: 1024 },
-    ]);
-    push("4x2-512", 2048, 1024, grid(4, 2, 512));
-    push("2x2-768", 1536, 1536, grid(2, 2, 768));
-    push("3x3-512", 1536, 1536, grid(3, 3, 512));
-    push("2x2-1024", 2048, 2048, grid(2, 2, 1024));
-    push("4x4-512", 2048, 2048, grid(4, 4, 512));
-    out.retain(|t| t.w <= BUDGET_W && t.h <= BUDGET_H && t.px <= BUDGET_PX && valid_partition(t));
-    out.sort_by(|a, b| (a.px, a.slots.len(), if a.w >= a.h { 0 } else { 1 }, a.name)
-        .cmp(&(b.px, b.slots.len(), if b.w >= b.h { 0 } else { 1 }, b.name)));
+    ];
+    for gy in 0..2usize {
+        for gx in 0..4usize {
+            two_hero.push(Rect { x: gx * 512, y: 1024 + gy * 512, w: 512, h: 512 });
+        }
+    }
+    push("2x1024+8x512", 2048, 2048, two_hero);
+    out.retain(|t| t.w == BUDGET_W && t.h == BUDGET_H && t.px == BUDGET_PX && valid_partition(t));
+    out.sort_by(|a, b| (a.slots.len(), a.name).cmp(&(b.slots.len(), b.name)));
     out
 }
-
 pub fn valid_partition(t: &Template) -> bool {
     if t.slots.is_empty() { return false; }
     let mut area = 0usize;
@@ -364,7 +388,7 @@ fn add_dir(list: &mut Vec<(f32, f32, bool)>, az: f32, el: f32, golden: bool) {
     list.push((a, e, golden));
 }
 
-fn candidate_directions(samples: &[Sample], groups: &[usize], ngroups: usize) -> Vec<(f32, f32, bool)> {
+fn candidate_directions(samples: &[Sample], ngroups: usize) -> Vec<(f32, f32, bool)> {
     let mut out: Vec<(f32, f32, bool)> = Vec::new();
     for (az, el) in views::golden(4, -70.0, 70.0) { add_dir(&mut out, az, el, true); }
     for (az, el) in [(0.0, 0.0), (90.0, 0.0), (180.0, 0.0), (270.0, 0.0), (0.0, 70.0), (0.0, -70.0)] {
@@ -376,34 +400,40 @@ fn candidate_directions(samples: &[Sample], groups: &[usize], ngroups: usize) ->
         let az = (i as f32 * 137.507) % 360.0;
         add_dir(&mut out, az, el, false);
     }
-    // Group normals ordered by total sample weight (deterministic); offsets for the
-    // heaviest faces give the solver face-on and slight-oblique choices.
+    // Every face group's own normal (the targeted offset pass adds better angles
+    // for groups that are still poorly covered).
     let mut gstats: Vec<(usize, f32, [f32; 3])> = vec![(0, 0.0, [0.0; 3]); ngroups];
     for s in samples {
         let e = &mut gstats[s.group];
-        e.0 += 1;
-        e.1 += s.weight;
+        e.0 += 1; e.1 += s.weight;
         for k in 0..3 { e.2[k] += s.n[k] * s.weight; }
     }
     let mut order: Vec<usize> = (0..ngroups).filter(|&g| gstats[g].0 > 0).collect();
     order.sort_by(|&a, &b| gstats[b].1.total_cmp(&gstats[a].1).then(a.cmp(&b)));
-    for (rank, &g) in order.iter().enumerate() {
+    for &g in &order {
         let n = gstats[g].2;
         let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9);
         let n = [n[0] / l, n[1] / l, n[2] / l];
         let base_az = n[2].atan2(n[0]).to_degrees().rem_euclid(360.0);
         let base_el = n[1].clamp(-1.0, 1.0).asin().to_degrees().clamp(-85.0, 85.0);
-        if rank < 8 {
-            for (da, de) in [(0.0, 0.0), (-10.0, 0.0), (10.0, 0.0), (0.0, -10.0), (0.0, 10.0),
-                             (0.0, -5.0), (0.0, 5.0)] {
-                add_dir(&mut out, base_az + da, base_el + de, false);
-            }
-        } else {
-            add_dir(&mut out, base_az, base_el, false);
-        }
+        add_dir(&mut out, base_az, base_el, false);
     }
-    let _ = groups;
     out
+}
+
+fn group_normal(samples: &[Sample], gi: usize) -> [f32; 3] {
+    let mut n = [0.0f32; 3];
+    for s in samples {
+        if s.group == gi { for k in 0..3 { n[k] += s.n[k] * s.weight; } }
+    }
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9);
+    [n[0] / l, n[1] / l, n[2] / l]
+}
+
+fn normal_angles(n: [f32; 3]) -> (f32, f32) {
+    let az = n[2].atan2(n[0]).to_degrees().rem_euclid(360.0);
+    let el = n[1].clamp(-1.0, 1.0).asin().to_degrees().clamp(-85.0, 85.0);
+    (az, el)
 }
 
 struct Cache {
@@ -414,11 +444,20 @@ struct Cache {
     group_n: Vec<usize>,
     /// per direction/sample: cos*255 when visible at probe, 0 otherwise
     base: Vec<Vec<u8>>,
-    /// q for each direction, tile class, sample (0..255 = q*255)
-    q: Vec<Vec<Vec<u8>>>,
+    /// q for each direction, tile class, sparse (sample index, q*255) pairs
+    q: Vec<Vec<Vec<(u32, u8)>>>,
     /// A[dir][tile class][group]
     a: Vec<Vec<Vec<f32>>>,
+    /// H[dir][group] = area-weighted fraction of the group seen at cos >= 0.5
+    h: Vec<Vec<f32>>,
+    /// best achievable H per group over the candidate set
+    h_ach: Vec<f32>,
+    /// per-group coverage floor derived from achievable H (0 = no floor)
+    target_h: Vec<f32>,
     class_sizes: Vec<usize>,
+    /// objective weights are scaled by full_samples / opt_samples so the reported
+    /// objective is comparable to area-weighted full-table sums
+    sample_scale: f64,
 }
 
 impl Cache {
@@ -433,10 +472,9 @@ impl Cache {
 }
 
 fn build_cache(meshes: &[Mesh], bbox: &Bbox, margin: f32, samples: &[Sample], ngroups: usize,
-               class_sizes: &[usize]) -> Cache {
-    let dirs_raw = candidate_directions(samples, &[], ngroups);
+               class_sizes: &[usize], dirs_raw: &[(f32, f32, bool)]) -> Cache {
     let mut dirs = Vec::with_capacity(dirs_raw.len());
-    for (az, el, golden) in dirs_raw {
+    for &(az, el, golden) in dirs_raw {
         let cam = fit::fit_camera(meshes, az, el, bbox, margin, 1.0).0;
         dirs.push(DirInfo { az, el, golden, scale: cam.scale, cam });
     }
@@ -470,14 +508,24 @@ fn build_cache(meshes: &[Mesh], bbox: &Bbox, margin: f32, samples: &[Sample], ng
         base.push(b);
     }
     // q per direction/class/sample, A per direction/class/group
-    let mut q: Vec<Vec<Vec<u8>>> = Vec::with_capacity(dirs.len());
+    let mut q: Vec<Vec<Vec<(u32, u8)>>> = Vec::with_capacity(dirs.len());
     let mut a: Vec<Vec<Vec<f32>>> = Vec::with_capacity(dirs.len());
+    let mut h: Vec<Vec<f32>> = Vec::with_capacity(dirs.len());
     for (di, d) in dirs.iter().enumerate() {
-        let mut qd: Vec<Vec<u8>> = Vec::with_capacity(ncls);
+        let mut sumgood0 = vec![0.0f64; ngroups];
+        for (si, s) in samples.iter().enumerate() {
+            let c = base[di][si] as f32 / 255.0;
+            if c >= GOOD_COS { sumgood0[s.group] += s.weight as f64; }
+        }
+        let hv: Vec<f32> = (0..ngroups).map(|g| {
+            if group_w[g] > 0.0 { (sumgood0[g] / group_w[g] as f64) as f32 } else { 0.0 }
+        }).collect();
+        h.push(hv);
+        let mut qd: Vec<Vec<(u32, u8)>> = Vec::with_capacity(ncls);
         let mut ad: Vec<Vec<f32>> = Vec::with_capacity(ncls);
         for &tile in class_sizes {
             let k = (tile as f32 / d.scale).powi(2);
-            let mut qv = vec![0u8; n];
+            let mut qv: Vec<(u32, u8)> = Vec::new();
             let mut sumq = vec![0.0f64; ngroups];
             let mut sumgood = vec![0.0f64; ngroups];
             for (si, s) in samples.iter().enumerate() {
@@ -485,7 +533,8 @@ fn build_cache(meshes: &[Mesh], bbox: &Bbox, margin: f32, samples: &[Sample], ng
                 if c <= 0.0 { continue; }
                 let dens = (s.weight * c * k).min(1.0);
                 let val = c * dens;
-                qv[si] = (val * 255.0).round().clamp(0.0, 255.0) as u8;
+                let q8 = (val * 255.0).round().clamp(0.0, 255.0) as u8;
+                if q8 > 0 { qv.push((si as u32, q8)); }
                 let w = s.weight as f64;
                 sumq[s.group] += w * val as f64;
                 if c >= GOOD_COS { sumgood[s.group] += w; }
@@ -503,50 +552,83 @@ fn build_cache(meshes: &[Mesh], bbox: &Bbox, margin: f32, samples: &[Sample], ng
         q.push(qd);
         a.push(ad);
     }
-    Cache { dirs, samples: samples.to_vec(), ngroups, group_w, group_n, base, q, a, class_sizes: class_sizes.to_vec() }
+    let mut h_ach = vec![0.0f32; ngroups];
+    for g in 0..ngroups {
+        h_ach[g] = h.iter().map(|hv| hv[g]).fold(0.0f32, f32::max);
+    }
+    // Per-group coverage floor: every group that is meaningfully visible from
+    // anywhere must reach 90% of its achievable good-angle coverage (capped at
+    // the 95% coherent target). Groups below 10% achievable are effectively
+    // enclosed and are not given a floor.
+    let mut target_h = vec![0.0f32; ngroups];
+    for g in 0..ngroups {
+        let a = h_ach[g];
+        target_h[g] = if a >= 0.10 { (0.90 * a).min(0.95) } else { 0.0 };
+    }
+    Cache { dirs, samples: samples.to_vec(), ngroups, group_w, group_n, base, q, a, h, h_ach, target_h,
+            class_sizes: class_sizes.to_vec(), sample_scale: 1.0 }
 }
 
-fn objective_arrays(cache: &Cache, plan: &[(usize, usize)]) -> (Vec<f32>, Vec<f32>, f64) {
+fn objective_arrays(cache: &Cache, plan: &[(usize, usize)]) -> (Vec<f32>, Vec<f32>, Vec<f32>, f64) {
     let n = cache.samples.len();
     let mut bq = vec![0f32; n];
     let mut ba = vec![0f32; cache.ngroups];
+    let mut bh = vec![0f32; cache.ngroups];
     for &(dir, cls) in plan {
-        let qv = &cache.q[dir][cls];
-        for i in 0..n {
-            let v = qv[i] as f32 / 255.0;
-            if v > bq[i] { bq[i] = v; }
+        for &(i, q8) in &cache.q[dir][cls] {
+            let v = q8 as f32 / 255.0;
+            let idx = i as usize;
+            if v > bq[idx] { bq[idx] = v; }
         }
         let av = &cache.a[dir][cls];
         for g in 0..cache.ngroups {
             if av[g] > ba[g] { ba[g] = av[g]; }
         }
+        let hv = &cache.h[dir];
+        for g in 0..cache.ngroups {
+            if hv[g] > bh[g] { bh[g] = hv[g]; }
+        }
     }
     let mut f = 0.0f64;
+    let sc = cache.sample_scale;
     for i in 0..n {
-        f += OBJECTIVE_SAMPLE_W * cache.samples[i].weight as f64 * bq[i] as f64;
+        f += OBJECTIVE_SAMPLE_W * cache.samples[i].weight as f64 * sc * bq[i] as f64;
     }
     for g in 0..cache.ngroups {
-        f += OBJECTIVE_GROUP_W * cache.group_w[g] as f64 * ba[g] as f64;
+        let wg = cache.group_w[g] as f64 * sc;
+        f += OBJECTIVE_GROUP_W * wg * ba[g] as f64;
+        let short = (cache.target_h[g] - bh[g]).max(0.0) as f64;
+        f -= GROUP_PENALTY * wg * short;
     }
     let golds = plan.iter().filter(|(d, _)| cache.dirs[*d].golden).count();
     f += GOLDEN_BONUS * golds as f64;
-    (bq, ba, f)
+    (bq, ba, bh, f)
 }
 
-fn marginal(cache: &Cache, cand: (usize, usize), bq: &[f32], ba: &[f32]) -> f64 {
-    let qv = &cache.q[cand.0][cand.1];
-    let av = &cache.a[cand.0][cand.1];
+fn marginal(cache: &Cache, cand: (usize, usize), bq: &[f32], ba: &[f32], bh: &[f32]) -> f64 {
     let mut gain = 0.0f64;
-    for (i, s) in cache.samples.iter().enumerate() {
-        let v = qv[i] as f32 / 255.0;
-        if v > bq[i] {
-            gain += OBJECTIVE_SAMPLE_W * s.weight as f64 * (v - bq[i]) as f64;
+    for &(i, q8) in &cache.q[cand.0][cand.1] {
+        let idx = i as usize;
+        let v = q8 as f32 / 255.0;
+        if v > bq[idx] {
+            gain += OBJECTIVE_SAMPLE_W * cache.samples[idx].weight as f64 * cache.sample_scale * (v - bq[idx]) as f64;
         }
     }
+    let av = &cache.a[cand.0][cand.1];
+    let sc = cache.sample_scale;
     for g in 0..cache.ngroups {
         if av[g] > ba[g] {
-            gain += OBJECTIVE_GROUP_W * cache.group_w[g] as f64 * (av[g] - ba[g]) as f64;
+            gain += OBJECTIVE_GROUP_W * cache.group_w[g] as f64 * sc * (av[g] - ba[g]) as f64;
         }
+    }
+    let hv = &cache.h[cand.0];
+    for g in 0..cache.ngroups {
+        let t = cache.target_h[g];
+        if t <= 0.0 || bh[g] >= t { continue; }
+        let new_bh = bh[g].max(hv[g]);
+        let old_def = (t - bh[g]).max(0.0) as f64;
+        let new_def = (t - new_bh).max(0.0) as f64;
+        gain += GROUP_PENALTY * cache.group_w[g] as f64 * sc * (old_def - new_def);
     }
     if cache.dirs[cand.0].golden { gain += GOLDEN_BONUS; }
     gain
@@ -564,44 +646,50 @@ fn golden4_ids(cache: &Cache) -> Vec<usize> {
     cache.dirs.iter().enumerate().filter(|(_, d)| d.golden).map(|(i, _)| i).collect()
 }
 
-fn greedy_fill(cache: &Cache, tmpl: &Template, seed: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut plan: Vec<(usize, usize)> = seed.to_vec();
-    let mut used: HashSet<usize> = plan.iter().map(|p| p.0).collect();
+fn greedy_fill(cache: &Cache, tmpl: &Template, seed: &HashMap<usize, (usize, usize)>) -> Vec<(usize, usize)> {
+    let nslots = tmpl.slots.len();
+    let mut plan: Vec<Option<(usize, usize)>> = vec![None; nslots];
+    let mut used: HashSet<usize> = HashSet::new();
+    for (&slot, &(di, cls)) in seed {
+        plan[slot] = Some((di, cls));
+        used.insert(di);
+    }
     // fill free slots, largest tile first, deterministic index order
-    let mut order: Vec<usize> = (seed.len()..tmpl.slots.len()).collect();
+    let mut order: Vec<usize> = (0..nslots).filter(|&i| plan[i].is_none()).collect();
     order.sort_by(|&a, &b| tmpl.slots[b].rect.w.cmp(&tmpl.slots[a].rect.w).then(a.cmp(&b)));
     for slot in order {
         let cls = cache.class_of(tmpl.slots[slot].rect.w);
-        let (bq, ba, _) = objective_arrays(cache, &plan);
+        let cur: Vec<(usize, usize)> = plan.iter().filter_map(|x| *x).collect();
+        let (bq, ba, bh, _) = objective_arrays(cache, &cur);
         let mut best: Option<(f64, bool, usize)> = None;
         for di in 0..cache.dirs.len() {
             if used.contains(&di) { continue; }
-            let gain = marginal(cache, (di, cls), &bq, &ba);
+            let gain = marginal(cache, (di, cls), &bq, &ba, &bh);
             let key = (gain, cache.dirs[di].golden, di);
             if best.map_or(true, |b| better_cand(key, b)) { best = Some(key); }
         }
         if let Some((_, _, di)) = best {
             used.insert(di);
-            plan.push((di, cls));
+            plan[slot] = Some((di, cls));
         }
     }
-    plan
+    plan.into_iter().map(|x| x.unwrap_or((0, cache.class_of(512)))).collect()
 }
 
-fn local_search(cache: &Cache, tmpl: &Template, plan: &mut Vec<(usize, usize)>) -> f64 {
-    let mut cur_f = objective_arrays(cache, plan).2;
+fn local_search(cache: &Cache, plan: &mut Vec<(usize, usize)>) -> f64 {
+    let mut cur_f = objective_arrays(cache, plan).3;
     for _round in 0..2 {
         let mut improved = false;
         for s in 0..plan.len() {
             let mut without: Vec<(usize, usize)> = plan.clone();
             without.remove(s);
-            let (bq, ba, _) = objective_arrays(cache, &without);
+            let (bq, ba, bh, _) = objective_arrays(cache, &without);
             let cls = plan[s].1;
             let used: HashSet<usize> = plan.iter().map(|p| p.0).collect();
             let mut best: Option<(f64, bool, usize)> = None;
             for di in 0..cache.dirs.len() {
                 if used.contains(&di) && di != plan[s].0 { continue; }
-                let gain = marginal(cache, (di, cls), &bq, &ba);
+                let gain = marginal(cache, (di, cls), &bq, &ba, &bh);
                 let key = (gain, cache.dirs[di].golden, di);
                 if best.map_or(true, |b| better_cand(key, b)) { best = Some(key); }
             }
@@ -609,7 +697,7 @@ fn local_search(cache: &Cache, tmpl: &Template, plan: &mut Vec<(usize, usize)>) 
                 if di != plan[s].0 {
                     let mut cand = plan.clone();
                     cand[s] = (di, cls);
-                    let f = objective_arrays(cache, &cand).2;
+                    let f = objective_arrays(cache, &cand).3;
                     if f > cur_f + 1e-12 {
                         *plan = cand;
                         cur_f = f;
@@ -620,7 +708,6 @@ fn local_search(cache: &Cache, tmpl: &Template, plan: &mut Vec<(usize, usize)>) 
         }
         if !improved { break; }
     }
-    let _ = tmpl;
     cur_f
 }
 
@@ -754,6 +841,8 @@ fn stats_from_masks(mas: &[Vec<u8>], samples: &[Sample], ngroups: usize) -> Plan
         owner_fallback,
         protected: 0,
         protected_ok: 0,
+        group_targets: 0,
+        group_targets_ok: 0,
         certainty_mean: mean,
         certainty_p05: quantile(&qsf, 0.05),
         certainty_p50: quantile(&qsf, 0.50),
@@ -763,9 +852,36 @@ fn stats_from_masks(mas: &[Vec<u8>], samples: &[Sample], ngroups: usize) -> Plan
 
 // ---------------------------------------------------------------- optimize
 
+fn group_h_for_cam(meshes: &[Mesh], cam: &Camera, samples: &[Sample], indices: &[usize],
+                    group_w: f32) -> f32 {
+    if group_w <= 0.0 || indices.is_empty() { return 0.0; }
+    let depth = views::render(meshes, cam, PROBE);
+    let tol = cam.scale / PROBE as f32 * 1.5;
+    let mut sum = 0.0f32;
+    for &si in indices {
+        let s = &samples[si];
+        let cos = -(s.n[0] * cam.fwd[0] + s.n[1] * cam.fwd[1] + s.n[2] * cam.fwd[2]);
+        if cos < GOOD_COS { continue; }
+        let (x, y, z) = cam.project(s.p);
+        let (u, v) = cam.uv(x, y);
+        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { continue; }
+        let px = ((u * PROBE as f32) as usize).min(PROBE - 1);
+        let py = (((1.0 - v) * PROBE as f32) as usize).min(PROBE - 1);
+        let idx = py * PROBE + px;
+        if depth.mask[idx] == 0 { continue; }
+        if z > depth.z[idx] + tol { continue; }
+        sum += s.weight;
+    }
+    sum / group_w
+}
+
 pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32) -> Optimization {
     let analysis_atlas = atlas.min(512);
-    let (samples, ngroups) = samples(meshes, analysis_atlas);
+    let (all_samples, ngroups) = samples(meshes, analysis_atlas);
+    // Optimization cache uses every second sample (~100k) for speed; final
+    // verification and reporting always use the full sample table.
+    let opt_samples: Vec<Sample> = all_samples.iter().enumerate()
+        .filter(|(i, _)| i % 2 == 0).map(|(_, s)| s.clone()).collect();
     let cat = catalog();
     let mut class_sizes: Vec<usize> = Vec::new();
     for t in &cat {
@@ -774,54 +890,124 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32) -> Opti
         }
     }
     class_sizes.sort_unstable();
-    let cache = build_cache(meshes, bbox, margin, &samples, ngroups, &class_sizes);
-    let golden = golden4_ids(&cache);
-    // baseline: golden4 at tile 512
-    let base_cls = cache.class_of(512);
-    let baseline_plan: Vec<(usize, usize)> = golden.iter().map(|&d| (d, base_cls)).collect();
-    let base_cams: Vec<(Camera, usize)> = baseline_plan.iter()
-        .map(|&(d, c)| (cache.dirs[d].cam, cache.class_sizes[c])).collect();
-    let base_masks: Vec<Vec<u8>> = base_cams.iter().map(|(c, t)| full_cos(meshes, c, *t, &samples)).collect();
-    let baseline = stats_from_masks(&base_masks, &samples, ngroups);
-    let base_full: Vec<(Vec<u8>, bool)> = base_masks.iter().map(|m| (m.clone(), false)).collect();
-    let (protected, _bm) = protected_groups(&samples, ngroups, &base_full);
 
+    // Phase 1: base candidate directions (golden4 + axes + fib64 + every group normal).
+    let mut dirs = candidate_directions(&opt_samples, ngroups);
+    let cache0 = build_cache(meshes, bbox, margin, &opt_samples, ngroups, &class_sizes, &dirs);
+    // Phase 2: for every poorly-covered-but-visible group, search small angular
+    // offsets around its normal and add the best face-on/offset view.
+    let mut gidx: Vec<Vec<usize>> = vec![Vec::new(); ngroups];
+    for (i, smp) in opt_samples.iter().enumerate() { gidx[smp.group].push(i); }
+    let mut gw = vec![0.0f32; ngroups];
+    for smp in &opt_samples { gw[smp.group] += smp.weight; }
+    let mut poor: Vec<usize> = (0..ngroups)
+        .filter(|&g| cache0.h_ach[g] >= 0.05 && cache0.h_ach[g] < 0.70)
+        .collect();
+    poor.sort_by(|&a, &b| gw[b].total_cmp(&gw[a]).then(a.cmp(&b)));
+    poor.truncate(16);
+    let offs: [f32; 5] = [0.0, -20.0, 20.0, -40.0, 40.0];
+    for &g in &poor {
+        let n = group_normal(&opt_samples, g);
+        let (baz, bel) = normal_angles(n);
+        let mut best: Option<(f32, f32, f32)> = None;
+        for da in offs {
+            for de in offs {
+                let az = (baz + da).rem_euclid(360.0);
+                let el = (bel + de).clamp(-89.0, 89.0);
+                let cam = fit::fit_camera(meshes, az, el, bbox, margin, 1.0).0;
+                let h = group_h_for_cam(meshes, &cam, &opt_samples, &gidx[g], gw[g]);
+                if best.map_or(true, |(bh, _, _)| h > bh) { best = Some((h, az, el)); }
+            }
+        }
+        if let Some((h, az, el)) = best {
+            if h > cache0.h_ach[g] + 0.02 {
+                add_dir(&mut dirs, az, el, false);
+            }
+        }
+    }
+    let mut cache = build_cache(meshes, bbox, margin, &opt_samples, ngroups, &class_sizes, &dirs);
+    cache.sample_scale = all_samples.len() as f64 / opt_samples.len().max(1) as f64;
+    let golden = golden4_ids(&cache);
+
+    // Baseline: golden-4 at 512 on the FULL sample table.
+    let base_cls = cache.class_of(512);
+    let base_cams: Vec<(Camera, usize)> = golden.iter()
+        .map(|&d| (cache.dirs[d].cam, 512usize)).collect();
+    let base_masks: Vec<Vec<u8>> = base_cams.iter().map(|(c, t)| full_cos(meshes, c, *t, &all_samples)).collect();
+    let mut baseline = stats_from_masks(&base_masks, &all_samples, ngroups);
+    let base_full: Vec<(Vec<u8>, bool)> = base_masks.iter().map(|m| (m.clone(), false)).collect();
+    let (protected, _bm) = protected_groups(&all_samples, ngroups, &base_full);
+    let _ = base_cls;
+
+    // Per-group target check helper (full sample counts).
+    let th = (GOOD_COS * 255.0).round() as u8;
+    let full_n = all_samples.len();
+    let mut full_size = vec![0usize; ngroups];
+    for s in &all_samples { full_size[s.group] += 1; }
+    let check_targets = |masks: &[Vec<u8>]| -> (usize, usize, Vec<String>) {
+        let mut single = vec![0usize; ngroups];
+        for m in masks {
+            let mut gc = vec![0usize; ngroups];
+            for i in 0..full_n {
+                if m[i] >= th { gc[all_samples[i].group] += 1; }
+            }
+            for g in 0..ngroups { if gc[g] > single[g] { single[g] = gc[g]; } }
+        }
+        let mut total = 0usize; let mut ok = 0usize; let mut reasons = Vec::new();
+        for g in 0..ngroups {
+            let t = cache.target_h[g];
+            if t <= 0.0 || full_size[g] == 0 { continue; }
+            total += 1;
+            let need = (t * 0.97) as f64 * full_size[g] as f64;
+            if single[g] as f64 >= need { ok += 1; } else {
+                reasons.push(format!("group{} single {:.2} < floor {:.2}", g,
+                    single[g] as f64 / full_size[g] as f64, t * 0.97));
+            }
+        }
+        (total, ok, reasons)
+    };
+    let (bt, bok, _) = check_targets(&base_masks);
+    baseline.group_targets = bt;
+    baseline.group_targets_ok = bok;
+
+    // Evaluate every full-budget template; pick the highest objective feasible plan.
     let mut tried: Vec<TemplateReport> = Vec::new();
-    let mut best_plan: Option<Plan> = None;
+    let mut best_feasible: Option<Plan> = None;
+    let mut best_fallback: Option<Plan> = None;
     for tmpl in &cat {
-        if tmpl.slots.len() < 2 { continue; }
-        // two seeds: empty and golden4 in the first four 512 slots when available
         let mut plans: Vec<Vec<(usize, usize)>> = Vec::new();
-        plans.push(greedy_fill(&cache, tmpl, &[]));
-        if tmpl.slots.len() >= 4 && golden.len() == 4 {
-            let seed: Vec<(usize, usize)> = golden.iter().map(|&d| (d, cache.class_of(tmpl.slots[0].rect.w))).collect();
-            let seed = if tmpl.slots.iter().take(4).all(|s| s.rect.w == 512) { seed } else { seed };
+        plans.push(greedy_fill(&cache, tmpl, &HashMap::new()));
+        let g512: Vec<usize> = (0..tmpl.slots.len()).filter(|&i| tmpl.slots[i].rect.w == 512).collect();
+        if g512.len() >= 4 && golden.len() == 4 {
+            let mut seed: HashMap<usize, (usize, usize)> = HashMap::new();
+            for (k, &slot) in g512.iter().take(4).enumerate() {
+                seed.insert(slot, (golden[k], cache.class_of(512)));
+            }
             plans.push(greedy_fill(&cache, tmpl, &seed));
         }
         let mut best_t: Option<(f64, Vec<(usize, usize)>)> = None;
         for mut p in plans {
-            let f = local_search(&cache, tmpl, &mut p);
-            if best_t.as_ref().map_or(true, |(bf, _)| f > *bf + 1e-12) {
-                best_t = Some((f, p));
-            }
+            let f = objective_arrays(&cache, &p).3;
+            if best_t.as_ref().map_or(true, |(bf, _)| f > *bf + 1e-12) { best_t = Some((f, p)); }
         }
-        let (f, pl) = best_t.unwrap();
-        // Build plan views at slot rects
+        let (_, mut pl) = best_t.unwrap();
+        let f = local_search(&cache, &mut pl);
         let mut views_pl: Vec<PlanView> = Vec::new();
         let mut cams_t: Vec<(Camera, usize)> = Vec::new();
         for (slot_i, &(di, cls)) in pl.iter().enumerate() {
             let rect = tmpl.slots[slot_i].rect;
             let cam = cache.dirs[di].cam;
-            views_pl.push(PlanView { cam, rect, az: cache.dirs[di].az, el: cache.dirs[di].el, dir_id: di, golden: cache.dirs[di].golden });
+            views_pl.push(PlanView { cam, rect, az: cache.dirs[di].az, el: cache.dirs[di].el,
+                                     dir_id: di, golden: cache.dirs[di].golden });
             cams_t.push((cam, cache.class_sizes[cls]));
         }
-        // full-res verification at actual rects (render each mask once)
-        let n = samples.len();
-        let masks_full: Vec<Vec<u8>> = cams_t.iter().map(|(c, t)| full_cos(meshes, c, *t, &samples)).collect();
-        let mut stats = stats_from_masks(&masks_full, &samples, ngroups);
-        let th = (GOOD_COS * 255.0).round() as u8;
-        let mut size = vec![0usize; ngroups];
-        for s in &samples { size[s.group] += 1; }
+        let masks_full: Vec<Vec<u8>> = cams_t.iter()
+            .map(|(c, t)| full_cos(meshes, c, *t, &all_samples)).collect();
+        let mut stats = stats_from_masks(&masks_full, &all_samples, ngroups);
+        let (gt, gok, g_reasons) = check_targets(&masks_full);
+        stats.group_targets = gt;
+        stats.group_targets_ok = gok;
+        // Protected seam-risk faces: >=95% single good AND zero interior fallback.
         let mut prot_ok = 0usize;
         let mut prot_reasons: Vec<String> = Vec::new();
         for &g in &protected {
@@ -829,24 +1015,23 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32) -> Opti
             let mut best = -1.0f64; let mut win = 0usize;
             for (ci, m) in masks_full.iter().enumerate() {
                 let mut gc = 0usize; let mut score = 0.0f64; let mut cnt = 0usize;
-                for i in 0..n {
-                    if samples[i].group != g { continue; }
+                for i in 0..full_n {
+                    if all_samples[i].group != g { continue; }
                     if m[i] >= th { gc += 1; }
                     if m[i] > 0 { cnt += 1; score += (m[i] as f32 / 255.0).max(0.05) as f64; }
                 }
                 if gc > single { single = gc; }
-                let w = score * (cnt as f64 / size[g].max(1) as f64);
+                let w = score * (cnt as f64 / full_size[g].max(1) as f64);
                 if w > best + 1e-12 { best = w; win = ci; }
             }
             let mut fallback = 0usize;
-            for i in 0..n {
-                if samples[i].group != g || !samples[i].interior { continue; }
+            for i in 0..full_n {
+                if all_samples[i].group != g || !all_samples[i].interior { continue; }
                 if masks_full.iter().any(|m| m[i] > 0) && masks_full[win][i] == 0 { fallback += 1; }
             }
-            let single_ok = single as f64 >= 0.95 * size[g] as f64;
-            if single_ok && fallback == 0 { prot_ok += 1; } else {
-                prot_reasons.push(format!("group{} size {} single {:.3} fallback {}",
-                    g, size[g], single as f64 / size[g].max(1) as f64, fallback));
+            if single as f64 >= 0.95 * full_size[g] as f64 && fallback == 0 { prot_ok += 1; } else {
+                prot_reasons.push(format!("group{} single {:.3} fallback {}",
+                    g, single as f64 / full_size[g].max(1) as f64, fallback));
             }
         }
         stats.protected = protected.len();
@@ -854,18 +1039,17 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32) -> Opti
         let mut reasons: Vec<String> = Vec::new();
         if stats.seen < baseline.seen { reasons.push(format!("seen {} < baseline {}", stats.seen, baseline.seen)); }
         if stats.good < baseline.good { reasons.push(format!("good {} < baseline {}", stats.good, baseline.good)); }
+        if gok < gt {
+            let show: Vec<String> = g_reasons.iter().take(4).cloned().collect();
+            reasons.push(format!("group floors {}/{}: {}", gok, gt, show.join("; ")));
+        }
         if prot_ok < protected.len() {
             reasons.push(format!("protected {}/{}: {}", prot_ok, protected.len(), prot_reasons.join("; ")));
         }
         let feasible = reasons.is_empty();
         let plan = Plan {
-            template: tmpl.name,
-            sheet_w: tmpl.w,
-            sheet_h: tmpl.h,
-            sheet_px: tmpl.px,
-            views: views_pl.clone(),
-            objective: f,
-            stats: stats.clone(),
+            template: tmpl.name, sheet_w: tmpl.w, sheet_h: tmpl.h, sheet_px: tmpl.px,
+            views: views_pl, objective: f, stats: stats.clone(),
         };
         tried.push(TemplateReport {
             name: tmpl.name, sheet_w: tmpl.w, sheet_h: tmpl.h, px: tmpl.px,
@@ -874,25 +1058,24 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32) -> Opti
             stats: stats.clone(),
         });
         if feasible {
-            best_plan = Some(plan);
-            break;
-        }
-        // keep best-F fallback if nothing feasible
-        if best_plan.as_ref().map_or(true, |p| p.objective < f) {
-            best_plan = Some(plan);
+            if best_feasible.as_ref().map_or(true, |p| f > p.objective + 1e-12) {
+                best_feasible = Some(plan);
+            }
+        } else if best_fallback.as_ref().map_or(true, |p| f > p.objective + 1e-12) {
+            best_fallback = Some(plan);
         }
     }
-    let plan = best_plan.unwrap_or_else(|| {
-        // degenerate: no template produced anything (empty mesh) -> 4 golden at 4x1
+    let plan = best_feasible.or(best_fallback).unwrap_or_else(|| {
         let tmpl = &catalog()[0];
-        let views_pl: Vec<PlanView> = golden.iter().zip(tmpl.slots.iter()).map(|(&d, s)| PlanView {
+        let views_pl: Vec<PlanView> = golden.iter().take(tmpl.slots.len()).zip(tmpl.slots.iter()).map(|(&d, s)| PlanView {
             cam: cache.dirs[d].cam, rect: s.rect, az: cache.dirs[d].az, el: cache.dirs[d].el,
             dir_id: d, golden: true,
         }).collect();
         Plan { template: tmpl.name, sheet_w: tmpl.w, sheet_h: tmpl.h, sheet_px: tmpl.px,
                views: views_pl, objective: 0.0, stats: baseline.clone() }
     });
-    Optimization { plan, baseline, tried, candidates: cache.dirs.len(), samples: samples.len(), groups: ngroups }
+    Optimization { plan, baseline, tried, candidates: cache.dirs.len(),
+                   samples: all_samples.len(), groups: ngroups }
 }
 
 #[cfg(test)]
@@ -900,23 +1083,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_partitions_are_exact_and_within_budget() {
+    fn catalog_partitions_are_exact_and_fill_the_budget() {
         let cat = catalog();
-        assert!(cat.len() >= 6);
+        assert!(cat.len() >= 5);
         for t in &cat {
             assert!(valid_partition(t), "{} is not an exact partition", t.name);
-            assert!(t.w <= BUDGET_W && t.h <= BUDGET_H);
+            assert_eq!((t.w, t.h), (BUDGET_W, BUDGET_H));
             let px: usize = t.slots.iter().map(|s| s.rect.w * s.rect.h).sum();
             assert_eq!(px, t.px);
-            assert!(px <= BUDGET_PX);
+            assert_eq!(px, BUDGET_PX, "{} must fill 2048x2048", t.name);
         }
         let names: Vec<&str> = cat.iter().map(|t| t.name).collect();
-        assert!(names.contains(&"3x2-512"));
-        assert!(names.contains(&"hero1024+4x512"));
-        // cost sorted
-        for w in cat.windows(2) {
-            assert!((w[0].px, w[0].slots.len()) <= (w[1].px, w[1].slots.len()));
-        }
+        assert!(names.contains(&"4x4-512"));
+        assert!(names.contains(&"2x2-1024"));
+        assert!(names.contains(&"hero1024-corner+12x512"));
+        assert!(names.contains(&"hero1024-center+12x512"));
+        assert!(names.contains(&"2x1024+8x512"));
     }
 
     #[test]
@@ -955,11 +1137,20 @@ mod tests {
         let bbox = fit::robust_bbox(&meshes);
         let opt = optimize(&meshes, &bbox, 512, 1.2);
         let plan = &opt.plan;
-        assert!(plan.sheet_w <= 2048 && plan.sheet_h <= 2048);
+        assert_eq!((plan.sheet_w, plan.sheet_h, plan.sheet_px), (2048, 2048, BUDGET_PX),
+                   "full 2048x2048 budget must be used");
         assert!(opt.tried.iter().any(|t| t.feasible), "no feasible plan: {:?}", opt.tried);
         // must not lose previously observed/good samples
         assert!(plan.stats.seen >= opt.baseline.seen);
         assert!(plan.stats.good >= opt.baseline.good);
+        // every visible group reaches its achievable coverage floor
+        assert!(plan.stats.group_targets > 0);
+        assert_eq!(plan.stats.group_targets_ok, plan.stats.group_targets,
+                   "group floors not met: {:?}", opt.tried);
+        assert!(opt.baseline.group_targets_ok < opt.baseline.group_targets,
+                "group floors should be active on the golden-4 baseline");
+        // the protected backrest is owned with zero interior fallback
+        assert_eq!(plan.stats.protected_ok, plan.stats.protected);
         // there is a face-on front camera near AZ 90 for the backrest
         let front = plan.views.iter().any(|v| {
             let n = [0.0f32, 0.16, 0.99];

@@ -324,30 +324,37 @@ single-sheet `bake` path is unchanged and byte-identical on the container regres
 
 ## Group-aware view planning (`run`, th-e48 Chair Line)
 
-`run` does not append heuristic cameras to a fixed rig. It solves a small view-plan
-optimization (`src/viewcov.rs`) over a rectangular layout catalog and sampled camera
-directions:
+`run` solves a small view-plan optimization (`src/viewcov.rs`) over full-budget
+2048x2048 rect layouts and sampled camera directions:
 
 - **Samples.** One canonical sample per occupied atlas pixel, stably owned (interior-first,
   deterministic under shuffled triangle order), with world surface area per texel as its
-  weight. Groups are the baker's coplanar triangle patches (canonically relabelled).
+  weight. Groups are the baker's coplanar triangle patches (canonically relabelled). The
+  optimization table uses every second sample (~100k) for speed; final verification and
+  reporting use the full table.
 - **Option score.** For a direction and tile size `W`: `q = visible * positive_cos *
   min(1, area_per_texel * cos * (W/scale)^2)`; group `H` = area-weighted fraction seen at
-  `cos >= 0.5`, `A = mean(q over the group, zeros included) * H` (so two half-views cannot
+  `cos >= 0.5`, `A = mean(q over the group, zeros included) * H` (two half-views cannot
   claim a coherent single-owner group).
-- **Objective.** `F(S) = 0.4 * sum_t w[t] max_S q[t,o] + 0.6 * sum_g W[g] max_S A[g,o]`,
-  plus a small retention weight for the four golden directions. Greedy submodular fill from
-  empty and golden-seeded starts, then a bounded local-swap pass; deterministic tie-breaks.
-- **Catalog.** Rect-packed sheets within 2048x2048: `4x1-512`, `2x2-512`, `hero1024+2x512`,
-  `3x2-512` (3 columns, six.json shape), `2x3-512`, `hero1024+4x512`, `4x2-512`, `2x2-768`,
-  `3x3-512`, `2x2-1024`, `4x4-512`, tried by pixels then camera count. Tiles may differ in
-  size; `cams.json` carries a per-view `rect: [x,y,w,h]` and `views`/`bake`/`postflight`
-  read rects instead of assuming a uniform grid (old manifests without rects keep the
-  legacy uniform grid).
-- **Verification at actual tile resolution.** The shortlisted plan is rerasterised at its
-  real tile sizes and the coherent-bake winner simulated per group. Feasible means: no loss
-  of previously seen/good samples vs golden-4; every significant seam-risk face (>=90%
-  visible, baseline single-camera good coverage 90-95%, >=1% of samples) reaches >=95%
-  single-camera good coverage with zero **interior** owner fallback. The first feasible
-  layout in cost order wins; `run.json.view_plan` records the template, per-view rects,
-  certainty distribution, baseline/plan stats, and why each smaller layout was rejected.
+- **Per-group coverage floors.** Every group that is meaningfully visible from anywhere
+  (`max_dir H >= 0.10`) must reach `target = min(0.95, 0.90 * achievable_H)` in
+  single-camera good coverage; a strong penalty (`GROUP_PENALTY = 20`) on the shortfall
+  makes the solver cover every visible face (inner armrests, base top, seat bottom), not
+  just the protected backrest. Poorly covered groups (`achievable_H < 0.70`) get a
+  25-direction offset search (±20°/±40° az/el) around their normal, and the best view is
+  added to the candidate set.
+- **Objective.** `F(S) = 0.4 * sum_t w[t] max_S q[t,o] + 0.6 * sum_g W[g] max_S A[g,o]
+  + golden retention - group-floor penalty`. Greedy submodular fill from empty and
+  golden-seeded starts, then a bounded local-swap pass; deterministic tie-breaks.
+- **Full-budget catalog.** Templates fill exactly 2048x2048 (4,194,304 px); there is no
+  smaller-budget preference: `4x4-512` (16 views), `2x2-1024`, `1x1-2048`,
+  `hero1024-corner+12x512`, `hero1024-center+12x512`, `2x1024+8x512`. Every template is
+  evaluated and the highest-objective feasible plan wins. `cams.json` carries per-view
+  `rect: [x,y,w,h]`; `views`/`bake`/`postflight` read rects (legacy manifests without
+  rects keep the uniform grid).
+- **Verification.** Rerasterise every slot at its real tile size, simulate coherent
+  winners and interior owner fallback, and require: no loss of baseline seen/good; all
+  group coverage floors met; every significant seam-risk face (>=90% visible, baseline
+  single-camera good 90–95%, >=1% samples) reaches >=95% single good with zero interior
+  owner fallback. `run.json.view_plan` records template, views/rects, certainty
+  distribution, baseline/plan stats, group-floor counts, and every layout's verdict.

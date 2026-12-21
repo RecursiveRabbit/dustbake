@@ -99,7 +99,9 @@ pub fn run(glb: &Path, plan_path: &Path, out: &Path) -> Result<()> {
             let pad = v.pad.or(p.pad).unwrap_or(1.08);
             let scale = v.scale.unwrap_or(size * pad);
             let cam = views::camera(v.az, v.el, centre, size * 4.0, scale);
-            planes.push(views::render(&meshes, &cam, p.tile).normalised());
+            let d = views::render(&meshes, &cam, p.tile);
+            let (zlo, zhi) = views::z_range(&meshes, &cam);
+            planes.push(d.normalised_range(zlo, zhi));
             outs.push(ViewOut {
                 id: v.id.clone().unwrap_or_else(|| format!("{}-{}", p.name, i)),
                 az: v.az,

@@ -150,12 +150,22 @@ pub struct BakeReport {
     pub fallback: Vec<u8>,
 }
 
+/// Pixel rectangle of one panel inside the sheet (th-e48 variable-tile sheets).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
 pub struct Sheet {
     pub rgb: Vec<u8>,
     pub w: usize,
     pub h: usize,
-    pub cols: usize,
-    pub rows: usize,
+    /// Pixel rect of each panel in the sheet; panels must not overlap. A uniform
+    /// legacy grid is expressed as equal rects, so one code path serves both.
+    pub rects: Vec<Rect>,
     /// 1 = usable sample; from `auto_mask` (flood fill from panel borders, eroded).
     /// `None` falls back to the chromatic key test.
     pub mask: Option<Vec<u8>>,
@@ -186,6 +196,17 @@ pub struct Bake {
     pub depth_tol: f32,
 }
 
+/// Minimum positive facing cosine for a camera to vote on a texel. Exactly
+/// edge-on faces (cos == 0) project to a line; accepting them let AZ90 EL+7 own
+/// the armrest inner faces in the 16-view chair bake (th-e48: camera 10 at
+/// cos 0 projected the whole +x face onto one pixel column and won the
+/// coherent group on the 0.05 weight floor).
+pub const MIN_FACE_COS: f32 = 1e-3;
+
+fn faces_camera(n: [f32; 3], fwd: [f32; 3]) -> bool {
+    -(n[0] * fwd[0] + n[1] * fwd[1] + n[2] * fwd[2]) > MIN_FACE_COS
+}
+
 fn median(mut v: Vec<[f32; 3]>) -> Option<[f32; 3]> {
     if v.is_empty() { return None; }
     let n = v.len();
@@ -204,7 +225,7 @@ impl Bake {
     pub fn run_report(&self, texels: &[Texel]) -> BakeReport {
         let norm = std::env::var("DUSTBAKE_NORM").ok().as_deref() == Some("1");
         let normed: Vec<Vec<u8>> = if norm {
-            self.sheets.iter().map(|s| normalise_panels(&s.rgb, s.w, s.h, s.cols, s.rows, s.key, s.key_tol)).collect()
+            self.sheets.iter().map(|s| normalise_panels(&s.rgb, s.w, s.h, &s.rects, s.key, s.key_tol)).collect()
         } else { Vec::new() };
         let mut direct = vec![0u8; self.atlas * self.atlas];
         let mut counts = vec![0u32; self.atlas * self.atlas];
@@ -262,9 +283,10 @@ impl Bake {
                     }
                     let cam = &vr.cam;
                     let sh = &self.sheets[vr.sheet];
-                    let cell_w = sh.w / sh.cols;
-                    let cell_h = sh.h / sh.rows;
-                    if !noback && t.n[0] * cam.fwd[0] + t.n[1] * cam.fwd[1] + t.n[2] * cam.fwd[2] > 0.0 { continue; }
+                    let rect = sh.rects.get(vr.panel).copied().unwrap_or(Rect { x: 0, y: 0, w: sh.w, h: sh.h });
+                    let cell_w = rect.w;
+                    let cell_h = rect.h;
+                    if !noback && !faces_camera(t.n, cam.fwd) { continue; }
                     let (x, y, z) = cam.project(t.p);
                     let (ud, vd) = cam.uv(x, y);
                     let mut u = ud; let mut v = vd;
@@ -286,8 +308,8 @@ impl Bake {
                     let ux = (ux0 * cell_w as f32).max(0.0).min(cell_w as f32 - 1.0) as usize;
                     let vy = if flipv { v } else { 1.0 - v };
                     let uy = (vy * cell_h as f32).max(0.0).min(cell_h as f32 - 1.0) as usize;
-                    let sx = (vr.panel % sh.cols) * cell_w + ux;
-                    let sy = (vr.panel / sh.cols) * cell_h + uy;
+                    let sx = rect.x + ux;
+                    let sy = rect.y + uy;
                     if let Some(m) = &sh.mask {
                         if !nomask && m[sy * sh.w + sx] == 0 { continue; }
                     }
@@ -328,13 +350,14 @@ impl Bake {
                 let cam = &vr.cam;
                 let sh = &self.sheets[vr.sheet];
                 let rgb: &[u8] = if norm { &normed[vr.sheet] } else { &sh.rgb };
-                let cell_w = sh.w / sh.cols;
-                let cell_h = sh.h / sh.rows;
+                let rect = sh.rects.get(vr.panel).copied().unwrap_or(Rect { x: 0, y: 0, w: sh.w, h: sh.h });
+                let cell_w = rect.w;
+                let cell_h = rect.h;
                 n_att += 1;
                 if let Some(g) = &gate {
                     if g[i][t.y as usize * a + t.x as usize] == 0 { r_unc += 1; continue; }
                 }
-                if !noback && t.n[0] * cam.fwd[0] + t.n[1] * cam.fwd[1] + t.n[2] * cam.fwd[2] > 0.0 {
+                if !noback && !faces_camera(t.n, cam.fwd) {
                     r_back += 1; continue;
                 }
                 let (x, y, z) = cam.project(t.p);
@@ -370,8 +393,8 @@ impl Bake {
                 let ux = ((ux0 * cell_w as f32) + jx).max(0.0).min(cell_w as f32 - 1.0) as usize;
                 let vy = if flipv { v } else { 1.0 - v };
                 let uy = (((vy * cell_h as f32) + jy).max(0.0).min(cell_h as f32 - 1.0)) as usize;
-                let sx = (vr.panel % sh.cols) * cell_w + ux;
-                let sy = (vr.panel / sh.cols) * cell_h + uy;
+                let sx = rect.x + ux;
+                let sy = rect.y + uy;
                 if let Some(m) = &sh.mask {
                     if !nomask && m[sy * sh.w + sx] == 0 { r_auto += 1; continue; }
                 }
@@ -554,14 +577,15 @@ impl Bake {
 /// is eroded. 1 = usable sample. This is deliberately a *connected* test: a green
 /// ship on a green field keeps its own paint, because paint is not reachable from
 /// the border without crossing a non-green edge.
-pub fn auto_mask(sheet: &[u8], w: usize, h: usize, cols: usize, rows: usize, tol: f32, erode: usize) -> Vec<u8> {
+pub fn auto_mask(sheet: &[u8], w: usize, h: usize, rects: &[Rect], tol: f32, erode: usize) -> Vec<u8> {
     use std::collections::HashMap;
-    let (cw, ch) = (w / cols, h / rows);
     let mut bg = vec![0u8; w * h];
     let mut seen = vec![0u8; w * h];
-    for r in 0..rows {
-        for c in 0..cols {
-            let (x0, y0) = (c * cw, r * ch);
+    for rect in rects {
+        {
+            let (x0, y0) = (rect.x, rect.y);
+            let (cw, ch) = (rect.w.min(w.saturating_sub(x0)), rect.h.min(h.saturating_sub(y0)));
+            if cw == 0 || ch == 0 { continue; }
             let mut bins: HashMap<(u8, u8, u8), usize> = HashMap::new();
             let mut border: Vec<(usize, usize)> = Vec::new();
             for d in 0..3 {
@@ -633,10 +657,9 @@ pub fn auto_mask(sheet: &[u8], w: usize, h: usize, cols: usize, rows: usize, tol
 /// normalised inside the panel. Labels are excluded from the generated bbox by
 /// skipping the top eighth of the cell (the label strip).
 pub fn registration(d: &Depth, sheet: &[u8], sh_w: usize, sh_h: usize,
-                    cols: usize, rows: usize, panel: usize, mask: &[u8],
-                    label_frac: f32) -> [f32; 8] {
-    let cell_w = sh_w / cols;
-    let cell_h = sh_h / rows;
+                    rect: Rect, mask: &[u8], label_frac: f32) -> [f32; 8] {
+    let cell_w = rect.w.min(sh_w.saturating_sub(rect.x));
+    let cell_h = rect.h.min(sh_h.saturating_sub(rect.y));
     let (mut dx0, mut dx1, mut dy0, mut dy1) = (1f32, 0f32, 1f32, 0f32);
     for py in 0..d.h { for px in 0..d.w {
         if d.mask[py * d.w + px] == 1 {
@@ -647,8 +670,8 @@ pub fn registration(d: &Depth, sheet: &[u8], sh_w: usize, sh_h: usize,
     let (mut gx0, mut gx1, mut gy0, mut gy1) = (1f32, 0f32, 1f32, 0f32);
     let y_start = (cell_h as f32 * label_frac.clamp(0.0, 0.5)) as usize;
     for y in y_start..cell_h { for x in 0..cell_w {
-        let sx = (panel % cols) * cell_w + x;
-        let sy = (panel / cols) * cell_h + y;
+        let sx = rect.x + x;
+        let sy = rect.y + y;
         if mask[sy * sh_w + sx] == 1 {
             let u = x as f32 / cell_w as f32; let v = 1.0 - y as f32 / cell_h as f32;
             gx0 = gx0.min(u); gx1 = gx1.max(u); gy0 = gy0.min(v); gy1 = gy1.max(v);
@@ -662,23 +685,24 @@ pub fn registration(d: &Depth, sheet: &[u8], sh_w: usize, sh_h: usize,
 /// select pixels by chromatic distance from `key`, take the mean over all three
 /// channels, average the panel means unweighted, scale each panel to the target,
 /// clip. The mask is computed before scaling and never recomputed.
-pub fn normalise_panels(sheet: &[u8], w: usize, h: usize, cols: usize, rows: usize,
+pub fn normalise_panels(sheet: &[u8], w: usize, h: usize, rects: &[Rect],
                         key: [f32; 3], tol: f32) -> Vec<u8> {
-    let (cw, ch) = (w / cols, h / rows);
     let mut out = sheet.to_vec();
-    let mut means = vec![0f64; cols * rows];
-    for r in 0..rows {
-        for c in 0..cols {
+    let mut means = vec![0f64; rects.len()];
+    for (pi, rect) in rects.iter().enumerate() {
+        {
+            let cw = rect.w.min(w.saturating_sub(rect.x));
+            let ch = rect.h.min(h.saturating_sub(rect.y));
             let (mut sum, mut n) = (0f64, 0f64);
-            for y in r * ch..(r + 1) * ch {
-                for x in c * cw..(c + 1) * cw {
+            for y in rect.y..rect.y + ch {
+                for x in rect.x..rect.x + cw {
                     let o = (y * w + x) * 3;
                     let p = [sheet[o] as f32 / 255.0, sheet[o + 1] as f32 / 255.0, sheet[o + 2] as f32 / 255.0];
                     let d = ((p[0] - key[0]).powi(2) + (p[1] - key[1]).powi(2) + (p[2] - key[2]).powi(2)).sqrt();
                     if d > tol { sum += (p[0] + p[1] + p[2]) as f64 / 3.0; n += 1.0; }
                 }
             }
-            means[r * cols + c] = if n > 0.0 { sum / n } else { 0.0 };
+            means[pi] = if n > 0.0 { sum / n } else { 0.0 };
         }
     }
     let valid: Vec<f64> = means.iter().copied().filter(|m| *m > 0.0).collect();
@@ -686,13 +710,15 @@ pub fn normalise_panels(sheet: &[u8], w: usize, h: usize, cols: usize, rows: usi
     let target = valid.iter().sum::<f64>() / valid.len() as f64;
     eprintln!("norm: panel means {:?}", means.iter().map(|m| (m * 1000.0).round() / 1000.0).collect::<Vec<f64>>());
     eprintln!("norm: target {:.4} gains {:?}", target, means.iter().map(|m| if *m > 0.0 { ((target / m) * 1000.0).round() / 1000.0 } else { 0.0 }).collect::<Vec<f64>>());
-    for r in 0..rows {
-        for c in 0..cols {
-            let m = means[r * cols + c];
+    for (pi, rect) in rects.iter().enumerate() {
+        {
+            let cw = rect.w.min(w.saturating_sub(rect.x));
+            let ch = rect.h.min(h.saturating_sub(rect.y));
+            let m = means[pi];
             if m <= 0.0 { continue; }
             let gain = (target / m) as f32;
-            for y in r * ch..(r + 1) * ch {
-                for x in c * cw..(c + 1) * cw {
+            for y in rect.y..rect.y + ch {
+                for x in rect.x..rect.x + cw {
                     let o = (y * w + x) * 3;
                     for k in 0..3 {
                         out[o + k] = ((sheet[o + k] as f32 / 255.0 * gain).clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -708,6 +734,43 @@ pub fn normalise_panels(sheet: &[u8], w: usize, h: usize, cols: usize, rows: usi
 mod tests {
     use super::*;
     use crate::geom::Mesh;
+
+    #[test]
+    fn auto_mask_reads_panel_rects_for_variable_tiles() {
+        // 1536x1024: a 1024 hero on the left + two 512 panels stacked on the right.
+        // A uniform grid would slice the hero at 384 px and leak background/foreground.
+        let (w, h) = (1536usize, 1024usize);
+        let mut sheet = vec![0u8; w * h * 3];
+        for px in sheet.chunks_mut(3) { px[0] = 7; px[1] = 9; px[2] = 12; }
+        let rects = vec![
+            Rect { x: 0, y: 0, w: 1024, h: 1024 },
+            Rect { x: 1024, y: 0, w: 512, h: 512 },
+            Rect { x: 1024, y: 512, w: 512, h: 512 },
+        ];
+        for y in 100..900 { for x in 100..900 {
+            let o = (y * w + x) * 3; sheet[o] = 120; sheet[o + 1] = 120; sheet[o + 2] = 120;
+        }}
+        for y in 562..812 { for x in 1074..1324 {
+            let o = (y * w + x) * 3; sheet[o] = 120; sheet[o + 1] = 120; sheet[o + 2] = 120;
+        }}
+        let mask = auto_mask(&sheet, w, h, &rects, 0.12, 0);
+        let inside = |x: usize, y: usize| mask[y * w + x] == 1;
+        assert!(inside(500, 500), "hero object must be foreground");
+        assert!(!inside(1000, 500), "hero background must stay background");
+        assert!(inside(1150, 700), "right-bottom object must be foreground");
+        assert!(!inside(1150, 100), "right-top background must stay background");
+        assert!(!inside(1013, 50), "no leak across the hero rect edge");
+    }
+
+    #[test]
+    fn edge_on_faces_are_not_accepted_by_a_camera() {
+        // armrest inner face normal +x; camera 10 (AZ 90 EL +7) is edge-on (cos 0)
+        let n = [1.0f32, 0.0, 0.0];
+        assert!(!faces_camera(n, [-0.0, -0.124034, -0.992278]), "exact zero must be rejected");
+        assert!(faces_camera(n, [-0.087156, -0.996195, 0.0]), "grazing top-down cos .087 still valid");
+        assert!(faces_camera(n, [-1.0, 0.0, 0.0]));
+        assert!(!faces_camera(n, [1.0, 0.0, 0.0]), "back-facing");
+    }
 
     #[test]
     fn coplanar_triangles_share_a_group_and_bent_ones_do_not() {

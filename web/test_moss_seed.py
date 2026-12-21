@@ -63,6 +63,53 @@ class MossSeedTest(unittest.TestCase):
         g_prompt = m.graph("depth.png", prompt="PREFIX + a chair")
         self.assertEqual(g_prompt["6"]["inputs"]["prompt"], "PREFIX + a chair")
 
+    def test_camera_label_matches_views_rs_format(self):
+        m = load_moss_one()
+        self.assertEqual(m.camera_label([-0.790235, -0.612804, 0.0]), "AZ 0 EL +38")
+        self.assertEqual(m.camera_label([-0.085717, 0.195266, 0.976997]), "AZ 275 EL -11")
+        self.assertEqual(m.camera_label([0.0, -0.996195, 0.0]), "TOP-DOWN")
+
+    def test_build_camera_boxes_from_cams_manifest(self):
+        m = load_moss_one()
+        cams = [
+            {"rect": [0, 0, 512, 512], "fwd": [-0.790235, -0.612804, 0.0]},
+            {"rect": [512, 0, 512, 512], "fwd": [-0.085717, 0.195266, 0.976997]},
+        ]
+        boxes = m.build_camera_boxes(cams, 1024, 512)
+        self.assertEqual(len(boxes), 2)
+        self.assertEqual(boxes[0]["x"], 0); self.assertEqual(boxes[1]["x"], 512)
+        self.assertEqual(boxes[0]["metadata"]["desc"], "AZ 0 EL +38")
+        self.assertEqual(boxes[1]["metadata"]["desc"], "AZ 275 EL -11")
+        self.assertEqual(boxes[0]["metadata"]["type"], "obj")
+        self.assertIsNone(m.build_camera_boxes([{"rect": [0, 0, 512, 512]}], 1024, 512))
+        self.assertIsNone(m.build_camera_boxes(cams, 512, 512))
+
+    def test_load_extra_boxes_validates_and_builds_metadata(self):
+        m = load_moss_one()
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "boxes.json")
+            open(p, "w").write('[{"x":150,"y":180,"width":215,"height":193,"desc":"engine"}, {"x":0,"y":0,"width":9000,"height":10,"desc":"bad"}]')
+            boxes = m.load_extra_boxes(p, 512, 512)
+        self.assertEqual(len(boxes), 1)
+        self.assertEqual(boxes[0]["metadata"]["desc"], "engine")
+        self.assertEqual(boxes[0]["metadata"]["type"], "obj")
+
+    def test_graph_bbox_wires_layout_prompt_and_depth_image(self):
+        m = load_moss_one()
+        from moss_depth import graph_bbox
+        boxes = [{"x": 0, "y": 0, "width": 512, "height": 512,
+                  "metadata": {"type": "obj", "text": "", "desc": "AZ 0 EL +38", "palette": []}}]
+        g = graph_bbox("depth.png", boxes, 512, 512, "Materials Available:\n...Asset Description: chair", seed=7)
+        self.assertEqual(g["16"]["class_type"], "SaveImage")
+        self.assertEqual(g["36"]["class_type"], "MOSSImageLayoutPrompt")
+        self.assertEqual(g["8"]["inputs"]["prompt"], ["36", 0])
+        self.assertEqual(g["8"]["inputs"]["images.image_0"], ["1", 0])
+        self.assertEqual(g["34"]["inputs"]["editor_state"], "[]")
+        self.assertIn("AZ 0 EL +38", g["34"]["inputs"]["bboxes"])
+        self.assertEqual(g["17"]["inputs"]["sampler_name"], "er_sde")
+        self.assertEqual(g["17"]["inputs"]["cfg"], 5.1)
+
     def test_bare_object_description_gets_concrete_material_defaults(self):
         m = load_moss_one()
         chair, added = m.expand_object_description("a worn office chair")

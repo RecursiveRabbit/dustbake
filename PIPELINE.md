@@ -26,8 +26,19 @@ These were each discovered by breaking them. A change that violates one is a bug
 3. **Cameras travel with the sheet.** `views` writes `cams.json` (position, right, up,
    forward, ortho scale per panel); `bake` consumes it. Angles and framing are never
    re-derived from command-line arguments on the other side.
-4. **Labels are generated from the camera list**, not a parallel default. A sheet whose
-   labels disagree with its cameras is worse than an unlabelled one.
+4. **Camera labels are generated from the camera list**, not a parallel default. The
+   `run` sheet itself is rendered unlabeled; the camera AZ/EL labels travel as the
+   caption of one `CreateBoundingBoxes` box per panel in the MOSS layout prompt
+   (`MOSSImageLayoutPrompt`), computed from `cams.json` (`moss_one.build_camera_boxes`).
+   A preview with labels is still one `views --labels` away; a MOSS sheet whose text
+   disagrees with the cameras is worse than one without baked-in text.
+4b. **Depth is normalised over the camera's full-mesh span, not the visible pixels.**
+   Background is 0.0; normalising each view by its visible min/max maps the view's
+   farthest *visible* surface to 0 too, indistinguishable from background. In the
+   side-on chair views the recessed pedestal is the farthest visible surface, so the
+   stand vanished from the depth sheet. `views::z_range` uses all mesh vertices; the
+   near end is 1.0 and background stays 0 (test `depth_range_keeps_far_visible_surfaces_off_background`).
+
 5. **Background is decided by a connected test**, not a colour threshold: dominant
    border colour per panel, flood-filled inward, eroded 2 px. A green object on a green
    field keeps its paint because paint is not reachable from the border.
@@ -312,6 +323,25 @@ occlusion is removed. Correspondence mathematics was sound; the predicate was no
   different projection path.
 
 
+## MOSS camera-box layout prompt (`moss_one.py` / `moss_depth.graph_bbox`, th-e48)
+
+When `run` passes `MOSS_CAMS=cams.json`, `moss_one.py` uses Astra's combined depth +
+bounding-box workflow instead of the legacy labelled-sheet graph:
+
+- `CreateBoundingBoxes`: one box per panel from `cams.json` rects; the whole image
+  description stays the base text of `MOSSImageLayoutPrompt`; each box caption is only
+  the camera location label (`AZ <az> EL <el>`, same text `camera_label` prints).
+- `MOSSImageLayoutPrompt` (elements + width/height) produces the layout prompt wired
+  into the positive `TextEncodeMOSSImageEdit.prompt`; the unlabeled depth sheet still
+  feeds its `images.image_0` input (and the negative encode).
+- Models in this graph: `moss_image_base_int8_convrot.safetensors` + depth-control
+  LoRA `moss_image_sft_depth_control_lora.safetensors`, Qwen3.5 CLIP, flux2 VAE;
+  KSampler `er_sde` / `simple`, 25 steps, cfg 5.1, negative empty (reference default).
+- The depth sheet is rendered without `--labels` (Qwen does not see garbled label
+  text); `moss.prompt.json` records the generator pointers including `boxes` and
+  `layout_prompt: true`. Without `MOSS_CAMS` / valid rects, `moss_one.py` falls back to
+  the legacy `moss_depth.graph` (SFT + `moss_depth_control_thedeoxen`, 30 steps cfg 4).
+
 ## Generator backend (2026-12-11)
 
 MOSS is still the generator of record; Qwen-Image 2.1 + `alibaba-pai/Qwen-Image-2.1-Fun-Controlnet-Union`
@@ -321,3 +351,40 @@ controls and the layered plan runner live in `generators/`; the model install is
 `dustbake bake-groups` votes across every view in every pass, so a 1 MP hero, a
 0.5 MP three-quarter pass and a 0.25 MP fill pass can share one atlas. The legacy
 single-sheet `bake` path is unchanged and byte-identical on the container regression.
+
+## Group-aware view planning (`run`, th-e48 Chair Line)
+
+`run` solves a small view-plan optimization (`src/viewcov.rs`) over full-budget
+2048x2048 rect layouts and sampled camera directions:
+
+- **Samples.** One canonical sample per occupied atlas pixel, stably owned (interior-first,
+  deterministic under shuffled triangle order), with world surface area per texel as its
+  weight. Groups are the baker's coplanar triangle patches (canonically relabelled). The
+  optimization table uses every second sample (~100k) for speed; final verification and
+  reporting use the full table.
+- **Option score.** For a direction and tile size `W`: `q = visible * positive_cos *
+  min(1, area_per_texel * cos * (W/scale)^2)`; group `H` = area-weighted fraction seen at
+  `cos >= 0.5`, `A = mean(q over the group, zeros included) * H` (two half-views cannot
+  claim a coherent single-owner group).
+- **Per-group coverage floors.** Every group that is meaningfully visible from anywhere
+  (`max_dir H >= 0.10`) must reach `target = min(0.95, 0.90 * achievable_H)` in
+  single-camera good coverage; a strong penalty (`GROUP_PENALTY = 20`) on the shortfall
+  makes the solver cover every visible face (inner armrests, base top, seat bottom), not
+  just the protected backrest. Poorly covered groups (`achievable_H < 0.70`) get a
+  25-direction offset search (±20°/±40° az/el) around their normal, and the best view is
+  added to the candidate set.
+- **Objective.** `F(S) = 0.4 * sum_t w[t] max_S q[t,o] + 0.6 * sum_g W[g] max_S A[g,o]
+  + golden retention - group-floor penalty`. Greedy submodular fill from empty and
+  golden-seeded starts, then a bounded local-swap pass; deterministic tie-breaks.
+- **Full-budget catalog.** Templates fill exactly 2048x2048 (4,194,304 px); there is no
+  smaller-budget preference: `4x4-512` (16 views), `2x2-1024`, `1x1-2048`,
+  `hero1024-corner+12x512`, `hero1024-center+12x512`, `2x1024+8x512`. Every template is
+  evaluated and the highest-objective feasible plan wins. `cams.json` carries per-view
+  `rect: [x,y,w,h]`; `views`/`bake`/`postflight` read rects (legacy manifests without
+  rects keep the uniform grid).
+- **Verification.** Rerasterise every slot at its real tile size, simulate coherent
+  winners and interior owner fallback, and require: no loss of baseline seen/good; all
+  group coverage floors met; every significant seam-risk face (>=90% visible, baseline
+  single-camera good 90–95%, >=1% samples) reaches >=95% single good with zero interior
+  owner fallback. `run.json.view_plan` records template, views/rects, certainty
+  distribution, baseline/plan stats, group-floor counts, and every layout's verdict.

@@ -5,6 +5,7 @@ mod http;
 mod export;
 mod geom;
 mod views;
+mod viewcov;
 mod normals;
 mod plan;
 mod label;
@@ -49,6 +50,8 @@ enum Cmd {
         #[arg(long, default_value = "ring")] layout: String,
         #[arg(long, default_value_t = 35.0)] elev: f32,
         #[arg(long, default_value_t = true)] labels: bool,
+        /// Omit the AZ/EL text labels (they travel as layout-prompt boxes instead).
+        #[arg(long, default_value_t = false)] no_labels: bool,
     },
     /// Project a generated sheet back onto the UV atlas.
     Bake {
@@ -132,6 +135,10 @@ enum Cmd {
         #[arg(long, default_value_t = 1024)] atlas: usize,
         #[arg(long)] graph: Option<PathBuf>,
         #[arg(long, default_value = "http://127.0.0.1:8188")] comfy: String,
+        /// Pin an important camera angle as AZ/EL (repeatable); the solver fills the rest.
+        #[arg(long = "view")] views_forced: Vec<String>,
+        /// Extra layout box X,Y,W,H,LABEL (repeatable), e.g. 150,180,215,193,engine.
+        #[arg(long = "box")] extra_boxes: Vec<String>,
     },
 }
 
@@ -161,7 +168,7 @@ fn angle_list(n: usize, layout: &str, elev: f32) -> Vec<(f32, f32)> {
     }
 }
 
-fn cams(glb: &PathBuf, n: usize, layout: &str, elev: f32) -> Result<(Vec<views::Camera>, f32, usize)> {
+fn cams(glb: &PathBuf, n: usize, layout: &str, elev: f32) -> Result<(Vec<views::Camera>, f32, usize, Option<Vec<bake::Rect>>)> {
     let meshes = geom::load(glb)?;
     let (mn, mx) = geom::robust_bounds(&meshes);
     let size = (mx[0] - mn[0]).max(mx[1] - mn[1]).max(mx[2] - mn[2]);
@@ -169,7 +176,8 @@ fn cams(glb: &PathBuf, n: usize, layout: &str, elev: f32) -> Result<(Vec<views::
     if layout.ends_with(".json") && Path::new(layout).exists() {
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(layout)?)?;
         let cs = parse_cams(&v);
-        return Ok((cs, size, meshes.len()));
+        let rects = parse_rects(&v);
+        return Ok((cs, size, meshes.len(), rects));
     }
     let list = angle_list(n, layout, elev);
     let bbox = fit::Bbox { min: mn, max: mx };
@@ -182,7 +190,7 @@ fn cams(glb: &PathBuf, n: usize, layout: &str, elev: f32) -> Result<(Vec<views::
         .iter()
         .map(|(az, el)| fit::fit_camera(&meshes, *az, *el, &bbox, margin, 1.0).0)
         .collect();
-    Ok((cs, size, meshes.len()))
+    Ok((cs, size, meshes.len(), None))
 }
 
 fn parse_cams(v: &serde_json::Value) -> Vec<views::Camera> {
@@ -208,6 +216,38 @@ fn parse_cams(v: &serde_json::Value) -> Vec<views::Camera> {
             },
         }
     }).collect()
+}
+
+/// Per-panel pixel rects from a manifest (`"rect":[x,y,w,h]` on every entry).
+/// Returns None when the manifest has no rects: callers then use their legacy
+/// uniform grid, so old manifests keep their exact meaning.
+fn parse_rects(v: &serde_json::Value) -> Option<Vec<bake::Rect>> {
+    let arr = v.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for e in arr {
+        let c = e.get("cam").unwrap_or(e);
+        let r = c.get("rect")?.as_array()?;
+        if r.len() != 4 { return None; }
+        let n = |i: usize| r.get(i).and_then(|x| x.as_u64()).map(|x| x as usize);
+        out.push(bake::Rect { x: n(0)?, y: n(1)?, w: n(2)?, h: n(3)? });
+    }
+    Some(out)
+}
+
+fn cams_json_string(cs: &[views::Camera], rects: Option<&[bake::Rect]>) -> String {
+    let rows: Vec<String> = cs.iter().enumerate().map(|(i, c)| {
+        let rect = rects.and_then(|rs| rs.get(i)).map(|r| format!(",\"rect\":[{},{},{},{}]", r.x, r.y, r.w, r.h)).unwrap_or_default();
+        format!(
+            "{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6},\"aspect\":{:.4}{}}}",
+            c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2],
+            c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], c.scale, c.aspect, rect)
+    }).collect();
+    format!("[{}]", rows.join(","))
+}
+
+fn write_cams_json(path: &Path, cs: &[views::Camera], rects: Option<&[bake::Rect]>) -> Result<()> {
+    std::fs::write(path, cams_json_string(cs, rects))?;
+    Ok(())
 }
 
 fn save_gray(path: &PathBuf, px: &[u8], w: usize, h: usize) -> Result<()> {
@@ -363,19 +403,27 @@ fn main() -> Result<()> {
             println!("plan: {} cameras, {} faces unreachable: {:?}", cams.len(), unreachable,
                      cams.iter().map(|(a,e)| format!("{a:.0}/{e:+.0}")).collect::<Vec<_>>());
         }
-        Cmd::Views { glb, out, views: n, tile, cols, layout, elev, labels } => {
-            let (cs, size, parts) = cams(&glb, n, &layout, elev)?;
+        Cmd::Views { glb, out, views: n, tile, cols, layout, elev, labels, no_labels } => {
+            let labels = labels && !no_labels;
+            let (cs, size, parts, rects) = cams(&glb, n, &layout, elev)?;
             if let Ok(p) = std::env::var("DUSTBAKE_CAMS") {
-                let rows: Vec<String> = cs.iter().map(|c| format!(
-                    "{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6},\"aspect\":{:.4}}}",
-                    c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2],
-                    c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], c.scale, c.aspect)).collect();
-                let _ = std::fs::write(p, format!("[{}]", rows.join(",")));
+                let _ = std::fs::write(p, cams_json_string(&cs, rects.as_deref()));
             }
             let meshes = geom::load(&glb)?;
-            let mut planes = Vec::new();
-            for c in &cs {
-                planes.push(views::render(&meshes, c, tile).normalised());
+            // Variable-tile manifest: each panel has its own rect (and tile size).
+            // Legacy manifest/CLI: a uniform cols x rows grid of square `tile`s.
+            let uniform_rects: Option<Vec<bake::Rect>> = if rects.is_some() { None } else {
+                let rows = (cs.len() + cols - 1) / cols;
+                Some((0..cs.len()).map(|i| bake::Rect { x: (i % cols) * tile, y: (i / cols) * tile, w: tile, h: tile.min(tile) })
+                    .map(|r| { let _ = rows; r }).collect())
+            };
+            let mut planes: Vec<(bake::Rect, Vec<f32>)> = Vec::new();
+            for (i, c) in cs.iter().enumerate() {
+                let r = rects.as_ref().and_then(|rs| rs.get(i).copied())
+                    .unwrap_or_else(|| uniform_rects.as_ref().unwrap()[i]);
+                let d = views::render_rect(&meshes, c, r.w, r.h);
+                let (zlo, zhi) = views::z_range(&meshes, c);
+                planes.push((r, d.normalised_range(zlo, zhi)));
             }
             // Per-view evidence at each camera's declared aspect (issue #1): the
             // contact sheet stays a uniform grid for MOSS/bake, while the evidence
@@ -391,10 +439,15 @@ fn main() -> Result<()> {
                         1.0
                     } else { fit::aspect_policy(c.fwd, &bbox) };
                     let (ec, ef) = fit::refit_camera(&meshes, c, &bbox, margin, aspect);
-                    let ew = ((tile as f32 * aspect).round() as usize).max(1);
-                    let d = views::render_rect(&meshes, &ec, ew, tile);
-                    let bytes: Vec<u8> = d.normalised().into_iter().map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8).collect();
-                    save_gray(&edir.join(format!("depth_{:02}.png", i)), &bytes, ew, tile)?;
+                    let (ew, eh) = if let Some(rs) = &rects {
+                        (rs[i].w, rs[i].h)
+                    } else {
+                        (((tile as f32 * aspect).round() as usize).max(1), tile)
+                    };
+                    let d = views::render_rect(&meshes, &ec, ew, eh);
+                    let (zlo, zhi) = views::z_range(&meshes, &ec);
+                    let bytes: Vec<u8> = d.normalised_range(zlo, zhi).into_iter().map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8).collect();
+                    save_gray(&edir.join(format!("depth_{:02}.png", i)), &bytes, ew, eh)?;
                     ev_meta.push(serde_json::json!({
                         "index": i,
                         "pos": ec.pos, "right": ec.right, "up": ec.up, "fwd": ec.fwd,
@@ -412,16 +465,33 @@ fn main() -> Result<()> {
                 });
                 std::fs::write(edir.join("fit.json"), serde_json::to_string_pretty(&meta)?)?;
             }
-            let (mut px, w, h) = views::sheet(&planes, tile, cols);
+            let (mut px, w, h) = if let Some(rs) = &rects {
+                let w = rs.iter().map(|r| r.x + r.w).max().unwrap_or(1).max(1);
+                let h = rs.iter().map(|r| r.y + r.h).max().unwrap_or(1).max(1);
+                let mut px = vec![0u8; w * h];
+                for (r, plane) in rs.iter().zip(planes.iter()) {
+                    for y in 0..r.h {
+                        for x in 0..r.w {
+                            let v = plane.1[y * r.w + x];
+                            if r.x + x < w && r.y + y < h {
+                                px[(r.y + y) * w + r.x + x] = (v.clamp(0.0, 1.0) * 255.0) as u8;
+                            }
+                        }
+                    }
+                }
+                (px, w, h)
+            } else {
+                let pv: Vec<Vec<f32>> = planes.iter().map(|(_, p)| p.clone()).collect();
+                views::sheet(&pv, tile, cols)
+            };
             if labels {
-                let sc = (tile / 170).max(1);
-                // Label the cameras that were actually rendered. A cams.json manifest
-                // has no angle list of its own; angle_list() would silently fall back
-                // to golden here and caption unrelated cameras.
                 for (i, c) in cs.iter().enumerate() {
+                    let r = rects.as_ref().and_then(|rs| rs.get(i).copied())
+                        .unwrap_or_else(|| uniform_rects.as_ref().unwrap()[i]);
+                    let sc = (r.w.min(r.h) / 170).max(1);
                     let txt = views::camera_label(c.fwd);
-                    let x = (i % cols) * tile + 8 * sc;
-                    let y = (i / cols) * tile + 6 * sc;
+                    let x = r.x + 8 * sc;
+                    let y = r.y + 6 * sc;
                     label::draw_text(&mut px, w, h, x, y, sc, &txt);
                 }
             }
@@ -430,32 +500,39 @@ fn main() -> Result<()> {
         }
         Cmd::Bake { glb, sheet, out, views: n, atlas, cols, layout, elev, key, key_tol, vote, jitter, mottle, dither, style, region_best } => {
             let meshes = geom::load(&glb)?;
+            let mut manifest_rects: Option<Vec<bake::Rect>> = None;
             let cs: Vec<views::Camera> = match std::env::var("DUSTBAKE_MANIFEST") {
                 Ok(p) => {
                     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p)?)?;
+                    manifest_rects = parse_rects(&v);
                     parse_cams(&v)
                 }
                 Err(_) => cams(&glb, n, &layout, elev)?.0,
             };
             if let Ok(p) = std::env::var("DUSTBAKE_CAMS") {
-                let rows: Vec<String> = cs.iter().map(|c| format!(
-                    "{{\"pos\":[{:.5},{:.5},{:.5}],\"right\":[{:.5},{:.5},{:.5}],\"up\":[{:.5},{:.5},{:.5}],\"fwd\":[{:.5},{:.5},{:.5}],\"scale\":{:.5},\"aspect\":{:.4}}}",
-                    c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2],
-                    c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], c.scale, c.aspect)).collect();
-                let _ = std::fs::write(p, format!("[{}]", rows.join(",")));
+                let _ = std::fs::write(p, cams_json_string(&cs, manifest_rects.as_deref()));
             }
-            let depths: Vec<views::Depth> = cs.iter().map(|c| views::render(&meshes, c, 512)).collect();
             let img = image::open(&sheet)?.to_rgb8();
             let (sw, sh) = (img.width() as usize, img.height() as usize);
-            let rows = (cs.len() + cols - 1) / cols;
+            let rects: Vec<bake::Rect> = match manifest_rects {
+                Some(rs) if rs.len() == cs.len() => rs,
+                _ => {
+                    let rows = (cs.len() + cols - 1) / cols;
+                    let cw = sw / cols.max(1);
+                    let ch = sh / rows.max(1);
+                    (0..cs.len()).map(|i| bake::Rect { x: (i % cols) * cw, y: (i / cols) * ch, w: cw, h: ch }).collect()
+                }
+            };
+            let depths: Vec<views::Depth> = cs.iter().zip(rects.iter())
+                .map(|(c, r)| views::render_rect(&meshes, c, r.w, r.h)).collect();
             let kv: Vec<f32> = key.split(',').map(|s| s.trim().parse().unwrap_or(0.0)).collect();
-            let mask = bake::auto_mask(img.as_raw(), sw, sh, cols, rows, 0.12, 2);
+            let mask = bake::auto_mask(img.as_raw(), sw, sh, &rects, 0.12, 2);
             println!("auto-key: {:.1}% of the sheet is background (flood-filled, eroded 2px)",
                      100.0 * mask.iter().filter(|v| **v == 0).count() as f32 / mask.len() as f32);
             // registration: depth frame bbox -> generated frame bbox, per view
             let mut reg = Vec::new();
             for i in 0..cs.len() {
-                reg.push(bake::registration(&depths[i], img.as_raw(), sw, sh, cols, rows, i, &mask, 0.125));
+                reg.push(bake::registration(&depths[i], img.as_raw(), sw, sh, rects[i], &mask, 0.125));
                 if i == 0 && std::env::var("DUSTBAKE_DEBUG").is_ok() {
                     let r = reg[0];
                     eprintln!("reg[0]: depth u {:.3}..{:.3} v {:.3}..{:.3} | sheet u {:.3}..{:.3} v {:.3}..{:.3}",
@@ -475,7 +552,7 @@ fn main() -> Result<()> {
                 [v[0], v[1], v[2], v[3], v[4], v[5]]
             });
             let sheet_obj = bake::Sheet {
-                rgb: img.as_raw().to_vec(), w: sw, h: sh, cols, rows,
+                rgb: img.as_raw().to_vec(), w: sw, h: sh, rects: rects.clone(),
                 mask: Some(mask), key: [kv[0], kv[1], kv[2]],
                 key_tol: std::env::var("DUSTBAKE_KEY_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(key_tol),
             };
@@ -526,15 +603,22 @@ fn main() -> Result<()> {
                 if sw % cols != 0 || sh % rows != 0 {
                     anyhow::bail!("pass {name}: paint {sw}x{sh} does not divide into {cols}x{rows}");
                 }
-                let mask = bake::auto_mask(img.as_raw(), sw, sh, cols, rows, 0.12, 2);
-                let depths: Vec<views::Depth> = cams.iter().map(|c| views::render(&meshes, c, tile)).collect();
+                let _ = tile;
+                let cw = sw / cols;
+                let ch = sh / rows;
+                let rects: Vec<bake::Rect> = (0..cams.len())
+                    .map(|i| bake::Rect { x: (i % cols) * cw, y: (i / cols) * ch, w: cw, h: ch })
+                    .collect();
+                let mask = bake::auto_mask(img.as_raw(), sw, sh, &rects, 0.12, 2);
+                let depths: Vec<views::Depth> = cams.iter().zip(rects.iter())
+                    .map(|(c, r)| views::render_rect(&meshes, c, r.w, r.h)).collect();
                 let mut reg = Vec::new();
                 for i in 0..cams.len() {
-                    reg.push(bake::registration(&depths[i], img.as_raw(), sw, sh, cols, rows, i, &mask, 0.125));
+                    reg.push(bake::registration(&depths[i], img.as_raw(), sw, sh, rects[i], &mask, 0.125));
                 }
                 let si = sheets.len();
                 sheets.push(bake::Sheet {
-                    rgb: img.as_raw().to_vec(), w: sw, h: sh, cols, rows,
+                    rgb: img.as_raw().to_vec(), w: sw, h: sh, rects: rects.clone(),
                     mask: Some(mask), key: key3, key_tol: ktol,
                 });
                 for i in 0..cams.len() {
@@ -560,7 +644,7 @@ fn main() -> Result<()> {
             finish_atlas(atlas, report, tx.iter().count(), &out, jitter, mottle, dither, &style)?;
         }
         Cmd::Check { glb, atlas, sheet, out, views: n, cols, layout, elev, key, key_tol, tile } => {
-            let (cs, _size, _) = cams(&glb, n, &layout, elev)?;
+            let (cs, _size, _, _rects) = cams(&glb, n, &layout, elev)?;
             if let Ok(p) = std::env::var("DUSTBAKE_CAMS") {
                 let rows: Vec<String> = cs.iter().map(|c| format!(
                     "{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6},\"aspect\":{:.4}}}",
@@ -894,7 +978,7 @@ fn main() -> Result<()> {
             println!("selftest: {} texels for a 1-quad 256 atlas", tx.len());
             let b = bake::Bake {
                 region: None, vote: bake::Vote::Best, jitter: 0.0,
-                sheets: vec![bake::Sheet { rgb: sheet.clone(), w: a, h: a, cols: 1, rows: 1,
+                sheets: vec![bake::Sheet { rgb: sheet.clone(), w: a, h: a, rects: vec![bake::Rect { x: 0, y: 0, w: a, h: a }],
                     mask: None, key: [0.0,0.0,0.0], key_tol: 0.02 }],
                 views: vec![bake::ViewRef { sheet: 0, panel: 0, cam, depth: depth.clone(),
                     reg: [0.0,1.0,0.0,1.0,0.0,1.0,0.0,1.0] }],
@@ -925,7 +1009,7 @@ fn main() -> Result<()> {
             }
             if fails > 0 { std::process::exit(2); }
         }
-        Cmd::Run { sculta, desc, out, views: n, atlas, graph, comfy } => {
+        Cmd::Run { sculta, desc, out, views: n, atlas, graph, comfy, views_forced, extra_boxes } => {
             std::fs::create_dir_all(&out)?;
             let exe = std::env::current_exe()?;
             let glb = out.join("model.glb");
@@ -953,20 +1037,71 @@ fn main() -> Result<()> {
 
             let depth = out.join("depth.png");
             let cams = out.join("cams.json");
+            // Group-aware view planning (th-e48 Chair Line, #1233): choose camera
+            // directions and a rect-packed sheet (uniform or variable tiles) that
+            // maximize per-texel certainty including the coherent bake's
+            // one-camera-per-face rule, at the lowest pixel cost within 2048x2048.
+            let pad = std::env::var("DUSTBAKE_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1.2f32);
+            let meshes = geom::load(&model)?;
+            let (mn, mx) = geom::robust_bounds(&meshes);
+            let bbox = fit::Bbox { min: mn, max: mx };
+            let forced: Vec<(f32, f32)> = views_forced.iter().map(|v| {
+                let mut it = v.split('/');
+                let az = it.next().and_then(|x| x.trim().parse::<f32>().ok());
+                let el = it.next().and_then(|x| x.trim().parse::<f32>().ok());
+                match (az, el) {
+                    (Some(a), Some(e)) => Ok((a, e)),
+                    _ => Err(anyhow::anyhow!("--view expects AZ/EL (e.g. 0/0), got {:?}", v)),
+                }
+            }).collect::<Result<Vec<_>>>()?;
+            if !forced.is_empty() {
+                println!("run: forced views {:?}", forced);
+            }
+            let opt = viewcov::optimize(&meshes, &bbox, atlas, pad, &forced);
+            let plan = &opt.plan;
+            let chosen: Vec<views::Camera> = plan.views.iter().map(|v| v.cam).collect();
+            let rects: Vec<bake::Rect> = plan.views.iter().map(|v| v.rect).collect();
+            let n_views = chosen.len();
+            write_cams_json(&cams, &chosen, Some(&rects))?;
+            println!("run: view plan {} {}x{} ({} px, {} views, objective {:.4}); baseline seen {} good {}, plan seen {} good {} owner_fallback {}",
+                     plan.template, plan.sheet_w, plan.sheet_h, plan.sheet_px, n_views, plan.objective,
+                     opt.baseline.seen, opt.baseline.good, plan.stats.seen, plan.stats.good, plan.stats.owner_fallback);
+            for (i, v) in plan.views.iter().enumerate() {
+                println!("run: view{} AZ {:.0} EL {:+.0} rect [{},{},{},{}]{}{}", i, v.az, v.el,
+                         v.rect.x, v.rect.y, v.rect.w, v.rect.h,
+                         if v.golden { " (golden)" } else { "" },
+                         if v.forced { " (forced)" } else { "" });
+            }
             let st = std::process::Command::new(&exe)
                 .args(["views"]).arg(&model).arg(&depth)
-                .args(["--views", &n.to_string(), "--tile", &RUN_TILE.to_string(),
-                       "--cols", &RUN_COLS.to_string(), "--layout", "golden", "--labels"])
-                .env("DUSTBAKE_CAMS", &cams)
+                .args(["--views", &n_views.to_string(), "--tile", &RUN_TILE.to_string(),
+                       "--cols", &RUN_COLS.to_string(), "--no-labels", "--layout"]).arg(&cams)
                 .env("DUSTBAKE_EVIDENCE_DIR", out.join("depth_views"))
                 .env("DUSTBAKE_PAD", std::env::var("DUSTBAKE_PAD").unwrap_or_else(|_| "1.2".into()))
                 .status()?;
             if !st.success() { return Err(anyhow::anyhow!("views failed")); }
 
+            let mut extra_box_json: Vec<serde_json::Value> = Vec::new();
+            for spec in &extra_boxes {
+                let parts: Vec<&str> = spec.splitn(5, ',').collect();
+                if parts.len() != 5 {
+                    anyhow::bail!("--box expects X,Y,W,H,LABEL, got {:?}", spec);
+                }
+                let n = |x: &str| x.trim().parse::<u32>().map_err(|_| anyhow::anyhow!("--box: bad number {:?}", x));
+                extra_box_json.push(serde_json::json!({
+                    "x": n(parts[0])?, "y": n(parts[1])?, "width": n(parts[2])?, "height": n(parts[3])?,
+                    "desc": parts[4].trim(),
+                }));
+            }
+            let extra_boxes_path = out.join("boxes.json");
+            if !extra_box_json.is_empty() {
+                std::fs::write(&extra_boxes_path, serde_json::to_string_pretty(&extra_box_json)?)?;
+                println!("run: extra boxes {:?}", extra_box_json);
+            }
             let moss = out.join("moss.png");
             let res = match &graph {
                 Some(g) => std::fs::read_to_string(g)?.trim().to_string(),
-                None => sheet_resolution(n, RUN_COLS, RUN_TILE),
+                None => format!("{}x{}", plan.sheet_w, plan.sheet_h),
             };
             let desc_arg = if desc.trim().is_empty() || desc.trim() == "-" { "-".to_string() } else { desc.clone() };
             // A job is not over when the server answers; it is over when there is a
@@ -977,7 +1112,10 @@ fn main() -> Result<()> {
             for attempt in 1..=retries {
                 let st = std::process::Command::new("python3")
                     .args(["tools/moss_one.py"]).arg(&depth).arg(&moss).arg(&desc_arg).arg(&res)
-                    .env("COMFY_HOST", &comfy).status().context("moss_one.py")?;
+                    .env("COMFY_HOST", &comfy)
+                    .env("MOSS_CAMS", &cams)
+                    .env("MOSS_EXTRA_BOXES", &extra_boxes_path)
+                    .status().context("moss_one.py")?;
                 if st.success() { ok = true; break; }
                 if attempt < retries {
                     eprintln!("run: moss attempt {attempt}/{retries} failed; waiting 20s");
@@ -989,7 +1127,7 @@ fn main() -> Result<()> {
             let atlasp = out.join("atlas.png");
             let st = std::process::Command::new(&exe)
                 .args(["bake"]).arg(&model).arg(&moss).arg(&atlasp)
-                .args(["--views", &n.to_string(), "--layout", "golden",
+                .args(["--views", &n_views.to_string(), "--layout", "golden",
                        "--cols", &RUN_COLS.to_string(), "--atlas", &atlas.to_string(),
                        "--vote", "coherent"])
                 .env("DUSTBAKE_MANIFEST", &cams).status()?;
@@ -1039,7 +1177,36 @@ fn main() -> Result<()> {
             let mut report = serde_json::json!({
                 "model": model.display().to_string(), "depth": depth.display().to_string(),
                 "cameras": cams.display().to_string(), "moss": moss.display().to_string(),
-                "atlas": atlasp.display().to_string(), "prompt": desc, "views": n,
+                "atlas": atlasp.display().to_string(), "prompt": desc,
+                "views": n_views, "views_requested": n,
+            });
+            let stat_json = |st: &viewcov::PlanStats| serde_json::json!({
+                "seen": st.seen, "good": st.good, "single": st.single,
+                "groups95": st.groups95, "groups": st.groups,
+                "owner_fallback": st.owner_fallback,
+                "protected": st.protected, "protected_ok": st.protected_ok,
+                "group_targets": st.group_targets, "group_targets_ok": st.group_targets_ok,
+                "certainty_mean": st.certainty_mean, "certainty_p05": st.certainty_p05,
+                "certainty_p50": st.certainty_p50, "certainty_p95": st.certainty_p95,
+            });
+            let plan_views: Vec<serde_json::Value> = plan.views.iter().map(|v| serde_json::json!({
+                "az": v.az, "el": v.el, "golden": v.golden, "forced": v.forced,
+                "rect": [v.rect.x, v.rect.y, v.rect.w, v.rect.h],
+            })).collect();
+            let tried: Vec<serde_json::Value> = opt.tried.iter().map(|t| serde_json::json!({
+                "template": t.name, "sheet": [t.sheet_w, t.sheet_h], "px": t.px,
+                "views": t.views, "objective": t.objective, "feasible": t.feasible,
+                "reason": t.reason, "stats": stat_json(&t.stats),
+            })).collect();
+            if !extra_box_json.is_empty() {
+                report["extra_boxes"] = serde_json::Value::Array(extra_box_json.clone());
+            }
+            report["view_plan"] = serde_json::json!({
+                "template": plan.template, "sheet": [plan.sheet_w, plan.sheet_h],
+                "px": plan.sheet_px, "objective": plan.objective,
+                "candidates": opt.candidates, "samples": opt.samples, "groups": opt.groups,
+                "baseline": stat_json(&opt.baseline), "stats": stat_json(&plan.stats),
+                "views": plan_views, "tried": tried,
             });
             if let Some(f) = fit_block { report["fit"] = f; }
             if let Some(f) = evidence_block { report["evidence"] = f; }
@@ -1086,6 +1253,25 @@ mod tests {
             "dustbake", "run", "model.glb", "--desc", "x", "--out", "out/",
         ])
         .is_err(), "--out is not a valid flag");
+    }
+
+    #[test]
+    fn manifest_rects_round_trip_and_legacy_has_none() {
+        let cs = vec![
+            views::camera(0.0, 0.0, [0.0; 3], 10.0, 1.0),
+            views::camera(90.0, 0.0, [0.0; 3], 10.0, 1.0),
+        ];
+        let rects = vec![
+            bake::Rect { x: 0, y: 0, w: 1024, h: 1024 },
+            bake::Rect { x: 1024, y: 0, w: 512, h: 512 },
+        ];
+        let txt = cams_json_string(&cs, Some(&rects));
+        let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+        assert_eq!(parse_cams(&v).len(), 2);
+        assert_eq!(parse_rects(&v), Some(rects));
+        let legacy = cams_json_string(&cs[..1], None);
+        let lv: serde_json::Value = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(parse_rects(&lv), None, "legacy manifests have no rects");
     }
 
     #[test]

@@ -6,6 +6,28 @@ from moss_depth import graph, POS, NEG, UNET, LORA, CLIP, VAE
 
 DEFAULT_PREFIX = "Preview of unlit textured game asset against a solid flat black background.\n\n"
 
+# Evans settled prompt (2026-12-20): the multi-angle sheet is described as one asset
+# with distinct parts textured from a fixed Materials Available list, and the request
+# goes verbatim after "Asset Description:". Tested on knob.sculta depth sheets: both
+# seeds that produced a fabric/wood Dial Block under the old prefix+enrich prompt yield
+# four consistent brass panels; the baked body-side block blends (atlas block strip
+# [161,127,51] vs [61,57,53]).
+PROMPT_TEMPLATE = (
+    "Materials Available:\n"
+    "Wood\n"
+    "Metal\n"
+    "Ceramic\n"
+    "Tile\n"
+    "Painted Surfaces\n"
+    "Polymer\n"
+    "Glass\n"
+    "Fabric\n\n"
+    "Multiple angles of a detailed textured game asset against a flat black background. "
+    "The asset has distinct parts defined by the geometry and each part of the asset has "
+    "been textured with an available material to convincingly portray a real world object. \n\n"
+    "Asset Description: %s"
+)
+
 # A bare object description ("a worn office chair") has no material for MOSS to draw:
 # on 2026-12-20 the same depth sheet and seed produced flat grey stone for the bare
 # description, wood/fabric/metal for a concrete material clause, and little change for
@@ -185,12 +207,10 @@ def missing_material_parts(text):
 def moss_prompt_text(description, environ=None, mode=None):
     """The verbatim prompt actually sent to MOSS, plus its source.
 
-    A description gets the system prefix (unless it already starts with it); no
-    description falls back to moss_depth.POS (or NEUTRAL_POS in mode neutral_pos).
-    A bare object description receives a concrete material default (source
-    "moss_one.py:materials").
-    mode (env MOSS_ENRICH, default off = current live behaviour):
-      off         current behaviour only
+    Default (mode off) is the Evans settled multi-angle template: the description goes
+    verbatim after "Asset Description:" (source "moss_one.py:template"); no description
+    falls back to moss_depth.POS. The legacy prefix+enrich/single-material experiment
+    modes remain only when explicitly selected for A/B:
       clause      + ENRICH_CLAUSE appended to every description (v5)
       parts       + clause 1 and the object's missing-part material defaults (v6)
       neutral_pos no-description fallback uses NEUTRAL_POS instead of hull POS (v7)
@@ -204,12 +224,13 @@ def moss_prompt_text(description, environ=None, mode=None):
         if mode == "neutral_pos":
             return NEUTRAL_POS, "moss_one.py:neutral_pos"
         return POS, "moss_depth.POS"
+    if mode == "off":
+        if text.startswith("Preview of unlit textured game asset") or text.startswith("Materials Available:"):
+            return text, "moss_one.py"
+        return PROMPT_TEMPLATE % text, "moss_one.py:template"
     prefix = env.get("MOSS_PREFIX", DEFAULT_PREFIX)
     if text.startswith("Preview of unlit textured game asset"):
         return text, "moss_one.py"
-    if mode not in ("clause", "parts"):
-        expanded, added = expand_object_description(text, env)
-        return prefix + expanded, ("moss_one.py:materials" if added else "moss_one.py")
     # clause/parts modes keep the current bare-object material expansion as their base
     base_env = dict(env)
     base_env["MOSS_MATERIAL_DEFAULTS"] = "1"

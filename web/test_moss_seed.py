@@ -35,14 +35,17 @@ class MossSeedTest(unittest.TestCase):
         self.assertLess(seed, 2 ** 31)
         self.assertIs(pinned, False)
 
-    def test_moss_prompt_text_prefixes_description_or_falls_back_to_pos(self):
+    def test_moss_prompt_text_uses_settled_template_and_pos_fallback(self):
         m = load_moss_one()
         prompt, source = m.moss_prompt_text("a worn grey fabric office chair", {})
-        self.assertEqual(prompt, m.DEFAULT_PREFIX + "a worn grey fabric office chair")
-        self.assertEqual(source, "moss_one.py")
+        self.assertEqual(prompt, m.PROMPT_TEMPLATE % "a worn grey fabric office chair")
+        self.assertIn("Materials Available:\nWood\nMetal\nCeramic\nTile\nPainted Surfaces\nPolymer\nGlass\nFabric", prompt)
+        self.assertIn("Asset Description: a worn grey fabric office chair", prompt)
+        self.assertEqual(source, "moss_one.py:template")
+        # the settled template is the whole prompt; the legacy MOSS_PREFIX does not wrap it
         prompt2, source2 = m.moss_prompt_text("a chair", {"MOSS_PREFIX": "X "})
-        self.assertEqual(prompt2, "X a chair, worn wood frame, padded fabric upholstery, scuffed metal base")
-        self.assertEqual(source2, "moss_one.py:materials")
+        self.assertEqual(prompt2, m.PROMPT_TEMPLATE % "a chair")
+        self.assertEqual(source2, "moss_one.py:template")
         self.assertEqual(m.moss_prompt_text("Preview of unlit textured game asset, plain", {})[0],
                          "Preview of unlit textured game asset, plain")
         for empty in (None, "", "-", "   "):
@@ -65,8 +68,9 @@ class MossSeedTest(unittest.TestCase):
         chair, added = m.expand_object_description("a worn office chair")
         self.assertEqual(chair, "a worn office chair, worn wood frame, padded fabric upholstery, scuffed metal base")
         self.assertEqual(added, "worn wood frame, padded fabric upholstery, scuffed metal base")
-        chairs, _ = m.moss_prompt_text("a worn office chair", {})
-        self.assertEqual(chairs, m.DEFAULT_PREFIX + chair)
+        chairs, src = m.moss_prompt_text("a worn office chair", {})
+        self.assertEqual(chairs, m.PROMPT_TEMPLATE % "a worn office chair")
+        self.assertEqual(src, "moss_one.py:template")
         scissors, added2 = m.expand_object_description("a pair of scissors")
         self.assertEqual(scissors, "a pair of scissors, brushed steel blades, worn painted or rubber handles")
         self.assertIsNotNone(added2)
@@ -93,8 +97,8 @@ class MossSeedTest(unittest.TestCase):
         self.assertEqual(m.expand_object_description("a worn office chair", {"MOSS_MATERIAL_DEFAULTS": "0"}),
                          ("a worn office chair", None))
         prompt, source = m.moss_prompt_text("a worn office chair", {"MOSS_MATERIAL_DEFAULTS": "0"})
-        self.assertEqual(prompt, m.DEFAULT_PREFIX + "a worn office chair")
-        self.assertEqual(source, "moss_one.py")
+        self.assertEqual(prompt, m.PROMPT_TEMPLATE % "a worn office chair")
+        self.assertEqual(source, "moss_one.py:template")
 
     def test_enrich_clause_appends_to_named_material_and_records_source(self):
         m = load_moss_one()
@@ -122,10 +126,10 @@ class MossSeedTest(unittest.TestCase):
         cube, _ = m.moss_prompt_text("a white ceramic cube", {}, mode="parts")
         self.assertTrue(cube.startswith(m.DEFAULT_PREFIX + "a white ceramic cube"))
         self.assertNotIn("white", m.ENRICH_CLAUSE.lower())
-        # default mode (off) leaves a material-named description untouched
+        # default mode (off) is the settled template, not the legacy prefix
         off, src_off = m.moss_prompt_text("a worn grey fabric office chair", {})
-        self.assertEqual(off, m.DEFAULT_PREFIX + "a worn grey fabric office chair")
-        self.assertEqual(src_off, "moss_one.py")
+        self.assertEqual(off, m.PROMPT_TEMPLATE % "a worn grey fabric office chair")
+        self.assertEqual(src_off, "moss_one.py:template")
 
     def test_parts_never_contradict_named_material_or_colour(self):
         m = load_moss_one()
@@ -148,6 +152,17 @@ class MossSeedTest(unittest.TestCase):
         # bare chair keeps the full default
         self.assertEqual(m.missing_material_parts("a chair"),
                          "worn wood frame, padded fabric upholstery, scuffed metal base")
+
+    def test_settled_template_brass_knob_and_legacy_modes_opt_in(self):
+        m = load_moss_one()
+        prompt, source = m.moss_prompt_text("A machined brass control knob", {})
+        self.assertEqual(prompt, m.PROMPT_TEMPLATE % "A machined brass control knob")
+        self.assertTrue(prompt.endswith("Asset Description: A machined brass control knob"))
+        self.assertEqual(source, "moss_one.py:template")
+        # old material-menu enrichment is only applied when a legacy mode is named
+        legacy, src_legacy = m.moss_prompt_text("a machined brass control knob", {}, mode="parts")
+        self.assertIn(m.ENRICH_CLAUSE, legacy)
+        self.assertEqual(src_legacy, "moss_one.py:enrich")
 
     def test_neutral_pos_mode_for_no_description(self):
         m = load_moss_one()

@@ -50,6 +50,8 @@ enum Cmd {
         #[arg(long, default_value = "ring")] layout: String,
         #[arg(long, default_value_t = 35.0)] elev: f32,
         #[arg(long, default_value_t = true)] labels: bool,
+        /// Omit the AZ/EL text labels (they travel as layout-prompt boxes instead).
+        #[arg(long, default_value_t = false)] no_labels: bool,
     },
     /// Project a generated sheet back onto the UV atlas.
     Bake {
@@ -397,7 +399,8 @@ fn main() -> Result<()> {
             println!("plan: {} cameras, {} faces unreachable: {:?}", cams.len(), unreachable,
                      cams.iter().map(|(a,e)| format!("{a:.0}/{e:+.0}")).collect::<Vec<_>>());
         }
-        Cmd::Views { glb, out, views: n, tile, cols, layout, elev, labels } => {
+        Cmd::Views { glb, out, views: n, tile, cols, layout, elev, labels, no_labels } => {
+            let labels = labels && !no_labels;
             let (cs, size, parts, rects) = cams(&glb, n, &layout, elev)?;
             if let Ok(p) = std::env::var("DUSTBAKE_CAMS") {
                 let _ = std::fs::write(p, cams_json_string(&cs, rects.as_deref()));
@@ -1054,7 +1057,7 @@ fn main() -> Result<()> {
             let st = std::process::Command::new(&exe)
                 .args(["views"]).arg(&model).arg(&depth)
                 .args(["--views", &n_views.to_string(), "--tile", &RUN_TILE.to_string(),
-                       "--cols", &RUN_COLS.to_string(), "--layout"]).arg(&cams)
+                       "--cols", &RUN_COLS.to_string(), "--no-labels", "--layout"]).arg(&cams)
                 .env("DUSTBAKE_EVIDENCE_DIR", out.join("depth_views"))
                 .env("DUSTBAKE_PAD", std::env::var("DUSTBAKE_PAD").unwrap_or_else(|_| "1.2".into()))
                 .status()?;

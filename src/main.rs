@@ -483,7 +483,7 @@ fn main() -> Result<()> {
                 sheet: 0, panel: i, cam: cs[i], depth: depths[i].clone(), reg: reg[i],
             }).collect();
             let b = bake::Bake {
-                region, vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, "weighted" => bake::Vote::Weighted, "headon" => bake::Vote::HeadOn, "wmedian" => bake::Vote::WMedian, _ => bake::Vote::Median },
+                region, vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, "weighted" => bake::Vote::Weighted, "headon" => bake::Vote::HeadOn, "wmedian" => bake::Vote::WMedian, "coherent" => bake::Vote::Coherent, _ => bake::Vote::Median },
                 jitter, sheets: vec![sheet_obj], views, atlas,
                 depth_tol: std::env::var("DUSTBAKE_DEPTH_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             };
@@ -552,7 +552,7 @@ fn main() -> Result<()> {
             println!("bake-groups: {} passes, {} views, {} sheets", sheets.len(), total_views, sheets.len());
             let b = bake::Bake {
                 region,
-                vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, "weighted" => bake::Vote::Weighted, "headon" => bake::Vote::HeadOn, _ => bake::Vote::Median },
+                vote: match vote.as_str() { "min" => bake::Vote::Min, "best" => bake::Vote::Best, "weighted" => bake::Vote::Weighted, "headon" => bake::Vote::HeadOn, "wmedian" => bake::Vote::WMedian, "coherent" => bake::Vote::Coherent, _ => bake::Vote::Median },
                 jitter, sheets, views, atlas, depth_tol: dtol,
             };
             let tx = bake::texels(&meshes, atlas);
@@ -991,7 +991,7 @@ fn main() -> Result<()> {
                 .args(["bake"]).arg(&model).arg(&moss).arg(&atlasp)
                 .args(["--views", &n.to_string(), "--layout", "golden",
                        "--cols", &RUN_COLS.to_string(), "--atlas", &atlas.to_string(),
-                       "--vote", "wmedian"])
+                       "--vote", "coherent"])
                 .env("DUSTBAKE_MANIFEST", &cams).status()?;
             if !st.success() { return Err(anyhow::anyhow!("bake failed")); }
 

@@ -9,6 +9,61 @@ pub struct Texel {
     pub p: [f32; 3],
     /// face normal at this texel, for back-facing rejection
     pub n: [f32; 3],
+    /// coplanar face group (triangulated polygons of one flat face share a group)
+    pub group: u32,
+}
+
+/// Group triangles into coplanar patches by shared edge + identical normal.
+/// A triangulated flat polygon (a quad, a cap, a flange disc) becomes one group so
+/// view selection can commit to one camera per face instead of switching cameras per
+/// texel (the "Dial Block": half of one body-side face came from the AZ53 EL-38
+/// below-view while the other half came from AZ0 EL+38, leaving a rectangular patch).
+pub fn coplanar_groups(meshes: &[Mesh]) -> Vec<u32> {
+    use std::collections::HashMap;
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x { p[x] = p[p[x]]; x = p[x]; }
+        x
+    }
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut parent: Vec<usize> = Vec::new();
+    let mut base = 0usize;
+    for m in meshes {
+        let mut edges: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        for (ti, t) in m.indices.iter().enumerate() {
+            let (p0, p1, p2) = (m.positions[t[0] as usize], m.positions[t[1] as usize], m.positions[t[2] as usize]);
+            let e1 = [p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2]];
+            let e2 = [p2[0]-p0[0], p2[1]-p0[1], p2[2]-p0[2]];
+            let cr = [e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0]];
+            let ln = (cr[0]*cr[0]+cr[1]*cr[1]+cr[2]*cr[2]).sqrt();
+            normals.push(if ln > 1e-12 { [cr[0]/ln, cr[1]/ln, cr[2]/ln] } else { [0.0, 0.0, 0.0] });
+            parent.push(base + ti);
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                edges.entry((a.min(b), a.max(b))).or_default().push(base + ti);
+            }
+        }
+        for list in edges.values() {
+            for i in 0..list.len() {
+                for j in (i + 1)..list.len() {
+                    let (a, b) = (list[i], list[j]);
+                    let d = normals[a][0]*normals[b][0] + normals[a][1]*normals[b][1] + normals[a][2]*normals[b][2];
+                    if d > 0.9999 { // coplanar (within ~0.8 deg); a curved surface does not chain
+                        let ra = find(&mut parent, a); let rb = find(&mut parent, b);
+                        if ra != rb { parent[rb] = ra; }
+                    }
+                }
+            }
+        }
+        base += m.indices.len();
+    }
+    let mut ids: HashMap<usize, u32> = HashMap::new();
+    let mut out = Vec::with_capacity(parent.len());
+    let mut next = 0u32;
+    for i in 0..parent.len() {
+        let r = find(&mut parent, i);
+        let id = if let Some(&v) = ids.get(&r) { v } else { let v = next; next += 1; ids.insert(r, v); v };
+        out.push(id);
+    }
+    out
 }
 
 /// Every texel centre inside a UV triangle, with its 3D point. Cache this per mesh.
@@ -16,9 +71,13 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
     let a = atlas as f32;
     let mut out = Vec::new();
     let (mut tris, mut denbad) = (0usize, 0usize);
+    let groups = coplanar_groups(meshes);
+    let mut tri_idx = 0usize;
     for m in meshes {
         let uvs: Vec<[f32; 2]> = m.uvs.clone();
         for (t, uv) in m.indices.iter().zip(m.tri_uvs()) {
+            let this_group = groups.get(tri_idx).copied().unwrap_or(tri_idx as u32);
+            tri_idx += 1;
             let (p0, p1, p2) = (m.positions[t[0] as usize], m.positions[t[1] as usize], m.positions[t[2] as usize]);
             let (uv0, uv1, uv2) = uv;
             let x0 = ((uv0[0].min(uv1[0]).min(uv2[0]) * a).floor().max(0.0)) as i64;
@@ -52,6 +111,7 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
                         x: x as u32,
                         y: y as u32,
                         n: [cr[0]/ln, cr[1]/ln, cr[2]/ln],
+                        group: this_group,
                         p: [
                             w0 * p0[0] + w1 * p1[0] + w2 * p2[0],
                             w0 * p0[1] + w1 * p1[1] + w2 * p2[1],
@@ -76,7 +136,7 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Vote { Median, Min, Best, Weighted, HeadOn, WMedian }
+pub enum Vote { Median, Min, Best, Weighted, HeadOn, WMedian, Coherent }
 
 pub struct BakeReport {
     pub atlas: Vec<[f32; 3]>,
@@ -181,7 +241,86 @@ impl Bake {
         let a = self.atlas;
         let mut atlas = vec![[0.0f32; 3]; a * a];
         let mut painted = vec![0u8; a * a];
+        // Vote::Coherent: pick ONE camera per coplanar face group by total accepted
+        // view weight (coverage x facing) before baking. Per-texel voting let a camera
+        // that sees only part of a face (occluded by a flange, grazing sliver) own that
+        // part and the other camera own the rest, leaving a hard block every run.
+        let coherent = self.vote == Vote::Coherent;
+        let mut group_best: Vec<Option<usize>> = Vec::new();
+        if coherent {
+            let mut ngroups = 0usize;
+            for t in texels { ngroups = ngroups.max(t.group as usize + 1); }
+            let mut score = vec![vec![0f32; self.views.len()]; ngroups];
+            let mut seen = vec![vec![0u32; self.views.len()]; ngroups];
+            let mut total = vec![0u32; ngroups];
+            for t in texels {
+                total[t.group as usize] += 1;
+                for (i, vr) in self.views.iter().enumerate() {
+                    if let Some(k) = only { if i != k { continue; } }
+                    if let Some(g) = &gate {
+                        if g[i][t.y as usize * a + t.x as usize] == 0 { continue; }
+                    }
+                    let cam = &vr.cam;
+                    let sh = &self.sheets[vr.sheet];
+                    let cell_w = sh.w / sh.cols;
+                    let cell_h = sh.h / sh.rows;
+                    if !noback && t.n[0] * cam.fwd[0] + t.n[1] * cam.fwd[1] + t.n[2] * cam.fwd[2] > 0.0 { continue; }
+                    let (x, y, z) = cam.project(t.p);
+                    let (ud, vd) = cam.uv(x, y);
+                    let mut u = ud; let mut v = vd;
+                    let r = &vr.reg;
+                    if !noreg && r[1] - r[0] > 1e-4 && r[3] - r[2] > 1e-4 {
+                        u = (ud - r[0]) / (r[1] - r[0]) * (r[5] - r[4]) + r[4];
+                        v = (vd - r[2]) / (r[3] - r[2]) * (r[7] - r[6]) + r[6];
+                    }
+                    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { continue; }
+                    let d = &vr.depth;
+                    let px = ((ud * d.w as f32) as usize).min(d.w - 1);
+                    let py = (((1.0 - vd) * d.h as f32) as usize).min(d.h - 1);
+                    let idx = py * d.w + px;
+                    if d.mask[idx] == 0 { continue; }
+                    let tol = if self.depth_tol > 0.0 { self.depth_tol }
+                              else { cam.scale / d.w as f32 * 1.5 };
+                    if z > d.z[idx] + tol { continue; }
+                    let ux0 = if flipu { 1.0 - u } else { u };
+                    let ux = (ux0 * cell_w as f32).max(0.0).min(cell_w as f32 - 1.0) as usize;
+                    let vy = if flipv { v } else { 1.0 - v };
+                    let uy = (vy * cell_h as f32).max(0.0).min(cell_h as f32 - 1.0) as usize;
+                    let sx = (vr.panel % sh.cols) * cell_w + ux;
+                    let sy = (vr.panel / sh.cols) * cell_h + uy;
+                    if let Some(m) = &sh.mask {
+                        if !nomask && m[sy * sh.w + sx] == 0 { continue; }
+                    }
+                    let cw_ = cweights.get(i).copied().unwrap_or(1.0);
+                    if cw_ <= 0.0 { continue; }
+                    let face = -(t.n[0] * cam.fwd[0] + t.n[1] * cam.fwd[1] + t.n[2] * cam.fwd[2]);
+                    let g = t.group as usize;
+                    score[g][i] += cw_ * face.max(0.05);
+                    seen[g][i] += 1;
+                }
+            }
+            // visible weight x coverage: a view that sees only the unoccluded half of a
+            // face pays the missing half twice and cannot beat a view that sees it whole.
+            group_best = (0..ngroups).map(|g| {
+                let tot = total[g].max(1) as f32;
+                let mut bi: Option<usize> = None;
+                let mut bw = 0.0f32;
+                for i in 0..self.views.len() {
+                    let w = score[g][i] * (seen[g][i] as f32 / tot);
+                    if w > bw { bw = w; bi = Some(i); }
+                }
+                bi
+            }).collect();
+        }
         for (ti, t) in texels.iter().enumerate() {
+            let in_region = self.region.map(|r| {
+                t.p[0] >= r[0] && t.p[0] <= r[1] && t.p[1] >= r[2] && t.p[1] <= r[3]
+                    && t.p[2] >= r[4] && t.p[2] <= r[5]
+            }).unwrap_or(false);
+            let preferred = if coherent && !in_region {
+                group_best.get(t.group as usize).copied().flatten()
+            } else { None };
+            let mut preferred_color: Option<[f32; 3]> = None;
             let mut votes: Vec<[f32; 3]> = Vec::with_capacity(self.views.len());
             let mut weights: Vec<f32> = Vec::with_capacity(self.views.len());
             for (i, vr) in self.views.iter().enumerate() {
@@ -261,13 +400,11 @@ impl Bake {
                 // orthographic projection: that is the vote's information content
                 let face = -(t.n[0]*cam.fwd[0] + t.n[1]*cam.fwd[1] + t.n[2]*cam.fwd[2]);
                 let wt = cw_ * face.max(0.05);
+                if Some(i) == preferred { preferred_color = Some(c); }
                 votes.push(c); weights.push(wt); n_acc += 1;
             }
-            let in_region = self.region.map(|r| {
-                t.p[0] >= r[0] && t.p[0] <= r[1] && t.p[1] >= r[2] && t.p[1] <= r[3]
-                    && t.p[2] >= r[4] && t.p[2] <= r[5]
-            }).unwrap_or(false);
-            let chosen = match if in_region { Vote::Best } else { self.vote } {
+            let vote_mode = if coherent { Vote::WMedian } else { self.vote };
+            let chosen = if let Some(c) = preferred_color { Some(c) } else { match if in_region { Vote::Best } else { vote_mode } {
                 Vote::Median => median(votes.clone()),
                 Vote::Min => {
                     if votes.is_empty() { None } else {
@@ -277,7 +414,7 @@ impl Bake {
                     }
                 }
                 Vote::Best => votes.first().copied(),
-                Vote::WMedian => {
+                Vote::WMedian | Vote::Coherent => {
                     if votes.is_empty() { None } else {
                         let tot: f32 = weights.iter().sum();
                         let mut out = [0f32; 3];
@@ -307,7 +444,7 @@ impl Bake {
                         Some(acc)
                     }
                 }
-            };
+            } };
             if let Some(m) = chosen {
                 let i = t.y as usize * a + t.x as usize;
                 atlas[i] = m; painted[i] = 1; direct[i] = 1; counts[i] = votes.len() as u32;
@@ -565,4 +702,25 @@ pub fn normalise_panels(sheet: &[u8], w: usize, h: usize, cols: usize, rows: usi
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::Mesh;
+
+    #[test]
+    fn coplanar_triangles_share_a_group_and_bent_ones_do_not() {
+        let m = Mesh {
+            name: "quad".into(),
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 1.]],
+            uvs: vec![[0., 0.]; 5],
+            normals: vec![[0., 0., 1.]; 5],
+            indices: vec![[0, 1, 2], [0, 2, 3], [0, 1, 4]],
+        };
+        let g = coplanar_groups(std::slice::from_ref(&m));
+        assert_eq!(g.len(), 3);
+        assert_eq!(g[0], g[1], "two halves of the planar quad must be one face group");
+        assert_ne!(g[0], g[2], "the bent triangle must not join the planar group");
+    }
 }

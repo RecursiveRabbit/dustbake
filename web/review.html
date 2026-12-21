@@ -43,7 +43,7 @@ button:hover { background:#314a2e; }
 <header>
   <div>
     <h1>Dustbake — review</h1>
-    <p class="muted">Rate generated jobs: <b>accept</b> or <b>reject</b> plus a short reason and any corrections. Accept is a rating only; a reject or non-empty corrections opens a ticket through the flag/bead path (an existing bead reopens). Lifecycle acceptance stays reader-token.</p>
+    <p class="muted">Rate generated jobs: <b>accept</b> or <b>reject</b> plus a short reason and any optional notes/corrections. A <b>reject</b> opens a ticket through the flag/bead path (an existing bead reopens); an <b>accept</b> is rating-only and its notes never flag the request. Lifecycle acceptance stays reader-token.</p>
   </div>
   <nav><a href="./index.html">work surface ↗</a> · <a href="./renders.html">renders ↗</a></nav>
 </header>
@@ -153,8 +153,8 @@ function card(job, shadowFirst) {
   for (const v of ['accept', 'reject']) { const o = el('option', v); o.value = v; sel.append(o); }
   const lbl2 = el('label', 'Reason'); lbl2.htmlFor = `reason-${job.id}`;
   const reason = el('input'); reason.id = `reason-${job.id}`; reason.maxLength = 1000; reason.placeholder = 'short reason (required for the label)';
-  const lbl3 = el('label', 'Corrections'); lbl3.htmlFor = `corrections-${job.id}`;
-  const corrections = el('textarea'); corrections.id = `corrections-${job.id}`; corrections.maxLength = 1000; corrections.placeholder = 'what should be corrected (optional)';
+  const lbl3 = el('label', 'Corrections / notes'); lbl3.htmlFor = `corrections-${job.id}`;
+  const corrections = el('textarea'); corrections.id = `corrections-${job.id}`; corrections.maxLength = 1000; corrections.placeholder = 'notes or what should be corrected (optional; only reject opens a ticket)';
   const lbl4 = el('label', 'By'); lbl4.htmlFor = `by-${job.id}`;
   const by = el('input'); by.id = `by-${job.id}`; by.maxLength = 80; by.placeholder = 'your name'; by.value = localStorage.getItem('dustbake-review-by') || '';
   const actions = el('div'); actions.className = 'actions';

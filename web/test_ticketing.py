@@ -288,6 +288,27 @@ class TicketingTest(unittest.TestCase):
         record = json.loads((self.root / "cccccccccccc" / "ticket.json").read_text())
         self.assertEqual(record["phase"], "reopened")
 
+    def test_attempt_cap_posts_a_pipeline_prompt_source_work_comment(self):
+        """Ruling 2026-12-20: at the cap the ticket asks for work, never a terminal failed record."""
+        import os
+        saved = os.environ.get("DUSTBAKE_RERUN_CAP")
+        os.environ["DUSTBAKE_RERUN_CAP"] = "2"
+        try:
+            self.write_job("eeeeeeeeeeee")
+            self.write_job("ffffffffffff", repair_of="eeeeeeeeeeee", repair_class="F",
+                           repair_attempt=1, repair_trigger="auto",
+                           created_at="2026-12-15T07:05:00-05:00")
+            self.sweep()
+            self.assertEqual(len(self.client.created), 1)
+            texts = [c["text"] for c in self.client.comments]
+            self.assertTrue(any("Attempt cap reached (2/2" in x for x in texts), texts)
+            self.assertTrue(any("pipeline/prompt/source work" in x for x in texts), texts)
+        finally:
+            if saved is None:
+                os.environ.pop("DUSTBAKE_RERUN_CAP", None)
+            else:
+                os.environ["DUSTBAKE_RERUN_CAP"] = saved
+
     def test_backfill_files_every_failed_root_once_and_never_duplicates(self):
         # an old failed job (before the #1218 filing went live) and a new one already filed
         self.write_job("111111111111", finished_at="2026-12-13T19:00:00-05:00",

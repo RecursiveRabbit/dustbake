@@ -736,75 +736,184 @@ class JobStore:
         atomic_json(self.claim_path(job_id), {"job": job_id, "claims": claims})
         return {"job": job_id, **entry, "count": len(claims)}
 
-    def _request_state(self, job: dict) -> dict:
-        """The lifecycle state of the REQUEST, derived from status + flag + acceptance files."""
+    def _lineage(self, job_id: str, rows: dict | None = None) -> dict:
+        """The request's attempt chain (root + repair_of successors), oldest -> newest."""
+        if rows is None:
+            rows = {}
+            for path in self.root.glob("*/status.json"):
+                try:
+                    doc = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if isinstance(doc, dict):
+                    rows[doc.get("id") or path.parent.name] = doc
+        def root_of(jid):
+            seen, cur = set(), jid
+            while cur in rows and cur not in seen:
+                seen.add(cur)
+                parent = rows[cur].get("repair_of")
+                if not parent or parent not in rows:
+                    return cur
+                cur = parent
+            return cur
+        def depth(jid):
+            n, seen, cur = 0, set(), jid
+            while cur in rows and cur not in seen:
+                seen.add(cur)
+                parent = rows[cur].get("repair_of")
+                if not parent or parent not in rows:
+                    return n
+                n += 1
+                cur = parent
+            return n
+        root = root_of(job_id)
+        members = [doc for jid, doc in rows.items() if root_of(jid) == root]
+        members.sort(key=lambda d: (depth(d.get("id") or ""), str(d.get("created_at") or ""),
+                                    str(d.get("id") or "")))
+        ids = [m.get("id") for m in members]
+        idx = ids.index(job_id) if job_id in ids else -1
+        successor = None
+        if idx >= 0 and idx + 1 < len(members):
+            successor = members[idx + 1].get("id")
+        return {"root": root, "members": members, "ids": ids, "successor": successor,
+                "attempts": len(members), "latest": (members[-1] if members else {"id": job_id})}
+
+    def _request_state(self, job: dict, lineage: dict | None = None) -> dict:
+        """The request's derived state across its attempt chain (status + flags + acceptance).
+
+        No terminal `failed`: a postflight failure or a review reject puts the request in
+        `repair_queue` (a successor attempt is due/queued); at the attempt cap it reads
+        `needs_work` (the ticket asks for pipeline/prompt/source work). A successor that
+        succeeded reads `updated` on the request until acceptance; acceptance stays the
+        reader-token act (`achieved`).
+        """
         job_id = job.get("id", "")
-        flags = (self.read_flag(job_id) or {}).get("flags") or []
-        # Only an acceptance that carries a token-derived `reader` counts toward `achieved`
-        # (#1176): a record made by a free-text name is not an acceptance.
-        accepts = [a for a in ((self.read_acceptance(job_id) or {}).get("acceptances") or [])
-                   if isinstance(a, dict) and a.get("reader")]
-        last_flag = flags[-1] if flags else None
-        last_accept = accepts[-1] if accepts else None
+        lin = lineage or self._lineage(job_id)
+        members = lin.get("members") or ([job] if job else [])
+        latest = lin.get("latest") or job
+        latest_id = latest.get("id", job_id)
+        attempts = lin.get("attempts", max(1, len(members)))
+        cap = repairs.attempt_cap()
+        requester = self.requester_of(job_id, job)
+
+        flags_job = (self.read_flag(job_id) or {}).get("flags") or []
+        last_flag_job = flags_job[-1] if flags_job else None
+        flags_latest = (self.read_flag(latest_id) or {}).get("flags") or []
+        last_flag = flags_latest[-1] if flags_latest else None
+        accepts_latest = [a for a in ((self.read_acceptance(latest_id) or {}).get("acceptances") or [])
+                          if isinstance(a, dict) and a.get("reader")]
+        last_accept = accepts_latest[-1] if accepts_latest else None
+        reviews_latest = (self.read_review(latest_id) or {}).get("reviews") or []
+        last_review = reviews_latest[-1] if reviews_latest else None
         sups = ((self.read_supersession(job_id) or {}).get("supersessions") or [])
         last_sup = sups[-1] if sups else None
-        status = job.get("status")
-        requester = self.requester_of(job_id, job)
-        updated = max([str(x) for x in (job.get("finished_at"), job.get("started_at"), job.get("created_at")) if x]
+        latest_status = latest.get("status")
+        updated = max([str(x) for x in (latest.get("finished_at"), latest.get("started_at"),
+                                         latest.get("created_at"), job.get("finished_at"),
+                                         job.get("created_at")) if x]
                       + ([last_flag.get("at")] if last_flag and last_flag.get("at") else [])
                       + ([last_accept.get("at")] if last_accept and last_accept.get("at") else [])
                       + ([last_sup.get("at")] if last_sup and last_sup.get("at") else [])
                       + ([""]))
         flagged_after = bool(last_flag) and (last_accept is None
                                              or (last_flag.get("at") or "") > (last_accept.get("at") or ""))
-        # a supersession is a terminal act; a LATER user flag reopens the intent as `failed`
+        rejected = (bool(last_review) and last_review.get("rating") == "reject") or flagged_after
         superseded = bool(last_sup) and not (
-            last_flag and (last_flag.get("at") or "") > (last_sup.get("at") or ""))
-        if status == "queued":
-            state, is_open, reason, owner, next_action = (
-                "received", True, "queued; work has not started", "service", "start the attempt")
-        elif status == "running":
-            state, is_open, reason, owner, next_action = (
-                "running", True, "an attempt is running", "service", "wait for the attempt")
-        elif status == "failed":
-            reason = ("user report: " + (last_flag.get("whats_wrong") or "")) if flagged_after else (
-                job.get("error") or "failed with no reason recorded (a serving defect)")
-            state, is_open, owner, next_action = ("failed", True, "desk", "route a repair or a new attempt")
-        elif status == "succeeded":
-            if flagged_after:
-                state, is_open, owner, next_action = (
-                    "failed", True, "desk", "repair or a new attempt; the request stays open")
-                reason = "user report: " + (last_flag.get("whats_wrong") or "")
+            last_flag_job and (last_flag_job.get("at") or "") > (last_sup.get("at") or ""))
+        pf = latest.get("postflight") if isinstance(latest.get("postflight"), dict) else None
+        pf_ok = bool(pf.get("ok")) if pf is not None else True
+        active = [m for m in members if m.get("status") in ("queued", "running")]
+
+        if active:
+            act = active[-1]
+            if len(members) == 1 and act.get("id") == job_id and latest_status == "queued":
+                state, is_open, reason, owner, next_action = (
+                    "received", True, "queued; work has not started", "service", "start the attempt")
+            elif len(members) == 1 and act.get("id") == job_id and latest_status == "running":
+                state, is_open, reason, owner, next_action = (
+                    "running", True, "an attempt is running", "service", "wait for the attempt")
+            else:
+                state, is_open = "re_running", True
+                reason = "attempt %s is %s" % (act.get("id"), act.get("status"))
+                owner, next_action = "service", "wait for the successor attempt"
+        elif latest_status == "succeeded":
+            if rejected:
+                at_cap = attempts >= cap
+                state = "needs_work" if at_cap else "repair_queue"
+                is_open, owner = True, "desk"
+                if last_flag and flagged_after:
+                    reason = "user report: " + (last_flag.get("whats_wrong") or "")
+                elif last_review and last_review.get("rating") == "reject":
+                    reason = "review reject: " + ((last_review.get("reason") or last_review.get("corrections") or "")[:200])
+                else:
+                    reason = "user report: no reason recorded"
+                next_action = ("ticket open: pipeline/prompt/source work" if at_cap
+                               else "queue a new attempt on the current pipeline and prompt")
+            elif not pf_ok:
+                at_cap = attempts >= cap
+                state = "needs_work" if at_cap else "repair_queue"
+                is_open, owner = True, "desk"
+                reason = "latest attempt postflight failed: " + "; ".join(latest.get("postflight", {}).get("failures") or [])
+                next_action = ("ticket open: pipeline/prompt/source work" if at_cap
+                               else "queue a new attempt on the current pipeline and prompt")
             elif last_accept:
                 state, is_open = "achieved", False
                 reason = "accepted by " + str(last_accept.get("reader"))
                 owner, next_action = last_accept.get("reader"), None
+            elif len(members) > 1:
+                state, is_open = "updated", True
+                reason = "new attempt %s succeeded%s" % (
+                    latest_id, " (postflight ok)" if pf is not None else "")
+                owner, next_action = requester or "requester", "read the updated result and accept or flag it"
             else:
                 state, is_open = "generated_unverified", True
                 reason = "generated; no acceptance read yet"
                 owner, next_action = requester or "requester", "read the artifact and accept or flag it"
+        elif latest_status == "failed":
+            needs_work = attempts >= cap
+            if not needs_work and latest.get("repair_of"):
+                try:
+                    cls = failure_classifier.classify(self.root / latest_id).get("class")
+                except Exception:
+                    cls = None
+                if cls in repairs.NON_MECHANICAL:
+                    needs_work = True
+            state = "needs_work" if needs_work else "repair_queue"
+            is_open, owner = True, "desk"
+            if last_flag and flagged_after:
+                reason = "user report: " + (last_flag.get("whats_wrong") or "")
+            elif last_review and last_review.get("rating") == "reject":
+                reason = "review reject: " + ((last_review.get("reason") or "")[:200])
+            else:
+                reason = latest.get("error") or "attempt failed; queued for a new attempt"
+            next_action = ("ticket open: pipeline/prompt/source work" if needs_work
+                           else "queue a new attempt on the current pipeline and prompt")
         else:
             state, is_open, reason, owner, next_action = (
-                str(status), True, "state %r has no lifecycle mapping" % status, "desk", "inspect")
-        if superseded and status not in ("queued", "running"):
-            # terminal, not success: the successor achieved the intent; this artifact did not
-            state, is_open, owner, next_action = (
-                "superseded", False, last_sup.get("by"), None)
+                str(latest_status), True, "state %r has no lifecycle mapping" % latest_status, "desk", "inspect")
+        if superseded and latest_status not in ("queued", "running"):
+            state, is_open, owner, next_action = ("superseded", False, last_sup.get("by"), None)
             reason = "superseded by %s" % last_sup.get("successor")
         return {"state": state, "open": is_open, "reason": reason, "owner": owner,
                 "next_action": next_action, "updated_at": updated, "acceptance": last_accept,
-                "requester": requester, "flag_count": len(flags),
-                "superseded_by": (last_sup.get("successor") if superseded else None)}
+                "requester": requester, "flag_count": len(flags_job),
+                "superseded_by": (last_sup.get("successor") if superseded else None),
+                "successor": lin.get("successor"), "attempts": attempts, "attempt_cap": cap,
+                "latest_attempt": latest_id, "request_root": lin.get("root")}
 
-    def _decorate(self, job: dict) -> dict:
-        """Attach the last flag and the derived request state. Separate fields, never merged in."""
-        record = self.read_flag(job.get("id", ""))
+    def _decorate(self, job: dict, lineage: dict | None = None, rows: dict | None = None) -> dict:
+        """Attach the last flag, the latest review, the derived request state and successor."""
+        job_id = job.get("id", "")
+        lin = lineage or self._lineage(job_id, rows)
+        record = self.read_flag(job_id)
         flags = (record or {}).get("flags") or []
         job["flag"] = dict(flags[-1], count=len(flags)) if flags else None
-        review_record = self.read_review(job.get("id", ""))
+        review_record = self.read_review(job_id)
         reviews = (review_record or {}).get("reviews") or []
         job["review"] = dict(reviews[-1], count=len(reviews)) if reviews else None
-        job["request"] = self._request_state(job)
+        job["successor"] = lin.get("successor")
+        job["attempts"] = lin.get("attempts")
+        job["request"] = self._request_state(job, lin)
         # #1174 clause 3 (amended) / #1218: the failed-generation ticket and Kevu's beat need
         # the classifier class and the actual failure sentence (from the log when `error` is
         # null) on the row itself, not one lookup per job. No verdict field: this is the
@@ -820,7 +929,6 @@ class JobStore:
         # #1188/#1195: the persisted grade record shows on EVERY job row — the list too —
         # so a status reader can count graded vs ungraded without asking per job.  Read
         # from the file; no model call.
-        job_id = job.get("id", "")
         gpath = self.root / job_id / "out" / "grade.json" if job_id else None
         if gpath is not None and gpath.is_file():
             try:
@@ -843,6 +951,28 @@ class JobStore:
         else:
             job["ticket"] = {"filed": False, "bead": None, "external_ref": None}
         return job
+
+    def list(self) -> list[dict]:
+        raw = []
+        for path in self.root.glob("*/status.json"):
+            try:
+                with path.open(encoding="utf-8") as handle:
+                    doc = json.load(handle)
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(doc, dict):
+                raw.append(doc)
+        rows = {(doc.get("id") or ""): doc for doc in raw}
+        jobs = []
+        for doc in raw:
+            try:
+                jobs.append(self._decorate(doc, rows=rows))
+            except Exception:
+                continue
+        return sorted(jobs, key=lambda job: job.get("created_at") or "", reverse=True)
+
+    def get(self, job_id: str) -> dict:
+        return self._decorate(self._read(job_id))
 
     def list(self) -> list[dict]:
         jobs = []
@@ -964,23 +1094,16 @@ class JobStore:
         return delay
 
     def _auto_repair(self, job_id: str) -> None:
-        """Automatic repair attempt for a failed run (ticket #1175).
+        """Automatic new attempt after a failed run (#1175; #1233 ruling 2026-12-20).
 
-        Called by the drain after a run is marked failed. One attempt per original run
-        (the repair run carries repair_of / repair_class / repair_attempt / repair_trigger
-        = auto); a repair run is never repaired again (repair_of present); a class with
-        no mechanical repair (A/D/E/G) is left as it is - the classifier names the reason.
-        The original record is not rewritten here: the attempt is the NEW run's record.
+        Every failed generation gets a new attempt on the current pipeline and prompt,
+        bounded by repairs.attempt_cap() per request; repairs.attempt itself refuses at
+        the cap or on a repeated non-mechanical (D/E/G) class, naming why. The original
+        record is not rewritten: the attempt is the NEW run's record, linked via repair_of.
         """
         if os.environ.get("DUSTBAKE_AUTO_REPAIR", "1") == "0":
             return
         try:
-            job = self._read(job_id)
-            if job.get("repair_of"):
-                return
-            verdict = failure_classifier.classify(self.root / job_id)
-            if not verdict.get("repairable"):
-                return
             repairs.attempt(self, job_id, trigger="auto")
         except Exception:
             # an automatic attempt must never take the drain down; the run's record stands
@@ -1525,6 +1648,13 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except OSError:
                 return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
+            if stored.get("rating") == "reject":
+                # ruling 2026-12-20: a review reject queues a new attempt automatically
+                try:
+                    stored["rerun"] = repairs.attempt(store, job_id, trigger="review-reject")
+                except Exception as exc:
+                    stored["rerun"] = {"attempted": False, "new_job": None,
+                                       "reason": "rerun error: %s: %s" % (type(exc).__name__, exc)}
             return self._json(stored, HTTPStatus.CREATED)
 
         def _accept(self, job_id: str) -> None:

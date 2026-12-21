@@ -286,10 +286,11 @@ class DashboardTest(unittest.TestCase):
                                       {"whats_wrong": "the chair is upside down", "by": "evans"})
         self.assertEqual(status, 201)
         _, view = self.json_request(f"/api/jobs/{jid}")
-        self.assertEqual(view["request"]["state"], "failed")
+        self.assertEqual(view["request"]["state"], "repair_queue")
         self.assertTrue(view["request"]["open"])
         self.assertIn("upside down", view["request"]["reason"])
         self.assertIsNotNone(view["request"]["acceptance"])
+        self.assertEqual(view["request"]["successor"], None)
         self.assertEqual(view["status"], "succeeded")   # the pipeline record is untouched
         self.assertEqual(view["exit_code"], 0)
         _, listing = self.json_request("/api/open")
@@ -638,7 +639,7 @@ class DashboardTest(unittest.TestCase):
                                       {"evidence": "read the four views"}, headers=self.auth("dova"))
         self.assertEqual(status, 201)
         _, view = self.json_request(f"/api/jobs/{orig}")
-        self.assertEqual(view["request"]["state"], "failed")
+        self.assertEqual(view["request"]["state"], "repair_queue")
         self.assertTrue(view["request"]["open"])
         # no token -> 401; a non-requester, non-delegate -> 403 (nothing recorded)
         status, _ = self.json_request(f"/api/jobs/{orig}/supersede", "POST", {"successor": succ})
@@ -689,7 +690,7 @@ class DashboardTest(unittest.TestCase):
                                       {"whats_wrong": "still wrong", "by": "dova"})
         self.assertEqual(status, 201)
         _, view = self.json_request(f"/api/jobs/{orig}")
-        self.assertEqual(view["request"]["state"], "failed")
+        self.assertEqual(view["request"]["state"], "repair_queue")
         self.assertTrue(view["request"]["open"])
 
     def test_failed_job_records_the_failure_sentence_from_the_log(self):
@@ -820,11 +821,28 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("the knurl is melted", text)
         self.assertIn("keep the knurling straight", text)
         self.assertEqual(flag["flags"][0]["by"], "evans")
+        rerun = stored.get("rerun") or {}
+        self.assertTrue(rerun.get("attempted"), rerun)
+        succ = rerun["new_job"]
+        succ_view = self.wait(succ)
+        self.assertEqual(succ_view.get("repair_of"), jid)
+        self.assertEqual(succ_view.get("description"), "a machined brass control knob")
+        self.assertEqual(succ_view.get("repair_trigger"), "review-reject")
         _, view = self.json_request(f"/api/jobs/{jid}")
         self.assertEqual(view["status"], "succeeded")
         self.assertTrue(view["request"]["open"])
-        self.assertEqual(view["request"]["state"], "failed")
-        self.assertEqual(view["review"]["rating"], "reject")
+        self.assertEqual(view["request"]["state"], "updated")
+        self.assertEqual(view["request"]["successor"], succ)
+        self.assertEqual(view["request"]["attempts"], 2)
+        self.assertEqual(view["review"]["rating"], "reject")   # each run's review stays its own
+        _, sview = self.json_request(f"/api/jobs/{succ}")
+        self.assertIsNone(sview["review"])
+        self.assertEqual(sview.get("repair_of"), jid)
+        _, reviews = self.json_request("/api/reviews")
+        qrow = next(r for r in reviews["queue"] if r["id"] == jid)
+        self.assertEqual(qrow["successor"], succ)
+        self.assertEqual(qrow["request"]["state"], "updated")
+        self.assertIn("successor", (Path(__file__).resolve().parent / "review.html").read_text())
         # accept + non-empty corrections is still an accept: notes only, no flag, no failed state
         job2 = self.store.create("tiny.glb", "a worn office chair", 4, 512, b"glb")
         self.wait(job2["id"])
@@ -886,6 +904,60 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(stored["rating"], "reject")
         _, data2 = self.json_request("/api/reviews")
         self.assertIn("cccccccccccc", [row["id"] for row in data2["queue"]])
+
+    def test_review_reject_rerun_keeps_pinned_seed_and_carries_overrides(self):
+        """Ruling 2026-12-20: reject re-runs same source/desc/control/overrides; pinned seed kept."""
+        payload = base64.b64encode(b"glb").decode()
+        status, job = self.json_request("/api/jobs", "POST", {
+            "filename": "tiny.glb", "description": "a worn grey fabric office chair",
+            "control": "prompt-ab v4-material-prior tiny.glb seed 424242",
+            "seed_requested": 424242, "moss_prefix": "PREFIX ", "moss_neg": "neg",
+            "views": 4, "atlas": 512, "data_b64": payload}, headers=self.auth("dova"))
+        self.assertEqual(status, 202)
+        self.wait(job["id"])
+        status, stored = self.json_request(f"/api/jobs/{job['id']}/review", "POST", {
+            "rating": "reject", "reason": "boring", "by": "evans"}, origin=self.base)
+        self.assertEqual(status, 201)
+        rerun = stored["rerun"]
+        self.assertTrue(rerun["attempted"], rerun)
+        succ = self.store._read(rerun["new_job"])
+        self.assertEqual(succ.get("seed_requested"), 424242)
+        self.assertEqual(succ.get("control"), "prompt-ab v4-material-prior tiny.glb seed 424242")
+        self.assertEqual(succ.get("moss_prefix"), "PREFIX ")
+        self.assertEqual(succ.get("moss_neg_override"), "neg")
+        self.assertEqual(succ.get("repair_of"), job["id"])
+        # need_work at cap: DUSTBAKE_RERUN_CAP=2 -> root+successor is the cap; rejecting successor queues nothing
+        import os
+        saved = os.environ.get("DUSTBAKE_RERUN_CAP")
+        try:
+            os.environ["DUSTBAKE_RERUN_CAP"] = "2"
+            self.wait(rerun["new_job"])
+            status, stored2 = self.json_request(f"/api/jobs/{rerun['new_job']}/review", "POST", {
+                "rating": "reject", "reason": "still boring", "by": "evans"}, origin=self.base)
+            self.assertEqual(status, 201)
+            self.assertFalse(stored2["rerun"]["attempted"])
+            self.assertTrue(stored2["rerun"]["cap_reached"])
+            _, view = self.json_request(f"/api/jobs/{job['id']}")
+            self.assertEqual(view["request"]["state"], "needs_work")
+            self.assertEqual(view["request"]["attempts"], 2)
+            self.assertEqual(view["request"]["attempt_cap"], 2)
+            self.assertTrue(view["request"]["open"])
+            self.assertIn("pipeline/prompt/source work", view["request"]["next_action"])
+        finally:
+            if saved is None:
+                os.environ.pop("DUSTBAKE_RERUN_CAP", None)
+            else:
+                os.environ["DUSTBAKE_RERUN_CAP"] = saved
+
+    def test_unpinned_rerun_rerolls_seed_without_requesting_one(self):
+        job = self.store.create("tiny.glb", "a worn grey fabric office chair", 4, 512, b"glb")
+        self.wait(job["id"])
+        status, stored = self.json_request(f"/api/jobs/{job['id']}/review", "POST", {
+            "rating": "reject", "reason": "grey", "by": "evans"}, origin=self.base)
+        self.assertEqual(status, 201)
+        self.assertTrue(stored["rerun"]["attempted"])
+        succ = self.store._read(stored["rerun"]["new_job"])
+        self.assertIsNone(succ.get("seed_requested"))
 
     def test_index_nav_links_to_the_review_page(self):
         status, body = self.request("/")

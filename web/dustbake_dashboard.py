@@ -349,15 +349,37 @@ class JobStore:
         return job
 
     def _record_moss_seed(self, job_id: str, out: Path) -> None:
-        """Persist the seed moss_one.py wrote beside moss.png (moss.seed.json)."""
+        """Persist the seed + verbatim MOSS prompt/NEG/pointers moss_one.py wrote beside moss.png."""
+        changes = {}
         try:
             doc = json.loads((out / "moss.seed.json").read_text(encoding="utf-8"))
         except (OSError, ValueError, json.JSONDecodeError):
-            return
-        seed = doc.get("seed") if isinstance(doc, dict) else None
-        if isinstance(seed, bool) or not isinstance(seed, int):
-            return
-        self._update(job_id, seed=seed, seed_pinned=bool(doc.get("seed_pinned", False)))
+            doc = None
+        if isinstance(doc, dict):
+            seed = doc.get("seed")
+            if not isinstance(seed, bool) and isinstance(seed, int):
+                changes["seed"] = seed
+                changes["seed_pinned"] = bool(doc.get("seed_pinned", False))
+        try:
+            pdoc = json.loads((out / "moss.prompt.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            pdoc = None
+        if isinstance(pdoc, dict):
+            if "seed" not in changes:
+                seed = pdoc.get("seed")
+                if not isinstance(seed, bool) and isinstance(seed, int):
+                    changes["seed"] = seed
+                    changes["seed_pinned"] = bool(pdoc.get("seed_pinned", False))
+            if isinstance(pdoc.get("prompt"), str):
+                changes["moss_prompt"] = pdoc["prompt"]
+            if isinstance(pdoc.get("neg"), str):
+                changes["moss_neg"] = pdoc["neg"]
+            if isinstance(pdoc.get("source"), str):
+                changes["moss_source"] = pdoc["source"]
+            if isinstance(pdoc.get("generator"), dict):
+                changes["moss_generator"] = pdoc["generator"]
+        if changes:
+            self._update(job_id, **changes)
 
     # --- flags (ticket #1173) -------------------------------------------------------------
     # A flag is the USER'S verdict on a generation, and it lives BESIDE the record, never in

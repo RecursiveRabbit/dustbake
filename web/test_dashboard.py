@@ -854,6 +854,9 @@ class DashboardTest(unittest.TestCase):
             status, body = self.request(path)
             self.assertEqual(status, 200, path)
             self.assertIn(b"review", body.lower())
+            self.assertIn(b"moss.png", body)
+            self.assertIn(b"depth.png", body)
+            self.assertIn(b"MOSS prompt", body)
         # fixture jobs: a shadow candidate, another failed job, another succeeded job
         shadow_id = json.loads((Path(__file__).resolve().parent / "review_shadow.json").read_text())[0]
         def write(jid, status, created):
@@ -861,7 +864,8 @@ class DashboardTest(unittest.TestCase):
             (job_dir / "out").mkdir(parents=True, exist_ok=True)
             doc = {"id": jid, "filename": "m.glb", "description": "x", "views": 4, "atlas": 512,
                    "status": status, "created_at": created, "started_at": None, "finished_at": None,
-                   "exit_code": 0 if status == "succeeded" else 1, "error": None, "files": []}
+                   "exit_code": 0 if status == "succeeded" else 1, "error": None, "files": [],
+                   "seed": 123, "seed_pinned": False, "moss_prompt": "PREFIX + x", "moss_neg": "neg"}
             if status == "failed":
                 doc["error"] = "sculta: compile failed (exit 1)"
             (job_dir / "status.json").write_text(json.dumps(doc))
@@ -874,6 +878,8 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(ids[0], shadow_id)
         self.assertLess(ids.index("dddd11112222"), ids.index("eeee11112222"))
         self.assertIn("files", data["queue"][0])
+        self.assertEqual(data["queue"][0]["moss_prompt"], "PREFIX + x")
+        self.assertEqual(data["queue"][0]["moss_neg"], "neg")
 
     def test_seed_requested_is_validated_and_persisted(self):
         payload = base64.b64encode(b"glb").decode()
@@ -990,6 +996,49 @@ class DashboardTest(unittest.TestCase):
         record = self.store._read(job_id)
         self.assertEqual(record["seed"], 123456789)
         self.assertIs(record["seed_pinned"], True)
+
+    def test_moss_prompt_sidecar_is_persisted_in_the_job_record(self):
+        """#1233 addendum: verbatim MOSS prompt, NEG, source and generator pointers land in status."""
+        import dustbake_dashboard as dd
+        job_id = "2a3b4c5d6e7f"
+        job_dir = self.store.root / job_id
+        (job_dir / "source").mkdir(parents=True)
+        out = job_dir / "out"; out.mkdir()
+        (job_dir / "source" / "model.glb").write_bytes(b"glb")
+        (out / "moss.prompt.json").write_text(json.dumps({
+            "prompt": "PREFIX + a worn grey fabric office chair",
+            "neg": "photo, text, saturated",
+            "seed": 424242, "seed_pinned": True, "source": "moss_one.py",
+            "generator": {"workflow": "blender/tools/moss_depth.py", "unet": "u", "lora": "l", "clip": "c", "vae": "v"},
+        }), encoding="utf-8")
+        job = {"id": job_id, "filename": "model.glb", "description": "a worn grey fabric office chair",
+               "views": 4, "atlas": 512, "status": "running",
+               "created_at": "2026-12-15T00:00:00-05:00"}
+        self.store._write(job_id, job)
+
+        class FakeProc:
+            pid = 0
+            stdout = iter(())
+
+            def wait(self, timeout=None):
+                return 2
+
+        saved_popen = dd.subprocess.Popen
+        saved_bin = dd.DUSTBAKE_BIN
+        try:
+            dd.subprocess.Popen = lambda command, **kwargs: FakeProc()
+            dd.DUSTBAKE_BIN = "/bin/dustbake"
+            self.store._run_pipeline(job)
+        finally:
+            dd.subprocess.Popen = saved_popen
+            dd.DUSTBAKE_BIN = saved_bin
+        record = self.store._read(job_id)
+        self.assertEqual(record["moss_prompt"], "PREFIX + a worn grey fabric office chair")
+        self.assertEqual(record["moss_neg"], "photo, text, saturated")
+        self.assertEqual(record["seed"], 424242)
+        self.assertIs(record["seed_pinned"], True)
+        self.assertEqual(record["moss_source"], "moss_one.py")
+        self.assertEqual(record["moss_generator"]["workflow"], "blender/tools/moss_depth.py")
 
     def test_missing_moss_seed_sidecar_leaves_record_unchanged(self):
         import dustbake_dashboard as dd

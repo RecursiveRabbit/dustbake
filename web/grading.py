@@ -10,6 +10,8 @@ ONE RECORD, FOUR WITNESSES, NO VERDICT.
     sees      {described, could_not_see[], model, at}   <- JoyCaption on loopback, blind
     alignment {cos_intent, cos_format, cos_wrong, margins}  <- CLIP, CPU, one metric space
     says      {maker_sentence, ...}              <- the maker's words, or empty and saying so
+    moss      {image, sha256, prompt, neg, seed, seed_pinned, source, generator, recorded}
+              <- the generated MOSS sheet + the verbatim prompt/NEG/seed actually sent
 
 THE FOUR RULES (from the row, and they are enforced here, not described):
 
@@ -184,6 +186,51 @@ def artifact_identity(run_dir, facts=None):
     return {"glb": path.name, "sha256": h.hexdigest(), "bytes": path.stat().st_size}
 
 
+def _first_value(*values):
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
+def moss_identity(run_dir, status, run_json, rendered_view=None):
+    """The MOSS sheet + the verbatim MOSS prompt/NEG/seed/pointers that produced it.
+
+    Read from status.json (web-persisted) with run.json as fallback for older records.
+    moss.png's sha256 keys the generated sheet; /grade's sees/alignment measure the
+    rendered view instead, named in `rendered_view_measured`.
+    """
+    out = Path(run_dir) / "out"
+    path = out / "moss.png"
+    present = path.is_file()
+    sha = None
+    size = None
+    if present:
+        h = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                h.update(chunk)
+        sha = h.hexdigest()
+        size = path.stat().st_size
+    status = status if isinstance(status, dict) else {}
+    run_json = run_json if isinstance(run_json, dict) else {}
+    prompt = _first_value(status.get("moss_prompt"), run_json.get("moss_prompt"))
+    return {
+        "image": "moss.png" if present else None,
+        "present": present,
+        "sha256": sha,
+        "bytes": size,
+        "prompt": prompt,
+        "neg": _first_value(status.get("moss_neg"), run_json.get("moss_neg")),
+        "seed": _first_value(status.get("seed"), run_json.get("seed")),
+        "seed_pinned": _first_value(status.get("seed_pinned"), run_json.get("seed_pinned")),
+        "source": _first_value(status.get("moss_source"), run_json.get("moss_source")),
+        "generator": _first_value(status.get("moss_generator"), run_json.get("moss_generator")),
+        "recorded": prompt is not None,
+        "rendered_view_measured": rendered_view,
+    }
+
+
 def _atomic_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -290,6 +337,7 @@ def grade(run_dir):
         "sees": sees,
         "alignment": align,
         "says": says,
+        "moss": moss_identity(run_dir, status, run_json, image.name),
     }
     record["artifact"] = artifact_identity(run_dir, facts)
     return assert_no_verdict(record)

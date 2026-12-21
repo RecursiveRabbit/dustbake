@@ -173,6 +173,15 @@ class DashboardTest(unittest.TestCase):
         self.assertIn(b"viewer.target = '_blank'", body)
         self.assertIn(b"spin.target = '_blank'", body)
 
+    def test_home_card_keeps_file_downloads_after_the_runs_review_merge(self):
+        """Evans 2026-12-20: individual GLB downloads disappeared in the merge."""
+        status, body = self.request("/index.html")
+        self.assertEqual(status, 200)
+        self.assertIn(b"files: ", body)
+        self.assertIn(b"const a = el('a', name); a.href = fileUrl(job, name);", body)
+        self.assertIn(b"for (const name of ordered)", body)
+        self.assertIn(b"GET  /api/jobs/&lt;id&gt;/files/&lt;name&gt;", body)
+
     def test_static_route_refuses_traversal_and_unknown_types(self):
         for path in (
             "/static/../dustbake_dashboard.py",

@@ -229,6 +229,18 @@ function renderCard(job, shadowFirst, reasons) {
   if (g.graded) { links.append(' · '); const gr = el('a', 'grade record'); gr.href = g.url || `/api/jobs/${job.id}/grade`; links.append(gr); }
   box.append(links);
 
+  // Restored after the Runs+Review merge: every job file stays downloadable from the card.
+  if (files.length) {
+    const fl = el('p'); fl.className = 'meta files';
+    fl.append(el('span', 'files: '));
+    const ordered = files.slice().sort((a, b) => (b.endsWith('.glb') - a.endsWith('.glb')) || a.localeCompare(b));
+    for (const name of ordered) {
+      if (fl.childNodes.length > 1) fl.append(' · ');
+      const a = el('a', name); a.href = fileUrl(job, name); fl.append(a);
+    }
+    box.append(fl);
+  }
+
   if (job.review) {
     const last = el('p', `last review: ${job.review.rating} by ${job.review.by || '—'} at ${job.review.at}` +
       (job.review.reason ? ` — ${job.review.reason}` : '') +

@@ -84,6 +84,17 @@ class MossSeedTest(unittest.TestCase):
         self.assertIsNone(m.build_camera_boxes([{"rect": [0, 0, 512, 512]}], 1024, 512))
         self.assertIsNone(m.build_camera_boxes(cams, 512, 512))
 
+    def test_load_extra_boxes_validates_and_builds_metadata(self):
+        m = load_moss_one()
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "boxes.json")
+            open(p, "w").write('[{"x":150,"y":180,"width":215,"height":193,"desc":"engine"}, {"x":0,"y":0,"width":9000,"height":10,"desc":"bad"}]')
+            boxes = m.load_extra_boxes(p, 512, 512)
+        self.assertEqual(len(boxes), 1)
+        self.assertEqual(boxes[0]["metadata"]["desc"], "engine")
+        self.assertEqual(boxes[0]["metadata"]["type"], "obj")
+
     def test_graph_bbox_wires_layout_prompt_and_depth_image(self):
         m = load_moss_one()
         from moss_depth import graph_bbox

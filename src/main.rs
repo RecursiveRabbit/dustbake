@@ -137,6 +137,8 @@ enum Cmd {
         #[arg(long, default_value = "http://127.0.0.1:8188")] comfy: String,
         /// Pin an important camera angle as AZ/EL (repeatable); the solver fills the rest.
         #[arg(long = "view")] views_forced: Vec<String>,
+        /// Extra layout box X,Y,W,H,LABEL (repeatable), e.g. 150,180,215,193,engine.
+        #[arg(long = "box")] extra_boxes: Vec<String>,
     },
 }
 
@@ -1007,7 +1009,7 @@ fn main() -> Result<()> {
             }
             if fails > 0 { std::process::exit(2); }
         }
-        Cmd::Run { sculta, desc, out, views: n, atlas, graph, comfy, views_forced } => {
+        Cmd::Run { sculta, desc, out, views: n, atlas, graph, comfy, views_forced, extra_boxes } => {
             std::fs::create_dir_all(&out)?;
             let exe = std::env::current_exe()?;
             let glb = out.join("model.glb");
@@ -1079,6 +1081,23 @@ fn main() -> Result<()> {
                 .status()?;
             if !st.success() { return Err(anyhow::anyhow!("views failed")); }
 
+            let mut extra_box_json: Vec<serde_json::Value> = Vec::new();
+            for spec in &extra_boxes {
+                let parts: Vec<&str> = spec.splitn(5, ',').collect();
+                if parts.len() != 5 {
+                    anyhow::bail!("--box expects X,Y,W,H,LABEL, got {:?}", spec);
+                }
+                let n = |x: &str| x.trim().parse::<u32>().map_err(|_| anyhow::anyhow!("--box: bad number {:?}", x));
+                extra_box_json.push(serde_json::json!({
+                    "x": n(parts[0])?, "y": n(parts[1])?, "width": n(parts[2])?, "height": n(parts[3])?,
+                    "desc": parts[4].trim(),
+                }));
+            }
+            let extra_boxes_path = out.join("boxes.json");
+            if !extra_box_json.is_empty() {
+                std::fs::write(&extra_boxes_path, serde_json::to_string_pretty(&extra_box_json)?)?;
+                println!("run: extra boxes {:?}", extra_box_json);
+            }
             let moss = out.join("moss.png");
             let res = match &graph {
                 Some(g) => std::fs::read_to_string(g)?.trim().to_string(),
@@ -1095,6 +1114,7 @@ fn main() -> Result<()> {
                     .args(["tools/moss_one.py"]).arg(&depth).arg(&moss).arg(&desc_arg).arg(&res)
                     .env("COMFY_HOST", &comfy)
                     .env("MOSS_CAMS", &cams)
+                    .env("MOSS_EXTRA_BOXES", &extra_boxes_path)
                     .status().context("moss_one.py")?;
                 if st.success() { ok = true; break; }
                 if attempt < retries {
@@ -1178,6 +1198,9 @@ fn main() -> Result<()> {
                 "views": t.views, "objective": t.objective, "feasible": t.feasible,
                 "reason": t.reason, "stats": stat_json(&t.stats),
             })).collect();
+            if !extra_box_json.is_empty() {
+                report["extra_boxes"] = serde_json::Value::Array(extra_box_json.clone());
+            }
             report["view_plan"] = serde_json::json!({
                 "template": plan.template, "sheet": [plan.sheet_w, plan.sheet_h],
                 "px": plan.sheet_px, "objective": plan.objective,

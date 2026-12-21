@@ -289,6 +289,33 @@ def build_camera_boxes(cams, width, height):
     return boxes
 
 
+def load_extra_boxes(path, width, height):
+    """Extra content boxes (e.g. {"label":"engine"}) appended after the camera boxes."""
+    import json as _json
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = _json.load(fh)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for b in raw:
+        if not isinstance(b, dict):
+            continue
+        try:
+            x, y, w, h = int(b["x"]), int(b["y"]), int(b["width"]), int(b["height"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        label = str(b.get("desc") or b.get("label") or "").strip()
+        if w <= 0 or h <= 0 or x < 0 or y < 0 or x + w > width or y + h > height or not label:
+            continue
+        out.append({"x": x, "y": y, "width": w, "height": h,
+                    "metadata": {"type": str(b.get("type") or "obj"), "text": str(b.get("text") or ""),
+                                 "desc": label, "palette": []}})
+    return out
+
+
 def generator_pointers(bbox_boxes=None):
     if bbox_boxes is not None:
         return {"workflow": "blender/tools/moss_depth.py:graph_bbox", "unet": BBOX_UNET,
@@ -377,6 +404,11 @@ def main():
             with open(cams_path, encoding="utf-8") as fh:
                 boxes = build_camera_boxes(json.load(fh), w, h)
             if boxes:
+                extra_path = os.environ.get("MOSS_EXTRA_BOXES")
+                extra = load_extra_boxes(extra_path, w, h) if extra_path else []
+                if extra:
+                    boxes.extend(extra)
+                    print('moss: extra boxes', len(extra), 'from', extra_path)
                 print('moss: camera boxes', len(boxes), 'from', cams_path)
             else:
                 print('moss: cams manifest has no usable rects; legacy graph')

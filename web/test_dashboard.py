@@ -146,6 +146,16 @@ class DashboardTest(unittest.TestCase):
             self.assertEqual(status, 200, path)
             self.assertTrue(body, path)
 
+    def test_viewer_link_with_only_a_job_id_loads_the_baked_glb(self):
+        """#1233: /viewer.html?id=<job> must load that job's model_textured.glb when ?src= is absent."""
+        status, body = self.request("/static/viewer.js")
+        self.assertEqual(status, 200)
+        self.assertIn(b"params.get('src') || (JOB ?", body)
+        self.assertIn(b"/files/model_textured.glb", body)
+        status, page = self.request("/review.html")
+        self.assertEqual(status, 200)
+        self.assertIn(b"viewer.html?id=", page)
+
     def test_static_route_refuses_traversal_and_unknown_types(self):
         for path in (
             "/static/../dustbake_dashboard.py",

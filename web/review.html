@@ -149,8 +149,10 @@ function card(job, shadowFirst) {
   box.append(mp);
 
   const links = el('p'); links.className = 'meta';
-  const viewer = el('a', 'open in 3D viewer ↗'); viewer.href = `/viewer.html?id=${encodeURIComponent(job.id)}`; links.append(viewer);
-  links.append(' · ');
+  if (files.includes('model_textured.glb')) {
+    const viewer = el('a', 'open in 3D viewer ↗'); viewer.href = `/viewer.html?id=${encodeURIComponent(job.id)}`; links.append(viewer);
+    links.append(' · ');
+  }
   const apiLink = el('a', 'job API'); apiLink.href = `/api/jobs/${encodeURIComponent(job.id)}`; links.append(apiLink);
   if (files.includes('spin.gif')) { links.append(' · '); const spin = el('a', 'spin.gif'); spin.href = fileUrl(job, 'spin.gif'); links.append(spin); }
   if (g.graded) { links.append(' · '); const gr = el('a', 'grade record'); gr.href = g.url || `/api/jobs/${job.id}/grade`; links.append(gr); }

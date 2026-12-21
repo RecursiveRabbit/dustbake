@@ -35,8 +35,10 @@ MOSS host is down and nothing will generate.
 Three things matter in that command:
 
 - **`--desc`** is two or three sentences of *materials, colours and wear*. Name the object,
-  its materials, two or three structural features, and one mood. Do not ask for lettering,
-  numbers or dials — the generator cannot place them. Never describe something *behind* glass.
+  its materials, two or three structural features, and one mood. A bare object ("a worn
+  office chair") gets a plain material default from `moss_one.py`; naming the materials
+  yourself remains the most controlled path. Do not ask for lettering, numbers or dials —
+  the generator cannot place them. Never describe something *behind* glass.
 - **`--views 16`** is the standard capture. Sixteen views at 512 px is the resolution ceiling;
   more views means smaller panels, not more detail.
 - **`--comfy`** must point at the MOSS host. The built-in default is sanitised to localhost and

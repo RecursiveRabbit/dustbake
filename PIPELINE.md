@@ -198,6 +198,18 @@ description of "A jukebox." makes it 89, so the strongest signal in the prompt b
 neutral clay cabinet. Two or three sentences put the description at 200+ characters and
 it becomes the subject again. Short is good; *shorter than the boilerplate* is not.
 
+**A bare object gets a concrete material default.** `moss_one.py` checks whether the
+description names a material (wood, metal, fabric, leather, ceramic, ...). If none is
+named, it appends a plain material clause for common objects — e.g. `a worn office chair`
+becomes `a worn office chair, worn wood frame, padded fabric upholstery, scuffed metal
+base`, and `a pair of scissors` gets steel blades with worn painted or rubber handles — with
+a generic concrete fallback for unknown nouns; the prompt record carries
+`source: moss_one.py:materials`. Measured 2026-12-20 on the `control-origin.glb` depth sheet,
+seed 424242: the bare prompt and a generic "use plausible materials" prefix both produced
+flat grey stone; concrete material words produced a wood/fabric/metal chair at seeds
+424242 and 7. Any material the requester names is left untouched. Set
+`MOSS_MATERIAL_DEFAULTS=0` to restore the bare prompt for an A/B run.
+
 **Keep it to a few sentences.** A twelve-clause materials spec is counter-productive at
 512 px per view: the generator cannot honour that much surface detail, so the clauses add
 noise for the vote to average rather than detail. Three sentences naming the object, its

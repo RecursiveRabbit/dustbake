@@ -1,25 +1,110 @@
 """moss_one.py <depth.png> <out.png> <prompt> <WxH> — one MOSS generation through Comfy."""
-import sys, os, json, time, random, urllib.error
+import sys, os, re, json, time, random, urllib.error
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import comfy
 from moss_depth import graph, POS, NEG, UNET, LORA, CLIP, VAE
 
 DEFAULT_PREFIX = "Preview of unlit textured game asset against a solid flat black background.\n\n"
 
+# A bare object description ("a worn office chair") has no material for MOSS to draw:
+# on 2026-12-20 the same depth sheet and seed produced flat grey stone for the bare
+# description, wood/fabric/metal for a concrete material clause, and little change for
+# generic instructions like "use plausible materials".  When the description names no
+# material, append a concrete, ordinary material clause (th-824, review reject).  Any
+# material word the requester supplied is left untouched.
+_MATERIAL_CUE = re.compile(r"\b(?:"
+    r"wood|wooden|oak|pine|birch|walnut|mahogany|plywood|bamboo|"
+    r"metal|metallic|steel|iron|brass|bronze|copper|alumin(?:i)?um|chrome|tin|zinc|pewter|"
+    r"titanium|gunmetal|cast[- ]iron|"
+    r"fabric|cloth|textile|canvas|denim|linen|cotton|wool|felt|velvet|tweed|leather|suede|"
+    r"plastic|rubber|vinyl|nylon|polyester|resin|acrylic|foam|mesh|wicker|rattan|"
+    r"glass|ceramic|porcelain|clay|terracotta|stone|marble|granite|slate|concrete|cement|"
+    r"plaster|brick|cardboard|paper|cork|straw|bone|"
+    r"paint(?:ed)?|enamel(?:led)?|varnish(?:ed)?|lacquer(?:ed)?|rust(?:y|ed)?|corroded|"
+    r"tarnished|patina"
+    r")\b", re.I)
+
+# Concrete material defaults by ordinary object noun, checked in order.  These are
+# deliberately plain, lived-in materials rather than a single grey surface.
+OBJECT_MATERIAL_DEFAULTS = (
+    (re.compile(r"\b(?:chair|armchair|stool|seat|bench|sofa|couch)\b", re.I),
+     "worn wood frame, padded fabric upholstery, scuffed metal base"),
+    (re.compile(r"\b(?:scissors?|shears?|clippers?)\b", re.I),
+     "brushed steel blades, worn painted or rubber handles"),
+    (re.compile(r"\b(?:knife|knives|blade|sword|machete|axe|hatchet|saw|chisel)\b", re.I),
+     "brushed steel with a worn wooden or rubber grip"),
+    (re.compile(r"\b(?:hammer|wrench|spanner|pliers|screwdriver|drill|tool|tools)\b", re.I),
+     "brushed steel with a worn painted or rubber grip"),
+    (re.compile(r"\b(?:knob|dial|button|switch|lever|handle)\b", re.I),
+     "brushed metal and worn painted or plastic housing"),
+    (re.compile(r"\b(?:table|desk|shelf|bookcase|cupboard|wardrobe|dresser|drawer|cabinet)\b", re.I),
+     "worn wood with scuffed metal fittings"),
+    (re.compile(r"\b(?:box|crate|chest|trunk|container|barrel|drum|bucket)\b", re.I),
+     "weathered wood and scuffed metal bands"),
+    (re.compile(r"\b(?:lamp|lantern|torch)\b", re.I),
+     "aged metal and dusty glass"),
+    (re.compile(r"\b(?:mug|cup|teapot|kettle|pot|pan|bowl|plate|dish)\b", re.I),
+     "worn ceramic or brushed metal with subtle stains"),
+    (re.compile(r"\b(?:bottle|jar|vase|flask|can)\b", re.I),
+     "scuffed glass or painted metal with worn surfaces"),
+    (re.compile(r"\b(?:robot|droid|machine|mech|engine|motor|gear|gearbox)\b", re.I),
+     "painted steel plates, scuffed edges, dark oil grime"),
+    (re.compile(r"\b(?:vehicle|car|truck|van|cart|wagon|bike|bicycle|motorcycle|"
+                r"ship|boat|plane|aircraft|train|hauler|freighter|corvette|shuttle|"
+                r"spacecraft|spaceship)\b", re.I),
+     "painted metal panels, worn rubber, subtle grime"),
+    (re.compile(r"\b(?:door|gate|fence)\b", re.I),
+     "weathered wood and wrought iron"),
+    (re.compile(r"\b(?:window|window frame)\b", re.I),
+     "worn painted wood and dusty glass"),
+)
+FALLBACK_MATERIAL_DEFAULT = (
+    "ordinary real-world materials such as worn wood, painted metal, and fabric, "
+    "with natural colours and light wear"
+)
+
+
+def expand_object_description(description, environ=None):
+    """Add a concrete material default when the description names no material.
+
+    Returns (text, added_clause).  A description that already names a material, or
+    a full prompt starting with the system prefix, is returned untouched.  Set
+    MOSS_MATERIAL_DEFAULTS=0 to restore the bare verbatim behaviour for an A/B run.
+    """
+    env = os.environ if environ is None else environ
+    text = (description or "").strip()
+    if not text or str(env.get("MOSS_MATERIAL_DEFAULTS", "1")).strip().lower() in ("0", "false", "no", "off"):
+        return text, None
+    if text.startswith("Preview of unlit textured game asset"):
+        return text, None
+    if _MATERIAL_CUE.search(text):
+        return text, None
+    clause = FALLBACK_MATERIAL_DEFAULT
+    for pattern, hinted in OBJECT_MATERIAL_DEFAULTS:
+        if pattern.search(text):
+            clause = hinted
+            break
+    base = text.rstrip(" .!;,?")
+    return f"{base}, {clause}", clause
+
+
 def moss_prompt_text(description, environ=None):
     """The verbatim prompt actually sent to MOSS, plus its source.
 
     A description gets the system prefix (unless it already starts with it); no
     description falls back to moss_depth.POS, exactly as graph() resolves prompt or POS.
+    A bare object description receives a concrete material default (source
+    "moss_one.py:materials").
     """
     env = os.environ if environ is None else environ
     text = (description or "").strip()
     if text in ("", "-"):
         return POS, "moss_depth.POS"
     prefix = env.get("MOSS_PREFIX", DEFAULT_PREFIX)
-    if not text.startswith("Preview of unlit textured game asset"):
-        text = prefix + text
-    return text, "moss_one.py"
+    if text.startswith("Preview of unlit textured game asset"):
+        return text, "moss_one.py"
+    expanded, added = expand_object_description(text, env)
+    return prefix + expanded, ("moss_one.py:materials" if added else "moss_one.py")
 
 def generator_pointers():
     return {"workflow": "blender/tools/moss_depth.py", "unet": UNET, "lora": LORA,

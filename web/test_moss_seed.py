@@ -41,13 +41,50 @@ class MossSeedTest(unittest.TestCase):
         self.assertEqual(prompt, m.DEFAULT_PREFIX + "a worn grey fabric office chair")
         self.assertEqual(source, "moss_one.py")
         prompt2, source2 = m.moss_prompt_text("a chair", {"MOSS_PREFIX": "X "})
-        self.assertEqual(prompt2, "X a chair")
+        self.assertEqual(prompt2, "X a chair, worn wood frame, padded fabric upholstery, scuffed metal base")
+        self.assertEqual(source2, "moss_one.py:materials")
         self.assertEqual(m.moss_prompt_text("Preview of unlit textured game asset, plain", {})[0],
                          "Preview of unlit textured game asset, plain")
         for empty in (None, "", "-", "   "):
             prompt3, source3 = m.moss_prompt_text(empty, {})
             self.assertEqual(prompt3, m.POS)
             self.assertEqual(source3, "moss_depth.POS")
+
+    def test_bare_object_description_gets_concrete_material_defaults(self):
+        m = load_moss_one()
+        chair, added = m.expand_object_description("a worn office chair")
+        self.assertEqual(chair, "a worn office chair, worn wood frame, padded fabric upholstery, scuffed metal base")
+        self.assertEqual(added, "worn wood frame, padded fabric upholstery, scuffed metal base")
+        chairs, _ = m.moss_prompt_text("a worn office chair", {})
+        self.assertEqual(chairs, m.DEFAULT_PREFIX + chair)
+        scissors, added2 = m.expand_object_description("a pair of scissors")
+        self.assertEqual(scissors, "a pair of scissors, brushed steel blades, worn painted or rubber handles")
+        self.assertIsNotNone(added2)
+        self.assertIn("steel", added2)
+        # a bare object with no known noun still gets a concrete fallback, not grey air
+        mystery, mystery_added = m.expand_object_description("a strange artifact")
+        self.assertEqual(mystery, "a strange artifact, " + m.FALLBACK_MATERIAL_DEFAULT)
+        self.assertIn("wood", mystery_added)
+
+    def test_named_materials_and_full_prompts_are_untouched(self):
+        m = load_moss_one()
+        for text in ("a worn grey fabric office chair",
+                     "a red leather armchair with brass studs, dark oak legs",
+                     "a worn stone office chair",
+                     "a machined brass control knob",
+                     "a white ceramic cube with a black QR code"):
+            self.assertEqual(m.expand_object_description(text), (text, None), text)
+        full = "Preview of unlit textured game asset, a chair"
+        self.assertEqual(m.expand_object_description(full), (full, None))
+        self.assertEqual(m.moss_prompt_text(full, {}), (full, "moss_one.py"))
+
+    def test_material_defaults_can_be_disabled_for_ab(self):
+        m = load_moss_one()
+        self.assertEqual(m.expand_object_description("a worn office chair", {"MOSS_MATERIAL_DEFAULTS": "0"}),
+                         ("a worn office chair", None))
+        prompt, source = m.moss_prompt_text("a worn office chair", {"MOSS_MATERIAL_DEFAULTS": "0"})
+        self.assertEqual(prompt, m.DEFAULT_PREFIX + "a worn office chair")
+        self.assertEqual(source, "moss_one.py")
 
     def test_prompt_record_carries_verbatim_prompt_neg_seed_and_pointers(self):
         m = load_moss_one()

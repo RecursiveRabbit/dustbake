@@ -156,6 +156,16 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"viewer.html?id=", page)
 
+    def test_viewer_zoom_out_is_not_capped_to_a_finite_distance(self):
+        """#1233: a 672 m LastToll is on the viewer; zoom-out must not clamp at 200 and
+        the near/far planes follow the actual distance."""
+        status, body = self.request("/static/mini-viewer.js")
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"controls.maxDistance = 200", body)
+        self.assertIn(b"controls.maxDistance = Infinity", body)
+        self.assertIn(b"controls.minDistance = Math.max(radius", body)
+        self.assertIn(b"camera.position.distanceTo(controls.target)", body)
+
     def test_static_route_refuses_traversal_and_unknown_types(self):
         for path in (
             "/static/../dustbake_dashboard.py",

@@ -64,7 +64,7 @@ export function createViewer({ canvas, compact = false, onState = () => {} } = {
   controls.dampingFactor = 0.08;
   controls.screenSpacePanning = true;
   controls.minDistance = 0.05;
-  controls.maxDistance = 200;
+  controls.maxDistance = Infinity;  // framed per object in frameObject; a 672 m ship or a planet must fit
   controls.touches = { ONE: THREE.TOUCH.ROTATE, TWO: THREE.TOUCH.DOLLY_PAN };
 
   const root = new THREE.Group();
@@ -106,10 +106,14 @@ export function createViewer({ canvas, compact = false, onState = () => {} } = {
     root.position.sub(centre).add(new THREE.Vector3(0, size.y * 0.5, 0));
     const distance = (radius / Math.tan((camera.fov * Math.PI) / 360)) * (compact ? 1.45 : 1.9);
     camera.position.set(distance * 0.62, distance * 0.48, distance * 0.78);
-    camera.near = Math.max(distance / 400, 0.001);
-    camera.far = distance * 60;
+    camera.near = Math.max(distance / 400, 0.0001);
+    camera.far = Math.max(distance * 60, radius * 8);
     camera.updateProjectionMatrix();
     controls.target.set(0, size.y * 0.45, 0);
+    // Scale-aware limits: close enough to inspect a 10 cm knob, open-ended so a
+    // 672 m hull or a planet can be framed and zoomed out from.
+    controls.minDistance = Math.max(radius * 0.02, 0.001);
+    controls.maxDistance = Infinity;
     controls.update();
 
     if (grid) { scene.remove(grid); grid.geometry.dispose(); grid.material.dispose(); grid = null; }
@@ -199,6 +203,16 @@ export function createViewer({ canvas, compact = false, onState = () => {} } = {
   function tick() {
     if (disposed) return;
     controls.update();
+    // Keep the clip planes proportional to the real viewing distance so zooming in
+    // or arbitrarily far out never clips the model.
+    const viewDistance = camera.position.distanceTo(controls.target);
+    const near = Math.max(viewDistance / 400, 0.0001);
+    const far = Math.max(viewDistance * 60, (report.radius || 1) * 8);
+    if (near !== camera.near || far !== camera.far) {
+      camera.near = near;
+      camera.far = far;
+      camera.updateProjectionMatrix();
+    }
     renderer.render(scene, camera);
     frameHandle = requestAnimationFrame(tick);
   }

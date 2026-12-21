@@ -50,11 +50,10 @@ mount namespace that hides `$HOME`, and 4 s of interpreter startup per call.
 | `src/bake.rs` | texel table (UV → 3D) and the projection vote |
 | `src/comfy.rs` | upload / prompt / poll / download against ComfyUI |
 | `src/http.rs` | HTTP/1.1 over TcpStream — no TLS, no C deps, builds without `cc` |
-| `src/export.rs` | GLB texturing — **stub** |
+| `src/export.rs` | unused legacy stub — GLB texturing/embedding is done in `blender/finish.py` (`model_textured.glb`) |
 
 ## Not done yet
 
-- `export`: embedding the atlas into the GLB (needs a small glTF writer).
 - Labels on the sheet: the pipeline requires them; `views` currently tiles without text.
 - Sculta stage shells out to `npx sculta-3d eval`; a native binary would remove node.
 - The prompt/graph is not generated from `--desc` yet; a graph JSON is passed through.

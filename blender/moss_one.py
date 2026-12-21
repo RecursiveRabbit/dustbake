@@ -265,6 +265,28 @@ def camera_label(fwd):
     return "AZ %.0f EL %+.0f" % (az_r, el_r)
 
 
+def camera_spec(fwd):
+    """Structured technical description of one camera, as JSON (Evans 2026-12-21: describe
+    the camera position as a camera position; Qwen reads JSON). Captions travel in the
+    layout-prompt bounding boxes; the direction is the orthographic viewing direction
+    (from the camera toward the object)."""
+    import math
+    l = math.sqrt(sum(float(v) * float(v) for v in fwd)) or 1e-9
+    vd = [float(v) / l for v in fwd]          # viewing direction: camera -> object
+    d = [-v for v in vd]                      # camera position direction from the object
+    el = math.degrees(math.asin(max(-1.0, min(1.0, d[1]))))
+    az = math.degrees(math.atan2(d[2], d[0]))
+    if az < 0.0:
+        az += 360.0
+    el_r = 0.0 if abs(el) < 0.5 else el
+    az_r = 0.0 if az < 0.5 or az >= 359.5 else az
+    return json.dumps({
+        "type": "camera_view", "projection": "orthographic",
+        "azimuth_deg": round(az_r, 1), "elevation_deg": round(el_r, 1),
+        "view_direction": [round(vd[0], 3), round(vd[1], 3), round(vd[2], 3)],
+    }, separators=(",", ":"))
+
+
 def build_camera_boxes(cams, width, height):
     """One bbox per sheet panel; metadata desc is the camera location label only."""
     if not isinstance(cams, list) or not cams:
@@ -284,7 +306,7 @@ def build_camera_boxes(cams, width, height):
             return None
         boxes.append({
             "x": x, "y": y, "width": rw, "height": rh,
-            "metadata": {"type": "obj", "text": "", "desc": camera_label(fwd), "palette": []},
+            "metadata": {"type": "obj", "text": "", "desc": camera_spec(fwd), "palette": []},
         })
     return boxes
 

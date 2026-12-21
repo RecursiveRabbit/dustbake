@@ -43,7 +43,7 @@ button:hover { background:#314a2e; }
 <header>
   <div>
     <h1>Dustbake — review</h1>
-    <p class="muted">Rate generated jobs: <b>accept</b> or <b>reject</b> plus a short reason and any optional notes/corrections. A <b>reject</b> opens a ticket through the flag/bead path (an existing bead reopens); an <b>accept</b> is rating-only and its notes never flag the request. Lifecycle acceptance stays reader-token.</p>
+    <p class="muted">Rate finished jobs (succeeded or failed): <b>accept</b> or <b>reject</b> plus a short reason and any optional notes/corrections. A <b>reject</b> opens a ticket through the flag/bead path (an existing bead reopens); an <b>accept</b> is rating-only and its notes never flag the request. Queued/running jobs have no output yet and are not listed. Lifecycle acceptance stays reader-token.</p>
   </div>
   <nav><a href="./index.html">work surface ↗</a> · <a href="./renders.html">renders ↗</a></nav>
 </header>
@@ -147,6 +147,10 @@ function card(job, shadowFirst) {
     last.className = 'last'; box.append(last);
   }
 
+  if (job.status !== 'succeeded' && job.status !== 'failed') {
+    box.append(el('p', `status ${job.status}: no output to review yet`));
+    return box;
+  }
   const form = el('form'); form.className = 'review-form';
   const lbl1 = el('label', 'Rating'); lbl1.htmlFor = `rating-${job.id}`;
   const sel = el('select'); sel.id = `rating-${job.id}`; sel.name = 'rating';

@@ -8,50 +8,57 @@
 :root { color-scheme: dark; --bg:#111512; --panel:#1b211c; --ink:#eef4e9; --muted:#a5b2a3; --line:#354137; --accent:#9fe870; --warn:#ffd580; }
 * { box-sizing:border-box; }
 body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui,-apple-system,sans-serif; }
-main { max-width:1080px; margin:auto; padding:28px 18px 60px; }
+main { max-width:1240px; margin:auto; padding:28px 18px 80px; }
 header { display:flex; justify-content:space-between; align-items:end; gap:20px; border-bottom:1px solid var(--line); padding-bottom:22px; margin-bottom:22px; }
-h1 { margin:0; font-size:32px; letter-spacing:-.04em; } h2 { font-size:19px; margin:0 0 12px; } h3 { font-size:16px; margin:22px 0 8px; }
+h1 { margin:0; font-size:32px; letter-spacing:-.04em; } h2 { font-size:19px; margin:0 0 12px; }
 p { margin:7px 0; } a { color:var(--accent); } .muted { color:var(--muted); font-size:14px; }
 .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(290px,1fr)); gap:16px; }
 .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:18px; margin-bottom:16px; }
 label { display:block; color:var(--muted); font-size:13px; margin:13px 0 5px; }
-input[type=file], textarea, select { width:100%; background:#111612; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
+input[type=file], input[type=password], input[type=text], textarea, select { width:100%; background:#111612; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
 textarea { min-height:92px; resize:vertical; }
 button { border:0; border-radius:8px; padding:11px 16px; background:var(--accent); color:#15200f; font-weight:700; cursor:pointer; margin-top:16px; }
 button.secondary { background:#33422f; color:var(--ink); margin-top:0; }
 button:disabled { opacity:.55; cursor:wait; }
-.status { display:inline-block; border:1px solid var(--line); border-radius:99px; padding:2px 8px; font-size:12px; color:var(--warn); }
-.status.succeeded { color:var(--accent); } .status.failed { color:#ff9b9b; }
-.job { border-top:1px solid var(--line); padding:14px 0; display:flex; gap:14px; align-items:flex-start; } .job:first-child { border-top:0; }
-.job-body { min-width:0; flex:1; }
-.preview { position:relative; margin:0; flex:0 0 84px; width:84px; height:84px; border:1px solid var(--line); border-radius:10px; overflow:hidden; background:#0d100e; display:grid; place-items:center; }
-.preview img { width:100%; height:100%; object-fit:cover; display:block; }
-.preview.missing::after { content:"no preview"; color:var(--muted); font-size:11px; }
-.preview[data-fallback]::after { content:attr(data-fallback); position:absolute; left:0; right:0; bottom:0; padding:2px 3px; font-size:9px; line-height:1.15; color:#ffd580; background:#000a; text-align:center; }
-/* the row keeps its still while the peek opens beside it: hiding it turned a hover into a black square */
-#peek { position:fixed; z-index:40; width:250px; height:190px; border:1px solid var(--line); border-radius:12px; overflow:hidden; background:#111512; box-shadow:0 12px 32px #0008; pointer-events:none; }
-#peek[hidden] { display:none; }
-#peek canvas { display:block; width:100%; height:100%; }
-#peek::after { content:attr(data-state); position:absolute; left:8px; bottom:6px; font-size:11px; color:var(--muted); }
-.files { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; } .files a { font-size:13px; }
-  var(--line); } .req-line { font-size:13px; color:var(--muted); }
-.req-line.open { color:var(--warn); }
-.flag-line { border-left:3px solid var(--warn); padding:4px 10px; margin:8px 0; color:var(--warn); overflow-wrap:anywhere; }
-details.flag-box { margin-top:10px; } details.flag-box summary { cursor:pointer; color:var(--muted); font-size:13px; }
-details.flag-box form { display:grid; gap:8px; margin-top:8px; max-width:560px; } details.flag-box textarea { min-height:64px; }
-details.flag-box input { width:100%; background:#111612; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
-details.flag-box button { margin-top:0; width:max-content; }
 dl { display:grid; grid-template-columns:max-content 1fr; gap:5px 14px; margin:0; } dt { color:var(--muted); } dd { margin:0; overflow-wrap:anywhere; }
 code, pre { font-family:ui-monospace,SFMono-Regular,monospace; font-size:13px; } pre { overflow:auto; background:#111612; border:1px solid var(--line); border-radius:8px; padding:12px; }
 .notice { min-height:24px; margin-top:12px; color:var(--warn); }
-@media (max-width:600px) { main { padding:18px 12px 40px; } header { display:block; } h1 { font-size:27px; } }
+.job { background:#161b17; border:1px solid var(--line); border-radius:14px; padding:16px; margin:14px 0; }
+.job-head { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; }
+.badge { display:inline-block; border:1px solid var(--line); border-radius:99px; padding:2px 8px; font-size:12px; color:var(--accent); }
+.badge.shadow { color:var(--warn); border-color:#6b5a2e; }
+.job-head strong { font-family:ui-monospace,SFMono-Regular,monospace; }
+.prompt { margin:8px 0 4px; } .meta { color:var(--muted); font-size:13px; margin:2px 0; }
+.sources { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin-top:10px; }
+.views { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-top:10px; }
+.sources figure, .views figure { margin:0; background:#0d100e; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+.sources img, .views img { width:100%; height:auto; display:block; }
+.sources figcaption, .views figcaption { font-size:11px; color:var(--muted); padding:2px 5px; }
+.moss-params { margin-top:10px; font-size:13px; color:var(--muted); }
+.moss-params summary { cursor:pointer; }
+.moss-params pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#0d100e; border:1px solid var(--line); border-radius:8px; padding:8px; margin:6px 0; color:var(--ink); font:12px/1.4 ui-monospace,SFMono-Regular,monospace; }
+.review-form { display:grid; grid-template-columns:auto 1fr; gap:8px 12px; margin-top:12px; align-items:start; }
+.review-form label { color:var(--muted); font-size:13px; margin:0; }
+.review-form input, .review-form textarea, .review-form select { width:100%; background:#0d100e; color:var(--ink); border:1px solid var(--line); border-radius:8px; padding:6px 8px; font:inherit; }
+.review-form textarea { min-height:56px; resize:vertical; }
+.review-form .actions { grid-column:1 / -1; display:flex; gap:10px; align-items:center; }
+.review-form button { margin-top:0; }
+.last { margin-top:8px; font-size:13px; color:var(--warn); }
+.status-msg { color:var(--accent); font-size:13px; }
+details.accept-box { margin-top:10px; } details.accept-box summary { cursor:pointer; color:var(--muted); font-size:13px; }
+details.accept-box form { display:grid; gap:8px; margin-top:8px; max-width:560px; }
+details.accept-box input, details.accept-box textarea { background:#0d100e; }
+details.accept-box textarea { min-height:54px; }
+details.accept-box button { margin-top:0; width:max-content; }
+.flag-line { border-left:3px solid var(--warn); padding:4px 10px; margin:8px 0; color:var(--warn); overflow-wrap:anywhere; }
+@media (max-width:600px) { main { padding:18px 12px 40px; } header { display:block; } h1 { font-size:27px; } .views { grid-template-columns:repeat(2,1fr); } }
 </style>
 </head>
 <body>
 <main>
 <header>
-  <div><h1>Dustbake</h1><p class="muted">The executive work surface: bake, inspect, download, and call the API.</p></div>
-  <nav><a href="./review.html">review ↗</a> · <a href="./open.html">open work ↗</a> · <a href="./renders.html">successful renders ↗</a> · <a href="http://100.64.0.1:3005/lark/dustbake">source repository ↗</a></nav>
+  <div><h1>Dustbake</h1><p class="muted">The work surface: bake, inspect, review, download, and call the API.</p></div>
+  <nav><a href="#runs">runs / review ↧</a> · <a href="./open.html">open work ↗</a> · <a href="./renders.html">successful renders ↗</a> · <a href="http://100.64.0.1:3005/lark/dustbake">source repository ↗</a></nav>
 </header>
 
 <div class="grid">
@@ -80,479 +87,297 @@ code, pre { font-family:ui-monospace,SFMono-Regular,monospace; font-size:13px; }
     <dt>Jobs</dt><dd id="job-counts">reading…</dd>
     <dt>Mode</dt><dd id="mode">reading…</dd>
   </dl>
-  <h3>Generator</h3>
-  <p class="muted">Established: MOSS. Candidate: Qwen-Image 2.1 + Fun-ControlNet-Union. The interface does not silently switch models.</p>
-  <h3>Pipeline invariants</h3>
-  <p class="muted">One UV space · V is not flipped on export · cameras travel with the sheet · labels derive from the camera list · background is connected-tested · everyone renders the mesh the baker used.</p>
 </section>
 </div>
 
-<section class="card">
-  <h2>Runs <button class="secondary" id="refresh" type="button">Refresh</button></h2>
+<section class="card" id="runs">
+  <h2>Runs / review <button class="secondary" id="refresh" type="button">Refresh</button></h2>
+  <p class="muted">Finished runs, newest first. Rate with <b>accept</b> or <b>reject</b> + a reason (previous reasons in the dropdown, or Other…). A reject opens a reason ticket; an accept is rating-only — lifecycle acceptance below stays reader-token.</p>
+  <p class="muted" id="summary">reading…</p>
   <div id="jobs"><p class="muted">Reading runs…</p></div>
 </section>
 
 <section class="card">
   <h2>Documented API</h2>
-  <p class="muted">Everything the page uses is available as JSON. File downloads use the same safe output allowlist.</p>
-  <pre>GET  /api/health
+<pre>GET  /api/health
 GET  /api/info
 GET  /api/jobs
-POST /api/jobs             { filename, description, views, atlas, data_b64 }
+POST /api/jobs             { filename, description, views, atlas, data_b64, control, seed_requested, moss_prefix, moss_neg, moss_enrich }
 GET  /api/jobs/&lt;id&gt;
 GET  /api/jobs/&lt;id&gt;/files
 GET  /api/jobs/&lt;id&gt;/files/&lt;name&gt;
 GET  /api/jobs/&lt;id&gt;/log
+POST /api/jobs/&lt;id&gt;/review { rating: "accept"|"reject", reason, corrections, by }
+GET  /api/reviews          { reviews, reasons, shadow_first, queue }
+GET  /api/review-reasons
+GET  /review               (alias of this page, #runs)
 POST /api/jobs/&lt;id&gt;/flag   { whats_wrong, by }
-POST /api/jobs/&lt;id&gt;/accept  { evidence } + Authorization: Bearer &lt;reader token&gt;
+POST /api/jobs/&lt;id&gt;/accept { evidence } + Authorization: Bearer &lt;reader token&gt;
 POST /api/jobs/&lt;id&gt;/delegate { delegate } + requester token
-POST /api/jobs/&lt;id&gt;/claim + reader token (claim an unowned job)
+POST /api/jobs/&lt;id&gt;/claim  + reader token (claim an unowned job)
 GET  /api/flags
 GET  /api/open
 GET  /renders
-GET  /open</pre>
-  <p class="muted">A successful POST returns <code>202</code> with a job id. Poll the job until <code>succeeded</code> or <code>failed</code>, then list its files.</p>
+POST /repair               { job }
+POST /grade                { job }</pre>
 </section>
 </main>
-<div id="peek" hidden aria-hidden="true"><canvas id="peek-canvas"></canvas></div>
-<script type="importmap">
-{
-  "imports": {
-    "three": "/static/vendor/three/build/three.module.js",
-    "three/addons/": "/static/vendor/three/examples/jsm/"
-  }
-}
-</script>
-<script type="module">
-/*
- * ONE viewer for the whole list, not one per row.
- *
- * A WebGL context is scarce — browsers keep roughly 8-16 and silently drop the oldest — so a
- * list of more than a dozen generations would blank its earliest previews, and only after
- * somebody had been using the tool for a while. This creates a single viewer on the first
- * hover, positions it beside whichever row is pointed at, and swaps the MODEL rather than the
- * context. Hover alone is not enough either: it does nothing on a touch screen, so focus
- * (keyboard) opens the same preview and Escape closes it.
- */
-import { createViewer } from './static/mini-viewer.js';
-
-const peek = document.getElementById('peek');
-let viewer = null;
-let viewerUnavailable = false;
-let currentRow = null;
-let wanted = '';
-let instances = 0;
-const opens = [];
-const SELFTEST = new URLSearchParams(location.search).get('selftest') === '1';
-// Same escape hatch as the inspector page: without a way to reach the fallback deliberately, the
-// only reader who ever sees it is the one with a broken GPU — the person least able to report what
-// it did. It was missing here until a ?nogl=1 run quietly used WebGL and proved it.
-const FORCE_NO_GL = new URLSearchParams(location.search).get('nogl') === '1';
-
-/** With ?selftest=1 the page reports on itself into the DOM, so a browser run can be read back
- *  as numbers instead of a picture: how many viewers exist, whether the peek is open, which
- *  model it holds, and whether the canvas is showing the MODEL and not just the background. */
-function measure(extra = {}) {
-  if (!SELFTEST) return;
-  let pre = document.getElementById('measure');
-  if (!pre) { pre = document.createElement('pre'); pre.id = 'measure'; pre.hidden = true; document.body.append(pre); }
-  let pixels = null;
-  try { pixels = viewer ? viewer.sampleModelPixels(32) : null; } catch { pixels = 'unavailable'; }
-  pre.textContent = 'MEASURE ' + JSON.stringify({
-    instances,
-    rows: document.querySelectorAll('.job').length,
-    peekCanvases: document.querySelectorAll('#peek canvas').length,
-    peekHidden: peek.hidden,
-    peekState: peek.dataset.state || '',
-    fallback: document.querySelector('.preview[data-fallback]')?.dataset.fallback || '',
-    poster: currentRow?.querySelector('.preview img')?.getAttribute('src') || '',
-    canvas: viewer ? viewer.report.canvas : null,
-    drawingBuffer: viewer ? (() => { try { const gl = document.getElementById('peek-canvas').getContext('webgl2') || document.getElementById('peek-canvas').getContext('webgl'); return gl ? [gl.drawingBufferWidth, gl.drawingBufferHeight] : null; } catch { return null; } })() : null,
-    wanted,
-    opens,
-    pixels,
-    ...extra,
-  });
-}
-
-function place(row) {
-  const rect = row.getBoundingClientRect();
-  const width = 250;
-  const height = 190;
-  let left = rect.right + 14;
-  if (left + width > window.innerWidth - 8) left = Math.max(8, rect.left - width - 14);
-  let top = rect.top + rect.height / 2 - height / 2;
-  top = Math.min(Math.max(8, top), window.innerHeight - height - 8);
-  peek.style.left = `${Math.round(left)}px`;
-  peek.style.top = `${Math.round(top)}px`;
-}
-
-async function open(row) {
-  const id = row.dataset.job;
-  if (!id) return;
-  if (currentRow === row) return;
-  opens.push(id);
-  currentRow = row;
-  const figure = row.querySelector('.preview');
-  // NO WEBGL IS NOT NOTHING. A hover that silently does nothing is the deceptive state: the page
-  // looks healthy and the preview simply never appears. Fall back to the job's own turntable and
-  // say why, so the row answers instead of shrugging.
-  const useGif = (reason) => {
-    if (figure?.dataset.gif) {
-      const img = figure.querySelector('img');
-      if (img) { img.src = figure.dataset.gif; figure.dataset.fallback = reason; }
-      return true;
-    }
-    if (figure) figure.dataset.fallback = `${reason}, and the job has no spin.gif`;
-    return false;
-  };
-  if (viewerUnavailable || FORCE_NO_GL) { useGif('no WebGL'); measure({ unavailable: true }); return; }
-  // A FAILED BAKE HAS A MODEL, AND IT MUST NOT BE PREVIEWED AS IF IT WERE GOOD. The row already says
-  // "no preview"; the peek says why, visibly, rather than doing nothing (silence is the deceptive
-  // state) and rather than loading a model the postflight rejected.
-  if (row.dataset.healthy === '0') {
-    place(row);
-    peek.hidden = false;
-    peek.dataset.state = 'bake FAILED — no model preview; the reason is on the row';
-    measure({ blockedByVerdict: true });
-    return;
-  }
-  if (!viewer) {
-    viewer = createViewer({ canvas: document.getElementById('peek-canvas'), compact: true });
-    if (!viewer) { viewerUnavailable = true; useGif('no WebGL'); measure({ unavailable: true }); return; }
-    viewer.start();
-    instances += 1;
-  }
-  place(row);
-  peek.hidden = false;
-  peek.dataset.state = 'loading';
-  // The viewer may have been created while #peek was still hidden, and a hidden element measures
-  // 0x0 — the renderer would then hold a zero-sized drawing buffer and "render" nothing at all.
-  // Re-measure once the element has a box, before anything is drawn into it.
-  viewer.resize();
-  measure();
-  const url = `/api/jobs/${encodeURIComponent(id)}/files/model_textured.glb`;
-  wanted = url;
-  try {
-    await viewer.load(url);
-    if (wanted !== url || currentRow !== row) return;   // moved on while this was loading
-    peek.dataset.state = '';
-    row.querySelector('.preview')?.classList.add('live');
-    measure();
-  } catch (error) {
-    if (wanted !== url) return;
-    // A MODEL THAT FAILED TO LOAD MUST NOT LOOK HEALTHY. The peek says what happened and the row
-    // falls back to the turntable if the job has one; the canvas is NOT left holding whatever the
-    // last row showed, which is what would happen if clearModel() ran and then we said nothing.
-    const why = String(error.message || error).slice(0, 60);
-    peek.dataset.state = `could not load this model (${why})`;
-    peek.hidden = true;
-    useGif('model failed to load');
-    measure({ error: why });
-  }
-}
-
-function close(row) {
-  if (row && currentRow !== row) return;
-  currentRow = null;
-  peek.hidden = true;
-  peek.dataset.state = '';
-  row?.querySelector('.preview')?.classList.remove('live');
-}
-
-const jobs = document.getElementById('jobs');
-jobs.addEventListener('pointerover', (event) => {
-  const row = event.target.closest?.('.job');
-  if (row) open(row);
-});
-jobs.addEventListener('pointerleave', () => close(currentRow));
-jobs.addEventListener('focusin', (event) => {
-  const row = event.target.closest?.('.job');
-  if (row) open(row);
-});
-jobs.addEventListener('focusout', () => close(currentRow));
-window.addEventListener('scroll', () => { if (currentRow) place(currentRow); }, { passive: true });
-window.addEventListener('keydown', (event) => { if (event.key === 'Escape') close(currentRow); });
-// The list is rebuilt by a plain (non-module) script that cannot see this scope, so the one thing
-// it needs is a way to close the peek before it throws its rows away.
-window.__peek = { close: () => close(currentRow), open: (id) => { const row = document.querySelector(`.job[data-job="${id}"]`); if (row) open(row); } };
-</script>
 <script>
-const $ = id => document.getElementById(id);
-async function api(path, options = {}) {
+const $ = (id) => document.getElementById(id);
+const api = async (path, options = {}) => {
   const response = await fetch(path, options);
   const value = await response.json();
   if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
   return value;
-}
-function setText(id, value) { $(id).textContent = value; }
-function el(tag, text) { const node = document.createElement(tag); node.textContent = text; return node; }
-function fileLink(job, name) {
-  const a = document.createElement('a');
-  a.href = `/api/jobs/${job.id}/files/${name}`;
-  a.textContent = name;
-  return a;
-}
-function renderJob(job) {
-  const box = el('div', '');
-  box.className = 'job';
-  box.dataset.job = job.id;
-  // The job's own verdict travels with the row, because the PEEK needs it too: a failed bake keeps
-  // its model_textured.glb and `files` will serve it, so gating the poster alone leaves the hover
-  // rendering a healthy-looking model for an honest failure — measured on the live page 2026-12-14
-  // on job 3560208c6cdb, whose postflight says every view is empty and whose peek drew 1024 pixels.
-  // "Can this row be previewed?" is a question about the RENDER, not about the verdict: the
-  // older failures were marked by the correspondence postflight after their pipeline ran, and
-  // their views are real, so keying on `status` hid every honest generation but the newest.
-  // "No preview" belongs only to a render that is actually empty (or absent).
-  const pf = job.postflight || null;
-  const rendered = !pf ? true : (pf.views || []).some((v) => (v.bg_fraction || 0) > 0);
-  box.dataset.healthy = rendered ? '1' : '0';
-  box.tabIndex = 0;
-  // A STILL poster on every row. The animated turntable is 2.2 MB — fine once, wrong on every
-  // row at rest — so the row shows one fixed view (already produced by the pipeline) and only
-  // moves when somebody points at it. `loading=lazy` means a long list decodes what is on screen.
-  const figure = el('figure');
-  figure.className = 'preview';
-  const shots = (job.files || []).filter((n) => /^view_\d{3}\.png$/i.test(n)).sort();
-  // Do NOT hardcode view_045: a job's renders are named for their bearing and the set depends on
-  // what the pipeline emitted. Use the FIRST one the job actually lists, and keep the rest as a
-  // fallback, so "every eligible row has a real preview" is answered from the job rather than
-  // from an assumption about its filenames.
-  if (shots.length) figure.dataset.shots = shots.join(' ');
-  if ((job.files || []).includes('spin.gif')) figure.dataset.gif = `/api/jobs/${job.id}/files/spin.gif`;
-  const shot = document.createElement('img');
-  shot.loading = 'lazy';
-  shot.alt = '';
-  // Two serving-side facts from the API (dova, 2026-12-14):
-  //  * a 256px thumb exists for every finished view — ~5 KB instead of ~1 MB, so a long list is
-  //    cheap for real and not only for its first screen;
-  //  * a FAILED bake keeps its views and its gif (the postflight fails after the pipeline has
-  //    written them), so the poster must be gated on the job's own verdict, never on "the file
-  //    exists" — otherwise an honest failure shows a grey frame, the deceptive render this
-  //    ticket forbids.
-  const thumb = (job.files || []).find((n) => /^thumb_\d{3}\.jpg$/i.test(n));
-  const healthy = rendered;
-  const candidates = [];
-  if (thumb) candidates.push(thumb);
-  for (const name of shots) candidates.push(name);
-  let at = 0;
-  if (healthy && candidates.length) shot.src = `/api/jobs/${job.id}/files/${encodeURIComponent(candidates[at])}`;
-  else figure.classList.add('missing');
-  shot.addEventListener('error', () => {
-    // One poster failed — try the next the job listed before giving up on the row.
-    at += 1;
-    if (at < candidates.length) { shot.src = `/api/jobs/${job.id}/files/${encodeURIComponent(candidates[at])}`; return; }
-    figure.classList.add('missing');
-    shot.remove();
-  });
-  figure.append(shot);
-  box.append(figure);
+};
+const setText = (id, value) => { $(id).textContent = value; };
+const el = (tag, text) => { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; return node; };
+const fileUrl = (job, name) => `/api/jobs/${job.id}/files/${encodeURIComponent(name)}`;
 
-  const body = el('div');
-  body.className = 'job-body';
-  const title = el('strong', job.filename);
-  // THE WORD IS A CLAIM, SO IT NAMES ONLY WHAT WAS MEASURED (#1160, nime's ruling):
-  // `succeeded` means the pipeline exited and the files exist — it does NOT mean the bake
-  // corresponds to the sheet. "correspondence checked" is appended only when the postflight
-  // passed, and the QR regression is the release gate above this, not a per-row word.
-  const statusLabel = job.status === 'succeeded'
-    ? (pf && pf.ok ? 'generated · correspondence checked' : 'generated · files ready')
-    : job.status;
-  const status = el('span', statusLabel);
-  status.className = `status ${job.status}`;
-  status.title = job.status === 'succeeded'
-    ? (pf && pf.ok ? `postflight passed: ${(pf.views || []).length} views compared to the MOSS sheet`
-                   : 'no correspondence check on this job')
-    : (job.error || '');
-  body.append(title, document.createTextNode(' '), status);
-  const req = job.request || null;
-  if (req) {
-    // THE REQUEST STAYS OPEN UNTIL INTENT IS ACHIEVED (#1174 standard). The state is derived
-    // by the service from status + flag + acceptance files; the row only prints it.
-    const reqLine = el('span', ` request: ${req.state} · ${req.open ? 'OPEN' : 'closed'}${req.next_action ? ' — next: ' + req.next_action : ''}`);
-    reqLine.className = `req-line${req.open ? ' open' : ''}`;
-    reqLine.title = `${req.reason || ''}\nowner: ${req.owner || '—'}\nupdated: ${req.updated_at || ''}`;
-    body.append(reqLine);
+function fmtPostflight(job) {
+  if (job.postflight === null || job.postflight === undefined) return 'postflight: null';
+  const pf = job.postflight;
+  const ious = (pf.views || []).map(v => (v.iou === null || v.iou === undefined) ? '—' : Number(v.iou).toFixed(3)).join(' / ');
+  const failures = (pf.failures || []).length;
+  return `postflight: ${pf.ok ? 'ok' : 'failed'} · IoUs ${ious || '—'} · failures ${failures}` +
+    (failures ? ` (${(pf.failures || []).join('; ')})` : '');
+}
+
+function renderCard(job, shadowFirst, reasons) {
+  const box = el('article'); box.className = 'job'; box.id = 'job-' + job.id; box.dataset.job = job.id;
+  const head = el('div'); head.className = 'job-head';
+  head.append(el('strong', job.id), el('span', job.filename));
+  const reqState = (job.request || {}).state || job.status;
+  const stateText = ({
+    repair_queue: 'in repair queue', needs_work: 'needs pipeline/prompt/source work',
+    re_running: 're-running', updated: 'updated / succeeded', generated_unverified: 'succeeded · awaiting review',
+    achieved: 'achieved', superseded: 'superseded', received: 'received', running: 'running'
+  })[reqState] || reqState;
+  const status = el('span', stateText); status.className = 'badge'; head.append(status);
+  const runBadge = el('span', 'run: ' + job.status); runBadge.className = 'badge'; head.append(runBadge);
+  if (shadowFirst.has(job.id)) { const s = el('span', 'shadow candidate'); s.className = 'badge shadow'; head.append(s); }
+  if (job.control) { const c = el('span', 'control: ' + job.control); c.className = 'badge'; head.append(c); }
+  box.append(head);
+  box.append(el('p', 'Prompt / description: ' + job.description)); box.lastChild.className = 'prompt';
+
+  const meta = el('p'); meta.className = 'meta';
+  meta.append(`${job.views} views · atlas ${job.atlas} · created ${job.created_at}` +
+    (job.seed !== undefined && job.seed !== null ? ` · seed ${job.seed}${job.seed_pinned ? ' (pinned)' : ''}` : '') +
+    (job.seed_requested !== undefined && job.seed_requested !== null ? ` · seed_requested ${job.seed_requested}` : ''));
+  box.append(meta);
+  box.append(el('p', fmtPostflight(job))); box.lastChild.className = 'meta';
+  box.append(el('p', `request: ${reqState} · attempts ${job.attempts || 1}/${
+    (job.request || {}).attempt_cap || 5}` +
+    ((job.request || {}).reason ? ` — ${job.request.reason}` : '') +
+    (job.successor ? ` · successor ${job.successor}` : ''))); box.lastChild.className = 'meta';
+  if (job.successor) {
+    const succ = el('p'); succ.className = 'meta';
+    const a = el('a', 'new attempt / successor: ' + job.successor + ' ↗');
+    a.href = '#job-' + job.successor; succ.append(a); box.append(succ);
   }
-  body.append(el('p', job.description));
-  const meta = el('p', `${job.views} views · atlas ${job.atlas} · created ${job.created_at}`);
-  meta.className = 'muted';
-  body.append(meta);
-  // A FLAG IS THE USER'S VERDICT, BESIDE THE MEASUREMENT (#1173): it never changes the status,
-  // the postflight or the grader record — it is stored per job with its own time and hand.
-  if (job.flag) {
-    const line = el('p', `⚑ flagged${job.flag.by ? ' by ' + job.flag.by : ''} — ${job.flag.whats_wrong}`);
-    line.className = 'flag-line';
-    line.title = `flagged ${job.flag.at}${job.flag.count > 1 ? ` · ${job.flag.count} flags` : ''}`;
-    body.append(line);
-  }
-  const flagDetails = document.createElement('details');
-  flagDetails.className = 'flag-box';
-  const flagSummary = document.createElement('summary');
-  flagSummary.textContent = job.flag ? 'Flag again' : 'Flag this generation as a failure';
-  flagDetails.append(flagSummary);
-  const flagForm = document.createElement('form');
-  const flagText = document.createElement('textarea');
-  flagText.placeholder = 'What is wrong with this generation?';
-  flagText.maxLength = 2000;
-  flagText.required = true;
-  const flagBy = document.createElement('input');
-  flagBy.type = 'text';
-  flagBy.placeholder = 'Your name (optional)';
-  flagBy.maxLength = 80;
-  const flagButton = el('button', 'Send flag');
-  flagButton.type = 'submit';
-  flagForm.append(flagText, flagBy, flagButton);
-  flagForm.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    flagButton.disabled = true;
-    try {
-      await api(`/api/jobs/${job.id}/flag`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-        body: JSON.stringify({ whats_wrong: flagText.value, by: flagBy.value }),
-      });
-      await refresh();
-    } catch (error) {
-      flagButton.disabled = false;
-      flagText.setCustomValidity(String(error.message || error));
-      flagText.reportValidity();
+  const g = job.grade || {};
+  box.append(el('p', g.graded ? `graded at ${g.graded_at || '—'}` : 'not graded')); box.lastChild.className = 'meta';
+
+  const files = job.files || [];
+  const sources = ['moss.png', 'depth.png'].filter(n => files.includes(n));
+  if (sources.length) {
+    const sgrid = el('div'); sgrid.className = 'sources';
+    for (const name of sources) {
+      const fig = el('figure');
+      const img = el('img'); img.loading = 'lazy'; img.alt = `${job.id} — ${name}`; img.src = fileUrl(job, name);
+      const cap = name === 'moss.png' ? 'moss.png — generated sheet (MOSS output)' : 'depth.png — depth input';
+      fig.append(img, el('figcaption', cap)); sgrid.append(fig);
     }
-  });
-  flagDetails.append(flagForm);
-  body.append(flagDetails);
-  // ACCEPTANCE IS AN ACT BY A NAMED READER, not a score (#1174). Offered beside the record;
-  // it names the reader and the evidence read, and records the artifact's sha256.
+    box.append(sgrid);
+  }
+  const views = files.filter(n => /^view_\d{3}\.png$/i.test(n)).sort().slice(0, 4);
+  const shots = views.length ? views : files.filter(n => /^thumb_\d{3}\.jpg$/i.test(n)).sort().slice(0, 4);
+  const grid = el('div'); grid.className = 'views';
+  for (const name of shots) {
+    const fig = el('figure');
+    const img = el('img'); img.loading = 'lazy'; img.alt = `${job.id} — ${name}`; img.src = fileUrl(job, name);
+    fig.append(img, el('figcaption', name.replace(/\.[^.]+$/, ''))); grid.append(fig);
+  }
+  box.append(grid);
+
+  const mp = el('details'); mp.className = 'moss-params';
+  mp.append(el('summary', (job.moss_prompt !== undefined && job.moss_prompt !== null)
+    ? 'MOSS prompt + NEG (verbatim)' : 'MOSS prompt not recorded (pre-addendum job)'));
+  if (job.moss_prompt !== undefined && job.moss_prompt !== null) {
+    mp.append(el('div', 'MOSS prompt sent:')); mp.append(el('pre', job.moss_prompt));
+  }
+  if (job.moss_neg !== undefined && job.moss_neg !== null) {
+    mp.append(el('div', 'NEG:')); mp.append(el('pre', job.moss_neg));
+  }
+  if (job.moss_source || job.moss_generator) {
+    mp.append(el('div', 'Generator / pointers:'));
+    mp.append(el('pre', JSON.stringify({ source: job.moss_source || null, generator: job.moss_generator || null,
+      seed: job.seed !== undefined ? job.seed : null, seed_pinned: job.seed_pinned === true }, null, 1)));
+  }
+  box.append(mp);
+
+  const links = el('p'); links.className = 'meta';
+  const viewer = el('a', 'open in 3D viewer ↗'); viewer.href = `/viewer.html?id=${encodeURIComponent(job.id)}`;
+  viewer.target = '_blank'; viewer.rel = 'noopener'; links.append(viewer);
+  links.append(' · ');
+  const apiLink = el('a', 'job API'); apiLink.href = `/api/jobs/${encodeURIComponent(job.id)}`; links.append(apiLink);
+  if (files.includes('spin.gif')) {
+    links.append(' · ');
+    const spin = el('a', 'spin.gif'); spin.href = fileUrl(job, 'spin.gif');
+    spin.target = '_blank'; spin.rel = 'noopener'; links.append(spin);
+  }
+  if (g.graded) { links.append(' · '); const gr = el('a', 'grade record'); gr.href = g.url || `/api/jobs/${job.id}/grade`; links.append(gr); }
+  box.append(links);
+
+  if (job.review) {
+    const last = el('p', `last review: ${job.review.rating} by ${job.review.by || '—'} at ${job.review.at}` +
+      (job.review.reason ? ` — ${job.review.reason}` : '') +
+      (job.review.corrections ? ` · corrections: ${job.review.corrections}` : '') +
+      (job.review.count > 1 ? ` (${job.review.count} reviews)` : ''));
+    last.className = 'last'; box.append(last);
+  }
+
+  if (job.status === 'succeeded' || job.status === 'failed') {
+    const form = el('form'); form.className = 'review-form';
+    const lbl1 = el('label', 'Rating'); lbl1.htmlFor = `rating-${job.id}`;
+    const sel = el('select'); sel.id = `rating-${job.id}`; sel.name = 'rating';
+    for (const v of ['accept', 'reject']) { const o = el('option', v); o.value = v; sel.append(o); }
+    const lbl2 = el('label', 'Reason'); lbl2.htmlFor = `reason-${job.id}`;
+    const reasonSel = el('select'); reasonSel.id = `reason-${job.id}`; reasonSel.name = 'reason';
+    const placeholder = el('option', 'Choose a reason…'); placeholder.value = ''; reasonSel.append(placeholder);
+    for (const r of (reasons || [])) {
+      const opt = el('option', `${r.reason} (${r.count})`); opt.value = r.reason; reasonSel.append(opt);
+    }
+    const otherOpt = el('option', 'Other…'); otherOpt.value = '__other__'; reasonSel.append(otherOpt);
+    const reason = el('input'); reason.id = `reason-other-${job.id}`; reason.maxLength = 1000;
+    reason.placeholder = 'type a new reason'; reason.hidden = true;
+    reasonSel.addEventListener('change', () => { reason.hidden = reasonSel.value !== '__other__'; });
+    const reasonWrap = el('div'); reasonWrap.append(reasonSel, reason);
+    const lbl3 = el('label', 'Corrections / notes'); lbl3.htmlFor = `corrections-${job.id}`;
+    const corrections = el('textarea'); corrections.id = `corrections-${job.id}`; corrections.maxLength = 1000;
+    corrections.placeholder = 'what should be corrected (optional)';
+    const lbl4 = el('label', 'By'); lbl4.htmlFor = `by-${job.id}`;
+    const by = el('input'); by.id = `by-${job.id}`; by.maxLength = 80; by.placeholder = 'your name';
+    by.value = reviewBy || '';
+    const actions = el('div'); actions.className = 'actions';
+    const submit = el('button', 'Submit review'); submit.type = 'submit';
+    const msg = el('span'); msg.className = 'status-msg';
+    actions.append(submit, msg);
+    form.append(lbl1, sel, lbl2, reasonWrap, lbl3, corrections, lbl4, by, actions);
+    form.addEventListener('input', () => { box.dataset.dirty = '1'; });
+    form.addEventListener('change', () => { box.dataset.dirty = '1'; });
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      reviewBy = by.value.trim();
+      const reasonValue = reasonSel.value === '__other__' ? reason.value.trim() : reasonSel.value;
+      if (!reasonValue) { msg.textContent = 'choose a reason or pick Other… and type one'; return; }
+      submit.disabled = true; msg.textContent = 'saving…';
+      try {
+        await api(`/api/jobs/${encodeURIComponent(job.id)}/review`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+          body: JSON.stringify({ rating: sel.value, reason: reasonValue, corrections: corrections.value, by: by.value }),
+        });
+        box.dataset.dirty = ''; msg.textContent = 'saved';
+        await refresh();
+      } catch (error) { msg.textContent = 'error: ' + error.message; submit.disabled = false; }
+    });
+    box.append(form);
+  }
+
   if (job.status === 'succeeded') {
     const accepts = (job.request || {}).acceptance;
     if (accepts) {
       const line = el('p', `✔ accepted by ${accepts.reader} — ${accepts.evidence} (${accepts.at})`);
-      line.className = 'flag-line';
-      line.style.borderLeftColor = 'var(--accent)';
-      line.style.color = 'var(--ink)';
-      body.append(line);
+      line.className = 'flag-line'; line.style.borderLeftColor = 'var(--accent)'; line.style.color = 'var(--ink)';
+      box.append(line);
     }
-    const accDetails = document.createElement('details');
-    accDetails.className = 'flag-box';
-    const accSummary = document.createElement('summary');
-    accSummary.textContent = accepts ? 'Accept again' : 'Accept this generation';
+    const accDetails = document.createElement('details'); accDetails.className = 'accept-box';
+    const accSummary = el('summary', accepts ? 'Accept again' : 'Accept this generation (reader token)');
     accDetails.append(accSummary);
     const accForm = document.createElement('form');
-    const accToken = document.createElement('input');
-    accToken.type = 'password';
-    accToken.autocomplete = 'off';
-    accToken.placeholder = 'Reader token (Authorization: Bearer …)';
-    accToken.required = true;
-    const accEvidence = document.createElement('textarea');
-    accEvidence.placeholder = 'What you read (the evidence: views, numbers, grader record)…';
-    accEvidence.maxLength = 2000;
-    accEvidence.required = true;
-    accEvidence.style.minHeight = '54px';
-    const accButton = el('button', 'Record acceptance');
-    accButton.type = 'submit';
+    accForm.addEventListener('input', () => { box.dataset.dirty = '1'; });
+    accForm.addEventListener('change', () => { box.dataset.dirty = '1'; });
+    const accToken = el('input'); accToken.type = 'password'; accToken.autocomplete = 'off';
+    accToken.placeholder = 'Reader token (Authorization: Bearer …)'; accToken.required = true;
+    const accEvidence = el('textarea'); accEvidence.placeholder = 'What you read (the evidence: views, numbers, grader record)…';
+    accEvidence.maxLength = 2000; accEvidence.required = true;
+    const accButton = el('button', 'Record acceptance'); accButton.type = 'submit';
     accForm.append(accToken, accEvidence, accButton);
     accForm.addEventListener('submit', async (event) => {
-      event.preventDefault();
-      accButton.disabled = true;
+      event.preventDefault(); accButton.disabled = true;
       try {
-        await api(`/api/jobs/${job.id}/accept`, {
+        await api(`/api/jobs/${encodeURIComponent(job.id)}/accept`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest',
                      'Authorization': 'Bearer ' + accToken.value.trim() },
           body: JSON.stringify({ evidence: accEvidence.value }),
         });
+        box.dataset.dirty = '';
         await refresh();
       } catch (error) {
         accButton.disabled = false;
-        accEvidence.setCustomValidity(String(error.message || error));
-        accEvidence.reportValidity();
+        accEvidence.setCustomValidity(String(error.message || error)); accEvidence.reportValidity();
       }
     });
-    accDetails.append(accForm);
-    body.append(accDetails);
+    accDetails.append(accForm); box.append(accDetails);
   }
-  // CLAIM (#1176): an authenticated reader can claim an unowned request; a claim records the
-  // requester (reader + time) and is NOT an acceptance — the request stays open until accepted.
-  if (job.request && !job.request.requester && job.request.open) {
-    const claimDetails = document.createElement('details');
-    claimDetails.className = 'flag-box';
-    const claimSummary = document.createElement('summary');
-    claimSummary.textContent = 'Claim this request (become its requester)';
-    claimDetails.append(claimSummary);
-    const claimForm = document.createElement('form');
-    const claimToken = document.createElement('input');
-    claimToken.type = 'password';
-    claimToken.autocomplete = 'off';
-    claimToken.placeholder = 'Reader token (Authorization: Bearer …)';
-    claimToken.required = true;
-    const claimButton = el('button', 'Claim');
-    claimButton.type = 'submit';
-    claimForm.append(claimToken, claimButton);
-    claimForm.addEventListener('submit', async (event) => {
-      event.preventDefault();
-      claimButton.disabled = true;
-      try {
-        await api(`/api/jobs/${job.id}/claim`, {
-          method: 'POST',
-          headers: { 'X-Requested-With': 'XMLHttpRequest',
-                     'Authorization': 'Bearer ' + claimToken.value.trim() },
-        });
-        await refresh();
-      } catch (error) {
-        claimButton.disabled = false;
-        claimToken.setCustomValidity(String(error.message || error));
-        claimToken.reportValidity();
-      }
-    });
-    claimDetails.append(claimForm);
-    body.append(claimDetails);
-  }
-  if (job.error) body.append(el('p', job.error));
-  if (job.files && job.files.length) {
-    const files = el('div', ''); files.className = 'files';
-    for (const name of job.files) files.append(fileLink(job, name));
-    body.append(files);
-  } else {
-    const log = fileLink(job, 'run.log'); log.textContent = 'run log';
-    body.append(log);
-  }
-  { // #1188: the persisted grade record — graded or not, said plainly
-    const g = job.grade || { graded: false };
-    const line = el('div', ''); line.className = 'files';
-    if (g.graded) { const a = el('a', 'grade record'); a.href = g.url || `/api/jobs/${job.id}/grade`; line.append('graded: ', a); }
-    else line.append('not graded');
-    body.append(line);
-  }
-  box.append(body);
   return box;
 }
-let lastSignature = '';
+
+let reviewBy = '';
+const cards = new Map();   // job id -> {sig, node}
+function jobSignature(job, reasons) {
+  return JSON.stringify([job.id, job.status, job.filename, job.description, job.control, job.views, job.atlas,
+    job.created_at, job.seed, job.seed_pinned, job.seed_requested, job.postflight, job.grade, job.files,
+    job.request, job.review, job.successor, job.attempts, job.moss_prompt, job.moss_neg, job.moss_source,
+    job.moss_generator, job.flag, reasons]);
+}
+
 async function refresh() {
   try {
     const health = await api('/api/health');
     setText('repo-head', health.repo_head);
     setText('binary', health.binary_present ? 'present' : 'missing');
     setText('worker', health.worker_alive ? 'alive' : 'stopped');
-    setText('job-counts', Object.entries(health.jobs).map(([k,v]) => `${k} ${v}`).join(' · '));
+    setText('job-counts', Object.entries(health.jobs).map(([k, v]) => `${k} ${v}`).join(' · '));
     setText('mode', health.mock ? 'mock executor (no model)' : 'real pipeline');
-    const result = await api('/api/jobs');
-    const jobs = $('jobs');
-    if (!result.jobs.length) { jobs.replaceChildren(); jobs.append(el('p', 'No runs yet. Queue the first model above.')); lastSignature = ''; return; }
-    // DO NOT REBUILD ROWS THAT HAVE NOT CHANGED. This list refreshes every 4 s, and replacing
-    // every row each time destroys the node under the pointer — which takes the hover preview
-    // with it, and, worse, makes a row's identity a moving target: a click can land on the row
-    // that replaced the one that was there. Compared on the fields the row actually renders.
-    const signature = result.jobs.map((job) => [job.id, job.status, job.error || '', (job.files || []).join(','), job.flag ? (job.flag.at + '#' + (job.flag.count || '')) : '', job.request ? (job.request.state + '#' + (job.request.updated_at || '') + '#' + (job.request.acceptance ? job.request.acceptance.at : '') + '#' + (job.request.requester || '')) : ''].join('|')).join(';');
-    if (signature === lastSignature) return;
-    const rebuilt = lastSignature !== '';
-    lastSignature = signature;
-    jobs.replaceChildren();
-    for (const job of result.jobs) jobs.append(renderJob(job));
-    if (rebuilt) window.__peek?.close();   // the node it described is gone; say so rather than pointing at a ghost
   } catch (error) { setText('notice', error.message); }
+  try {
+    const data = await api('/api/reviews');
+    const queue = data.queue || [];
+    const reasons = data.reasons || [];
+    const shadowFirst = new Set(data.shadow_first || []);
+    const jobsEl = $('jobs');
+    $('summary').textContent = `${queue.length} finished runs · newest first · ${shadowFirst.size} shadow candidates · ${(data.reviews || []).length} reviews recorded`;
+    if (!queue.length) {
+      cards.clear(); jobsEl.replaceChildren(el('p', 'No finished runs yet.'));
+      return;
+    }
+    const desired = [];
+    for (const job of queue) {
+      const sig = jobSignature(job, reasons);
+      const existing = cards.get(job.id);
+      // Do not rebuild a card while its review/accept form is focused or dirty (typing is safe).
+      const protectedCard = existing && (existing.node.contains(document.activeElement) || existing.node.dataset.dirty === '1');
+      let entry = existing;
+      if (!existing || (existing.sig !== sig && !protectedCard)) {
+        const node = renderCard(job, shadowFirst, reasons);
+        entry = {sig, node};
+        cards.set(job.id, entry);
+      }
+      desired.push(entry.node);
+    }
+    const keep = new Set(desired);
+    for (const child of Array.from(jobsEl.children)) if (!keep.has(child)) child.remove();
+    desired.forEach((node, idx) => {
+      const current = jobsEl.children[idx];
+      if (current !== node) jobsEl.insertBefore(node, current || null);
+    });
+    for (const id of Array.from(cards.keys())) if (!queue.some(j => j.id === id)) cards.delete(id);
+  } catch (error) { $('summary').textContent = 'could not read /api/reviews: ' + error.message; }
 }
-$('bake-form').addEventListener('submit', async event => {
+
+$('bake-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const button = $('bake-button'); button.disabled = true;
   setText('notice', 'Reading model and queueing…');
@@ -565,16 +390,15 @@ $('bake-form').addEventListener('submit', async event => {
       reader.onerror = reject;
       reader.readAsDataURL(file);
     });
-    const bakeHeaders = {'Content-Type':'application/json', 'X-Requested-With':'XMLHttpRequest'};
+    const bakeHeaders = {'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'};
     const bakeToken = ($('bake-token')?.value || '').trim();
     if (bakeToken) bakeHeaders['Authorization'] = 'Bearer ' + bakeToken;
     const job = await api('/api/jobs', {
-      method: 'POST',
-      headers: bakeHeaders,
-      body: JSON.stringify({filename:file.name, description:$('description').value,
-        views:Number($('views').value), atlas:Number($('atlas').value), data_b64:data})
+      method: 'POST', headers: bakeHeaders,
+      body: JSON.stringify({filename: file.name, description: $('description').value,
+        views: Number($('views').value), atlas: Number($('atlas').value), data_b64: data})
     });
-    setText('notice', `Queued ${job.id}. It will appear below.`);
+    setText('notice', `Queued ${job.id}. It will appear below when finished.`);
     await refresh();
   } catch (error) { setText('notice', error.message); }
   finally { button.disabled = false; }

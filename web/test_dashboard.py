@@ -869,7 +869,7 @@ class DashboardTest(unittest.TestCase):
         qrow = next(r for r in reviews["queue"] if r["id"] == jid)
         self.assertEqual(qrow["successor"], succ)
         self.assertEqual(qrow["request"]["state"], "updated")
-        self.assertIn("successor", (Path(__file__).resolve().parent / "review.html").read_text())
+        self.assertIn("successor", (Path(__file__).resolve().parent / "index.html").read_text())
         # accept + non-empty corrections is still an accept: notes only, no flag, no failed state
         job2 = self.store.create("tiny.glb", "a worn office chair", 4, 512, b"glb")
         self.wait(job2["id"])
@@ -1072,11 +1072,27 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("Other".encode(), body)
         self.assertIn(b"reason-other-", body)
 
-    def test_index_nav_links_to_the_review_page(self):
+    def test_index_nav_links_to_the_merged_runs_review_anchor(self):
         status, body = self.request("/")
         self.assertEqual(status, 200)
-        self.assertIn(b'./review.html', body)
-        self.assertIn(b'review', body.lower())
+        self.assertIn(b'href="#runs"', body)
+        self.assertIn(b'runs / review', body.lower())
+        # one merged renderer: no old compact renderJob / separate review.html renderer
+        self.assertNotIn(b"renderJob", body)
+        self.assertIn(b"function renderCard", body)
+        self.assertIn(b"review-form", body)
+        self.assertIn(b"reason-other-", body)
+        self.assertIn(b"moss.png", body)
+        # both forms (review + accept) set the dirty guard and clear it on success
+        self.assertGreaterEqual(body.count(b"box.dataset.dirty = '1'"), 2)
+        self.assertGreaterEqual(body.count(b"box.dataset.dirty = ''"), 2)
+        self.assertIn(b"accForm.addEventListener('input', () => { box.dataset.dirty = '1'; })", body)
+        self.assertIn(b"accForm.addEventListener('change', () => { box.dataset.dirty = '1'; })", body)
+        self.assertIn(b"viewer.html?id=", body)
+        # /review is an alias serving the same page
+        st2, body2 = self.request("/review")
+        self.assertEqual(st2, 200)
+        self.assertEqual(body, body2)
 
     def test_review_page_is_served_and_queue_is_newest_first(self):
         for path in ("/review", "/review.html"):

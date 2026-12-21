@@ -1515,9 +1515,8 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                     return self._json({"error": "renders.html is not installed"}, HTTPStatus.NOT_FOUND)
                 return self._bytes(page.read_bytes(), "text/html; charset=utf-8")
             if path in ("/review", "/review.html"):
-                page = REPO / "web" / "review.html"
-                if not page.is_file():
-                    return self._json({"error": "review.html is not installed"}, HTTPStatus.NOT_FOUND)
+                # merged work-surface page: /review is an alias of /#runs (one renderer)
+                page = REPO / "web" / "index.html"
                 return self._bytes(page.read_bytes(), "text/html; charset=utf-8")
             if path == "/api/reviews":
                 first = review_shadow_ids()

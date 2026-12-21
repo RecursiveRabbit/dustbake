@@ -82,11 +82,15 @@ git merge --ff-only -q origin/master
 # The run root executes pipeline/*.py; the repo keeps those same scripts under blender/.
 # They were "identical" by convention only, and a fix sat undeployed until an agent
 # spotted the stale copy (the clip_start/clip_end fix, 2026-12-14). Copy them every deploy.
+# moss_one.py imports moss_depth; that helper also sat at the Dec-13 snapshot and broke
+# graph(..., neg=...) on the 16-job prompt A/B, 2026-12-20 #1233. Copy moss_depth.py too.
+# (tools/comfy.py is deliberately the deploy/runroot/tools snapshot, not blender/tools/comfy.py.)
 if [ -d "$RUN/blender" ] && [ -d "$RUN/pipeline" ]; then
   for f in "$RUN"/blender/prep.py "$RUN"/blender/finish.py; do
     [ -f "$f" ] && cp -f "$f" "$RUN/pipeline/$(basename "$f")" || true
   done
-  for f in "$RUN"/blender/build_layers.py "$RUN"/blender/moss_one.py "$RUN"/blender/make_gif.py; do
+  for f in "$RUN"/blender/build_layers.py "$RUN"/blender/moss_one.py "$RUN"/blender/make_gif.py \
+           "$RUN"/blender/tools/moss_depth.py; do
     [ -f "$f" ] && cp -f "$f" "$RUN/tools/$(basename "$f")" || true
   done
 fi

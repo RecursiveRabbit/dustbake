@@ -26,8 +26,19 @@ These were each discovered by breaking them. A change that violates one is a bug
 3. **Cameras travel with the sheet.** `views` writes `cams.json` (position, right, up,
    forward, ortho scale per panel); `bake` consumes it. Angles and framing are never
    re-derived from command-line arguments on the other side.
-4. **Labels are generated from the camera list**, not a parallel default. A sheet whose
-   labels disagree with its cameras is worse than an unlabelled one.
+4. **Camera labels are generated from the camera list**, not a parallel default. The
+   `run` sheet itself is rendered unlabeled; the camera AZ/EL labels travel as the
+   caption of one `CreateBoundingBoxes` box per panel in the MOSS layout prompt
+   (`MOSSImageLayoutPrompt`), computed from `cams.json` (`moss_one.build_camera_boxes`).
+   A preview with labels is still one `views --labels` away; a MOSS sheet whose text
+   disagrees with the cameras is worse than one without baked-in text.
+4b. **Depth is normalised over the camera's full-mesh span, not the visible pixels.**
+   Background is 0.0; normalising each view by its visible min/max maps the view's
+   farthest *visible* surface to 0 too, indistinguishable from background. In the
+   side-on chair views the recessed pedestal is the farthest visible surface, so the
+   stand vanished from the depth sheet. `views::z_range` uses all mesh vertices; the
+   near end is 1.0 and background stays 0 (test `depth_range_keeps_far_visible_surfaces_off_background`).
+
 5. **Background is decided by a connected test**, not a colour threshold: dominant
    border colour per panel, flood-filled inward, eroded 2 px. A green object on a green
    field keeps its paint because paint is not reachable from the border.
@@ -311,6 +322,25 @@ occlusion is removed. Correspondence mathematics was sound; the predicate was no
 - The baker assumes orthographic cameras and known framing. Perspective would need a
   different projection path.
 
+
+## MOSS camera-box layout prompt (`moss_one.py` / `moss_depth.graph_bbox`, th-e48)
+
+When `run` passes `MOSS_CAMS=cams.json`, `moss_one.py` uses Astra's combined depth +
+bounding-box workflow instead of the legacy labelled-sheet graph:
+
+- `CreateBoundingBoxes`: one box per panel from `cams.json` rects; the whole image
+  description stays the base text of `MOSSImageLayoutPrompt`; each box caption is only
+  the camera location label (`AZ <az> EL <el>`, same text `camera_label` prints).
+- `MOSSImageLayoutPrompt` (elements + width/height) produces the layout prompt wired
+  into the positive `TextEncodeMOSSImageEdit.prompt`; the unlabeled depth sheet still
+  feeds its `images.image_0` input (and the negative encode).
+- Models in this graph: `moss_image_base_int8_convrot.safetensors` + depth-control
+  LoRA `moss_image_sft_depth_control_lora.safetensors`, Qwen3.5 CLIP, flux2 VAE;
+  KSampler `er_sde` / `simple`, 25 steps, cfg 5.1, negative empty (reference default).
+- The depth sheet is rendered without `--labels` (Qwen does not see garbled label
+  text); `moss.prompt.json` records the generator pointers including `boxes` and
+  `layout_prompt: true`. Without `MOSS_CAMS` / valid rects, `moss_one.py` falls back to
+  the legacy `moss_depth.graph` (SFT + `moss_depth_control_thedeoxen`, 30 steps cfg 4).
 
 ## Generator backend (2026-12-11)
 

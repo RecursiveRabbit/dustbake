@@ -2,7 +2,8 @@
 import sys, os, re, json, time, random, urllib.error
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import comfy
-from moss_depth import graph, POS, NEG, UNET, LORA, CLIP, VAE
+from moss_depth import (graph, graph_bbox, POS, NEG, UNET, LORA, CLIP, VAE,
+                        BBOX_UNET, BBOX_LORA, BBOX_STEPS, BBOX_CFG)
 
 DEFAULT_PREFIX = "Preview of unlit textured game asset against a solid flat black background.\n\n"
 
@@ -248,16 +249,60 @@ def moss_prompt_text(description, environ=None, mode=None):
     source = "moss_one.py" + ((":" + "+".join(tags)) if tags else "")
     return prefix + base, source
 
-def generator_pointers():
+def camera_label(fwd):
+    """Same AZ/EL label views.rs prints for a camera (camera_label)."""
+    import math
+    l = math.sqrt(sum(float(v) * float(v) for v in fwd)) or 1e-9
+    d = [-float(v) / l for v in fwd]
+    el = math.degrees(math.asin(max(-1.0, min(1.0, d[1]))))
+    az = math.degrees(math.atan2(d[2], d[0]))
+    if az < 0.0:
+        az += 360.0
+    if el >= 89.0:
+        return "TOP-DOWN"
+    el_r = 0.0 if abs(el) < 0.5 else el
+    az_r = 0.0 if az < 0.5 or az >= 359.5 else az
+    return "AZ %.0f EL %+.0f" % (az_r, el_r)
+
+
+def build_camera_boxes(cams, width, height):
+    """One bbox per sheet panel; metadata desc is the camera location label only."""
+    if not isinstance(cams, list) or not cams:
+        return None
+    boxes = []
+    for c in cams:
+        if not isinstance(c, dict):
+            return None
+        rect = c.get("rect")
+        fwd = c.get("fwd")
+        if not (isinstance(rect, list) and len(rect) == 4 and all(isinstance(v, int) for v in rect)):
+            return None
+        if not (isinstance(fwd, list) and len(fwd) == 3):
+            return None
+        x, y, rw, rh = rect
+        if rw <= 0 or rh <= 0 or x < 0 or y < 0 or x + rw > width or y + rh > height:
+            return None
+        boxes.append({
+            "x": x, "y": y, "width": rw, "height": rh,
+            "metadata": {"type": "obj", "text": "", "desc": camera_label(fwd), "palette": []},
+        })
+    return boxes
+
+
+def generator_pointers(bbox_boxes=None):
+    if bbox_boxes is not None:
+        return {"workflow": "blender/tools/moss_depth.py:graph_bbox", "unet": BBOX_UNET,
+                "lora": BBOX_LORA, "clip": CLIP, "vae": VAE, "steps": BBOX_STEPS,
+                "cfg": BBOX_CFG, "boxes": len(bbox_boxes), "layout_prompt": True}
     return {"workflow": "blender/tools/moss_depth.py", "unet": UNET, "lora": LORA,
             "clip": CLIP, "vae": VAE, "steps": 30, "cfg": 4.0}
 
-def write_prompt_record(out, prompt_sent, prompt_source, neg, seed, seed_pinned):
+def write_prompt_record(out, prompt_sent, prompt_source, neg, seed, seed_pinned, generator=None):
     """Write the verbatim MOSS prompt/NEG/seed/pointers beside moss.png (moss.prompt.json)."""
     path = os.path.splitext(out)[0] + ".prompt.json"
     payload = {"prompt": prompt_sent, "neg": neg, "seed": int(seed),
                "seed_pinned": bool(seed_pinned), "source": prompt_source,
-               "generator": generator_pointers()}
+               "generator": generator if generator is not None else generator_pointers()}
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=1)
@@ -320,8 +365,31 @@ def main():
     seed, seed_pinned = choose_seed()
     print('moss: seed', seed)
 
+    # Depth + camera-box layout workflow (th-e48): when run passes cams.json, each
+    # panel gets a bbox whose caption is the camera location label printed on the
+    # sheet, and the whole description stays the layout prompt's base text. The
+    # depth image itself should be unlabeled. Falls back to the legacy graph when
+    # there is no cams manifest.
+    boxes = None
+    cams_path = os.environ.get("MOSS_CAMS")
+    if cams_path:
+        try:
+            with open(cams_path, encoding="utf-8") as fh:
+                boxes = build_camera_boxes(json.load(fh), w, h)
+            if boxes:
+                print('moss: camera boxes', len(boxes), 'from', cams_path)
+            else:
+                print('moss: cams manifest has no usable rects; legacy graph')
+        except (OSError, ValueError) as ex:
+            print('moss: cams manifest unreadable (%s); legacy graph' % type(ex).__name__)
+    bbox_generator = generator_pointers(boxes) if boxes else None
+    bbox_neg = (os.environ.get("MOSS_NEG") or "")
+
     def submit(w, h):
-        g = graph(name, prompt=(prompt if prompt else None), res=w, res_h=h, seed=seed, neg=neg_sent)
+        if boxes:
+            g = graph_bbox(name, boxes, w, h, prompt_sent, seed=seed, neg=bbox_neg)
+        else:
+            g = graph(name, prompt=(prompt if prompt else None), res=w, res_h=h, seed=seed, neg=neg_sent)
         try:
             pid = comfy._post('/prompt', {"prompt": g, "client_id": "dustbake-run"})['prompt_id']
         except urllib.error.HTTPError as ex:
@@ -421,7 +489,9 @@ def main():
                     return 3
                 try:
                     write_seed_record(out, seed, seed_pinned)
-                    write_prompt_record(out, prompt_sent, prompt_source, neg_sent, seed, seed_pinned)
+                    write_prompt_record(out, prompt_sent, prompt_source,
+                                        (bbox_neg if boxes else neg_sent), seed, seed_pinned,
+                                        generator=bbox_generator)
                 except OSError as ex:
                     print('moss: seed record failed:', type(ex).__name__, ex)
                 print('moss: got', out, round(time.time() - t0, 1), 's'); return 0

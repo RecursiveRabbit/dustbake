@@ -414,7 +414,9 @@ fn main() -> Result<()> {
             for (i, c) in cs.iter().enumerate() {
                 let r = rects.as_ref().and_then(|rs| rs.get(i).copied())
                     .unwrap_or_else(|| uniform_rects.as_ref().unwrap()[i]);
-                planes.push((r, views::render_rect(&meshes, c, r.w, r.h).normalised()));
+                let d = views::render_rect(&meshes, c, r.w, r.h);
+                let (zlo, zhi) = views::z_range(&meshes, c);
+                planes.push((r, d.normalised_range(zlo, zhi)));
             }
             // Per-view evidence at each camera's declared aspect (issue #1): the
             // contact sheet stays a uniform grid for MOSS/bake, while the evidence
@@ -436,7 +438,8 @@ fn main() -> Result<()> {
                         (((tile as f32 * aspect).round() as usize).max(1), tile)
                     };
                     let d = views::render_rect(&meshes, &ec, ew, eh);
-                    let bytes: Vec<u8> = d.normalised().into_iter().map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8).collect();
+                    let (zlo, zhi) = views::z_range(&meshes, &ec);
+                    let bytes: Vec<u8> = d.normalised_range(zlo, zhi).into_iter().map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8).collect();
                     save_gray(&edir.join(format!("depth_{:02}.png", i)), &bytes, ew, eh)?;
                     ev_meta.push(serde_json::json!({
                         "index": i,
@@ -1052,7 +1055,6 @@ fn main() -> Result<()> {
                 .args(["views"]).arg(&model).arg(&depth)
                 .args(["--views", &n_views.to_string(), "--tile", &RUN_TILE.to_string(),
                        "--cols", &RUN_COLS.to_string(), "--layout"]).arg(&cams)
-                .args(["--labels"])
                 .env("DUSTBAKE_EVIDENCE_DIR", out.join("depth_views"))
                 .env("DUSTBAKE_PAD", std::env::var("DUSTBAKE_PAD").unwrap_or_else(|_| "1.2".into()))
                 .status()?;
@@ -1072,7 +1074,9 @@ fn main() -> Result<()> {
             for attempt in 1..=retries {
                 let st = std::process::Command::new("python3")
                     .args(["tools/moss_one.py"]).arg(&depth).arg(&moss).arg(&desc_arg).arg(&res)
-                    .env("COMFY_HOST", &comfy).status().context("moss_one.py")?;
+                    .env("COMFY_HOST", &comfy)
+                    .env("MOSS_CAMS", &cams)
+                    .status().context("moss_one.py")?;
                 if st.success() { ok = true; break; }
                 if attempt < retries {
                     eprintln!("run: moss attempt {attempt}/{retries} failed; waiting 20s");

@@ -152,11 +152,35 @@ impl Depth {
                 hi = hi.max(self.z[i]);
             }
         }
-        if !lo.is_finite() || hi - lo < 1e-6 { return vec![0.0; self.z.len()]; }
+        self.normalised_range(lo, hi)
+    }
+
+    /// Near = 1.0, far = 0.0 over an explicit [lo, hi] depth range. `run`/`views`
+    /// use the camera's FULL MESH depth span (see `z_range`): normalising over the
+    /// visible pixels alone maps a view's farthest visible surface to 0, which is
+    /// also the background value. Side-on views of the chair put the recessed
+    /// stand column at the far end of the visible span, so it vanished into black
+    /// on the depth sheet (th-e48).
+    pub fn normalised_range(&self, lo: f32, hi: f32) -> Vec<f32> {
+        if !lo.is_finite() || !hi.is_finite() || hi - lo < 1e-6 { return vec![0.0; self.z.len()]; }
         (0..self.z.len())
-            .map(|i| if self.mask[i] == 1 { (hi - self.z[i]) / (hi - lo) } else { 0.0 })
+            .map(|i| if self.mask[i] == 1 { ((hi - self.z[i]) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 })
             .collect()
     }
+}
+
+/// Depth span of the whole mesh through this camera: min/max z over all vertices.
+/// Orthographic projection is linear, so every triangle lies inside this span.
+pub fn z_range(meshes: &[Mesh], cam: &Camera) -> (f32, f32) {
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for m in meshes {
+        for p in &m.positions {
+            let (_, _, z) = cam.project(*p);
+            lo = lo.min(z);
+            hi = hi.max(z);
+        }
+    }
+    (lo, hi)
 }
 
 /// Tile views row-major into one sheet. (Labels are added by the caller.)
@@ -231,6 +255,20 @@ pub fn render_colour(meshes: &[Mesh], cam: &Camera, size: usize, atlas: &[u8], a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_range_keeps_far_visible_surfaces_off_background() {
+        // A far surface (z=2.14) inside a full-mesh span of 1.95..2.45 must stay
+        // clearly above the 0 background (it is the chair stand in side views).
+        let d = Depth { w: 2, h: 1, z: vec![1.95, 2.14], mask: vec![1, 1] };
+        let vis_only = d.normalised();
+        assert!((vis_only[1] - 0.0).abs() < 1e-6, "visible-only range maps far to 0");
+        let full = d.normalised_range(1.95, 2.45);
+        assert!((full[0] - 1.0).abs() < 1e-6);
+        assert!(full[1] > 0.5, "stand must not vanish into black: {}", full[1]);
+        let bg = Depth { w: 2, h: 1, z: vec![2.2, 0.0], mask: vec![1, 0] };
+        assert_eq!(bg.normalised_range(1.95, 2.45)[1], 0.0, "background stays 0");
+    }
 
     #[test]
     fn label_matches_camera_angles() {

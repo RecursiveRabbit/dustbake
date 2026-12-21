@@ -52,6 +52,7 @@ The token is read from the file on every call and never printed or written into 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -77,6 +78,8 @@ EXTERNAL_REF_PREFIX = "dustbake:"
 SWEEP_INTERVAL_S = 15.0
 TICKET_FILE = "ticket.json"
 STATE_FILE = "tickets-state.json"
+REVIEW_REASON_PREFIX = "dustbake:review-reason:"
+REVIEW_REASON_DIR = "review-reasons"
 
 
 # ---------------------------------------------------------------------------------------
@@ -201,6 +204,111 @@ def write_ticket(store, job_id: str, record: dict) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+def review_reason_key(reason) -> str:
+    """Canonical reason key: lowercased, trimmed, whitespace-collapsed."""
+    return " ".join(str(reason or "").strip().lower().split())
+
+
+def review_reason_display(reason) -> str:
+    """Display spelling: trimmed, whitespace-collapsed, case preserved."""
+    return " ".join(str(reason or "").strip().split())
+
+
+def reason_ticket_path(store, key: str) -> Path:
+    name = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16] + ".json"
+    return Path(store.root) / REVIEW_REASON_DIR / name
+
+
+def read_reason_ticket(store, key: str):
+    try:
+        with reason_ticket_path(store, key).open(encoding="utf-8") as handle:
+            value = json.load(handle)
+        return value if isinstance(value, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def write_reason_ticket(store, key: str, record: dict) -> None:
+    path = reason_ticket_path(store, key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _review_reject_comment(store, conf: dict, review: dict) -> str:
+    job_id = str(review.get("job") or "")
+    try:
+        job = store._read(job_id) if hasattr(store, "_read") else {}
+    except Exception:
+        job = {}
+    public_url = (conf or {}).get("public_url") or _public_from_store(store)
+    filename = job.get("filename") or review.get("filename")
+    control = job.get("control")
+    seed = job.get("seed")
+    seed_req = job.get("seed_requested")
+    seed_text = ("seed %s%s" % (seed, " (pinned)" if job.get("seed_pinned") else "")) if seed is not None         else ("seed_requested %s" % seed_req if seed_req is not None else "seed not recorded")
+    lines = [
+        "Review reject on job `%s` at %s%s" % (job_id, review.get("at") or "",
+              (" by " + str(review.get("by"))) if review.get("by") else ""),
+        "- job: %s — %s/api/jobs/%s" % (job_id, public_url, job_id),
+        "- filename: %s" % (filename or "—"),
+        "- control: %s" % (control if control else "—"),
+        "- seed: %s" % seed_text,
+        "- prompt/description: %s" % ((job.get("description") or review.get("description") or "—")),
+        "- reviewer corrections: %s" % ((review.get("corrections") or "").strip() or "—"),
+        "- review anchor: %s/review#job-%s" % (public_url, job_id),
+    ]
+    return "\n".join(lines)
+
+
+def _sweep_review_reasons(store, client, conf: dict, now_dt, review_since: str,
+                          actions: list, errors: list) -> None:
+    """Route review rejects after the boundary into one bead per canonical reason."""
+    try:
+        rows = store.reviews() if hasattr(store, "reviews") else []
+    except Exception as exc:
+        errors.append({"job": "review-reasons", "error": "%s: %s" % (type(exc).__name__, exc)})
+        return
+    for review in sorted(rows, key=lambda r: str(r.get("at") or "")):
+        if review.get("rating") != "reject":
+            continue
+        at = str(review.get("at") or "")
+        if review_since and at and at <= review_since:
+            continue  # earlier rejects stay on their existing per-job beads (history)
+        key = review_reason_key(review.get("reason")) or "unspecified"
+        display = review_reason_display(review.get("reason")) or "unspecified"
+        review_id = "%s|%s" % (review.get("job"), at)
+        try:
+            record = read_reason_ticket(store, key)
+            if record and review_id in (record.get("comments") or {}):
+                continue
+            external_ref = REVIEW_REASON_PREFIX + key
+            if record is None:
+                row = client.find_by_external_ref(external_ref)
+                if row is None:
+                    title = "review reason: " + display
+                    description = ("Review rejects grouped by reason `%s` (canonical key `%s`, external-ref `%s`). "
+                                   "One bead per reason; each reject appends a job comment below."
+                                   % (display, key, external_ref))
+                    row = client.create(title, description, external_ref,
+                                        (conf or {}).get("assignee", DEFAULT_ASSIGNEE),
+                                        (conf or {}).get("labels", [DEFAULT_LABELS]))
+                record = {"reason_key": key, "reason": display, "external_ref": external_ref,
+                          "bead": {"id": row.get("id"), "title": row.get("title") or ("review reason: " + display)},
+                          "filed_at": now_dt.isoformat(timespec="seconds"), "comments": {}}
+            bead_id = (record.get("bead") or {}).get("id")
+            if not bead_id:
+                continue
+            client.comment(bead_id, _review_reject_comment(store, conf, review))
+            record.setdefault("comments", {})[review_id] = now_dt.isoformat(timespec="seconds")
+            write_reason_ticket(store, key, record)
+            actions.append({"job": review.get("job"), "action": "review_reason",
+                            "reason": key, "bead": bead_id})
+        except Exception as exc:
+            errors.append({"job": review.get("job"), "error": "%s: %s" % (type(exc).__name__, exc)})
 
 
 def _read_state(store) -> dict:
@@ -454,7 +562,8 @@ def build_description(store, root: dict, req: dict, group: list, verdict: dict, 
     return "\n".join(lines)[:60000]
 
 
-def _event_comments(store, root: dict, group: list, public_url: str | None = None) -> dict:
+def _event_comments(store, root: dict, group: list, public_url: str | None = None,
+                    review_since: str | None = None) -> dict:
     """key -> comment text for every appendable fact the bead should carry."""
     out: dict[str, str] = {}
     public_url = public_url or _public_from_store(store)
@@ -491,6 +600,10 @@ def _event_comments(store, root: dict, group: list, public_url: str | None = Non
                 pass
     for gid, f in flags:
         if not isinstance(f, dict):
+            continue
+        # new review rejects route to the reason bead; do not double-post them on a per-job bead
+        if (review_since and str(f.get("at") or "") > review_since
+                and str(f.get("whats_wrong") or "").startswith("review: reject")):
             continue
         key = ("flag:%s" % (f.get("at") or "")) if gid == root_id else ("flag:%s:%s" % (gid, f.get("at") or ""))
         out[key] = (
@@ -720,13 +833,14 @@ def _open_bead(store, conf: dict, client, root: dict, req: dict, group: list, no
     return record
 
 
-def _append_events(store, client, root: dict, record: dict, group: list, now_dt: datetime) -> list:
+def _append_events(store, client, root: dict, record: dict, group: list, now_dt: datetime,
+                   review_since: str | None = None) -> list:
     posted = []
     existing = record.setdefault("events", {})
     bead_id = (record.get("bead") or {}).get("id")
     if not bead_id:
         return posted
-    for key, text in _event_comments(store, root, group).items():
+    for key, text in _event_comments(store, root, group, review_since=review_since).items():
         if key in existing:
             continue
         client.comment(bead_id, text)
@@ -748,6 +862,15 @@ def sweep(store, client=None, now: datetime | None = None, since: datetime | Non
         conf = _default_conf()
     now_dt = now or datetime.now(HOUSE_TZ)
     since_dt = since if since is not None else since_of(store, now_dt)
+    state0 = _read_state(store)
+    review_since = state0.get("review_reason_since")
+    if review_since is None:
+        review_since = now_dt.isoformat(timespec="seconds")
+        state0["review_reason_since"] = review_since
+        try:
+            _write_state(store, state0)
+        except OSError:
+            pass
 
     groups: dict = {}
     for row in store.list():
@@ -756,6 +879,21 @@ def sweep(store, client=None, now: datetime | None = None, since: datetime | Non
             groups.setdefault(root_id, []).append(row)
 
     actions, errors = [], []
+    _sweep_review_reasons(store, client, conf, now_dt, review_since, actions, errors)
+    # jobs whose current rejection is a routed review reject: no per-job bead for that reject
+    review_rejected_roots = set()
+    try:
+        latest_reviews = {}
+        for review in sorted(store.reviews(), key=lambda r: str(r.get("at") or "")):
+            latest_reviews[review.get("job")] = review
+        for root_id, group in groups.items():
+            for member in group:
+                lr = latest_reviews.get(member.get("id"))
+                if lr and lr.get("rating") == "reject" and str(lr.get("at") or "") > review_since:
+                    review_rejected_roots.add(root_id)
+                    break
+    except Exception:
+        pass
     for root_id, group in groups.items():
         root = next((r for r in group if r.get("id") == root_id), None)
         if root is None:
@@ -764,6 +902,8 @@ def sweep(store, client=None, now: datetime | None = None, since: datetime | Non
         try:
             record = read_ticket(store, root_id)
             if record is None:
+                if root_id in review_rejected_roots:
+                    continue  # the reject is carried by the review-reason bead, not a per-job bead
                 # A user reject (flag) is a report even when the automatic re-run already
                 # succeeded and the request reads `updated` (or is re-running): file it.
                 flagged = any(((store.read_flag(g.get("id")) or {}).get("flags") or [])
@@ -777,7 +917,8 @@ def sweep(store, client=None, now: datetime | None = None, since: datetime | Non
                 record = _open_bead(store, conf, client, root, req, group, now_dt)
                 actions.append({"job": root_id, "action": "filed",
                                 "bead": (record.get("bead") or {}).get("id")})
-            posted = _append_events(store, client, root, record, group, now_dt)
+            posted = _append_events(store, client, root, record, group, now_dt,
+                                    review_since=review_since)
             if posted:
                 actions.append({"job": root_id, "action": "appended", "events": posted})
             moved = _apply_lifecycle(store, client, root, record, group, now_dt)

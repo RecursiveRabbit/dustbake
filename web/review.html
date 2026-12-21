@@ -69,7 +69,7 @@ function fmtPostflight(job) {
     (failures ? ` (${(pf.failures || []).join('; ')})` : '');
 }
 
-function card(job, shadowFirst) {
+function card(job, shadowFirst, reasons) {
   const box = el('article'); box.className = 'job'; box.id = 'job-' + job.id; box.dataset.job = job.id;
   const head = el('div'); head.className = 'job-head';
   head.append(el('strong', job.id), el('span', job.filename));
@@ -179,7 +179,16 @@ function card(job, shadowFirst) {
   const sel = el('select'); sel.id = `rating-${job.id}`; sel.name = 'rating';
   for (const v of ['accept', 'reject']) { const o = el('option', v); o.value = v; sel.append(o); }
   const lbl2 = el('label', 'Reason'); lbl2.htmlFor = `reason-${job.id}`;
-  const reason = el('input'); reason.id = `reason-${job.id}`; reason.maxLength = 1000; reason.placeholder = 'short reason (required for the label)';
+  const reasonSel = el('select'); reasonSel.id = `reason-${job.id}`; reasonSel.name = 'reason';
+  const placeholder = el('option', 'Choose a reason…'); placeholder.value = ''; reasonSel.append(placeholder);
+  for (const r of (reasons || [])) {
+    const opt = el('option', `${r.reason} (${r.count})`); opt.value = r.reason; reasonSel.append(opt);
+  }
+  const otherOpt = el('option', 'Other…'); otherOpt.value = '__other__'; reasonSel.append(otherOpt);
+  const reason = el('input'); reason.id = `reason-other-${job.id}`; reason.maxLength = 1000;
+  reason.placeholder = 'type a new reason'; reason.hidden = true;
+  reasonSel.addEventListener('change', () => { reason.hidden = reasonSel.value !== '__other__'; });
+  const reasonWrap = el('div'); reasonWrap.append(reasonSel, reason);
   const lbl3 = el('label', 'Corrections / notes'); lbl3.htmlFor = `corrections-${job.id}`;
   const corrections = el('textarea'); corrections.id = `corrections-${job.id}`; corrections.maxLength = 1000; corrections.placeholder = 'notes or what should be corrected (optional; only reject opens a ticket)';
   const lbl4 = el('label', 'By'); lbl4.htmlFor = `by-${job.id}`;
@@ -188,15 +197,17 @@ function card(job, shadowFirst) {
   const submit = el('button', 'Submit review'); submit.type = 'submit';
   const msg = el('span'); msg.className = 'status-msg';
   actions.append(submit, msg);
-  form.append(lbl1, sel, lbl2, reason, lbl3, corrections, lbl4, by, actions);
+  form.append(lbl1, sel, lbl2, reasonWrap, lbl3, corrections, lbl4, by, actions);
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     if (by.value.trim()) localStorage.setItem('dustbake-review-by', by.value.trim());
+    const reasonValue = reasonSel.value === '__other__' ? reason.value.trim() : reasonSel.value;
+    if (!reasonValue) { msg.textContent = 'choose a reason or pick Other… and type one'; return; }
     submit.disabled = true; msg.textContent = 'saving…';
     try {
       await api(`/api/jobs/${encodeURIComponent(job.id)}/review`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-        body: JSON.stringify({ rating: sel.value, reason: reason.value, corrections: corrections.value, by: by.value }),
+        body: JSON.stringify({ rating: sel.value, reason: reasonValue, corrections: corrections.value, by: by.value }),
       });
       msg.textContent = 'saved';
       await load();
@@ -215,7 +226,8 @@ async function load() {
     const shadowFirst = new Set(data.shadow_first || []);
     const marked = queue.filter(j => shadowFirst.has(j.id)).length;
     summary.textContent = `${queue.length} jobs in the queue — newest first · ${marked} shadow candidates marked · ${(data.reviews || []).length} reviews recorded`;
-    queueEl.replaceChildren(...queue.map(j => card(j, shadowFirst)));
+    const reasons = data.reasons || [];
+    queueEl.replaceChildren(...queue.map(j => card(j, shadowFirst, reasons)));
   } catch (error) {
     summary.textContent = 'could not read /api/reviews: ' + error.message;
   }

@@ -1041,6 +1041,37 @@ class DashboardTest(unittest.TestCase):
         succ = self.store._read(stored["rerun"]["new_job"])
         self.assertIsNone(succ.get("seed_requested"))
 
+    def test_review_reasons_grouping_counts_order_and_api(self):
+        payload = base64.b64encode(b"glb").decode()
+        def new_job():
+            st, j = self.json_request("/api/jobs", "POST", {
+                "filename": "tiny.glb", "description": "x", "views": 4, "atlas": 512,
+                "data_b64": payload}, origin=self.base)
+            self.assertEqual(st, 202)
+            self.wait(j["id"])
+            return j["id"]
+        j1, j2, j3, j4, j5 = new_job(), new_job(), new_job(), new_job(), new_job()
+        self.json_request(f"/api/jobs/{j1}/review", "POST", {"rating": "accept", "reason": "Gorgeous", "by": "evans"}, origin=self.base)
+        self.json_request(f"/api/jobs/{j2}/review", "POST", {"rating": "reject", "reason": "Boring", "by": "evans"}, origin=self.base)
+        self.json_request(f"/api/jobs/{j3}/review", "POST", {"rating": "reject", "reason": "  boring  ", "by": "evans"}, origin=self.base)
+        self.json_request(f"/api/jobs/{j4}/review", "POST", {"rating": "reject", "reason": "Dial Block", "by": "evans"}, origin=self.base)
+        self.json_request(f"/api/jobs/{j5}/review", "POST", {"rating": "accept", "reason": "Boring", "by": "squid"}, origin=self.base)
+        status, data = self.json_request("/api/review-reasons")
+        self.assertEqual(status, 200)
+        reasons = data["reasons"]
+        self.assertEqual(reasons[0]["reason"], "Boring")   # first spelling kept, 3 uses
+        self.assertEqual(reasons[0]["key"], "boring")
+        self.assertEqual(reasons[0]["count"], 3)
+        self.assertEqual([r["reason"] for r in reasons[1:]], ["Dial Block", "Gorgeous"])
+        self.assertEqual(reasons[1]["count"], 1)
+        self.assertEqual(reasons[2]["count"], 1)
+        _, rev = self.json_request("/api/reviews")
+        self.assertEqual(rev["reasons"], reasons)
+        status, body = self.request("/review")
+        self.assertEqual(status, 200)
+        self.assertIn("Other".encode(), body)
+        self.assertIn(b"reason-other-", body)
+
     def test_index_nav_links_to_the_review_page(self):
         status, body = self.request("/")
         self.assertEqual(status, 200)

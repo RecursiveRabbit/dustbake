@@ -14,6 +14,8 @@ Measured 2026-12-14 on real artifacts, for the record:
 """
 from __future__ import annotations
 
+import json
+
 from pathlib import Path
 
 import asset_facts
@@ -53,7 +55,7 @@ def _crop_resize(mask: np.ndarray, size: int = 128) -> tuple[np.ndarray, int]:
     return (np.asarray(img) > 127), int(mask.sum())
 
 
-def _panel_mask(pan: np.ndarray) -> np.ndarray:
+def _panel_mask(pan: np.ndarray, band: int = LABEL_BAND) -> np.ndarray:
     """Key one MOSS panel against its OWN flat background.
 
     MOSS's background follows the prompt: the older green key (#00B140), flat black
@@ -63,13 +65,13 @@ def _panel_mask(pan: np.ndarray) -> np.ndarray:
     the object. A green key keeps the wider 60-level tolerance for key spill; neutral
     backgrounds use NEUTRAL_TOL (flat borders, 0-1 levels of noise).
     """
-    body = pan[LABEL_BAND:, :, :]
+    body = pan[band:, :, :]
     border = np.concatenate([body[0, :, :], body[-1, :, :],
                              body[:, 0, :], body[:, -1, :]])
     bg = np.median(border, axis=0)
     tol = 60 if np.abs(bg - GREEN).max() < 60 else NEUTRAL_TOL
     mask = _mask_from_bg(pan, bg, tol)
-    mask[:LABEL_BAND, :] = False
+    mask[:band, :] = False
     return mask
 
 
@@ -83,6 +85,36 @@ def _panels(moss: np.ndarray) -> list[tuple[int, int, np.ndarray]]:
         for col in range(cols):
             pan = moss[row * tile:(row + 1) * tile, col * tile:(col + 1) * tile].copy()
             out.append((row, col, _crop_resize(_panel_mask(pan))[0]))
+    return out
+
+
+def _cams_rects(out: Path) -> list[list[int]] | None:
+    """Per-view pixel rects from cams.json when the run used variable tiles
+    (manifest entries carry `rect: [x, y, w, h]`); None for the legacy 4-column grid."""
+    try:
+        doc = json.loads((out / "cams.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, list) or not doc:
+        return None
+    rects = []
+    for entry in doc:
+        r = entry.get("rect") if isinstance(entry, dict) else None
+        if not (isinstance(r, list) and len(r) == 4 and all(isinstance(v, int) and v >= 0 for v in r)):
+            return None
+        rects.append(r)
+    return rects
+
+
+def _panels_from_rects(moss: np.ndarray, rects: list[list[int]]) -> list[tuple[int, int, np.ndarray]]:
+    h, w, _ = moss.shape
+    out = []
+    for i, (x, y, rw, rh) in enumerate(rects):
+        if rw <= 0 or rh <= 0 or x + rw > w or y + rh > h:
+            continue
+        pan = moss[y:y + rh, x:x + rw].copy()
+        band = max(LABEL_BAND, rh // 12)
+        out.append((i, 0, _crop_resize(_panel_mask(pan, band))[0]))
     return out
 
 
@@ -112,7 +144,8 @@ def correspondence(out: Path) -> dict:
     if not moss_path.is_file():
         return {"ok": False, "failures": ["no moss.png: there is nothing to compare the bake to"], "views": [], "atlas": {}}
     moss = _rgb(moss_path)
-    panels = _panels(moss)
+    rects = _cams_rects(out)
+    panels = _panels_from_rects(moss, rects) if rects else _panels(moss)
     views = sorted(p for p in out.glob("view_*.png"))
     rows = []
     for path in views:

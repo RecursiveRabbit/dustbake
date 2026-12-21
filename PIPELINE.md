@@ -322,21 +322,32 @@ controls and the layered plan runner live in `generators/`; the model install is
 0.5 MP three-quarter pass and a 0.25 MP fill pass can share one atlas. The legacy
 single-sheet `bake` path is unchanged and byte-identical on the container regression.
 
-## Coverage-driven extra views (`run`, th-e48 Chair Line)
+## Group-aware view planning (`run`, th-e48 Chair Line)
 
-`run` no longer treats the requested golden rig as final. After loading the prepared mesh it
-measures per-texel visibility at a 192 px probe (same facing/depth rules as `bake`) and groups
-texels by coplanar face. A face is a **coverage gap** when it is at least 90 % visible, yet at
-least 2 % of it has no camera within 60° of its normal (cos ≥ 0.5). That is the seam pattern:
-one camera covers most of the face, an armrest/lip cuts it off from the rest, and the remainder
-is visible only from a grazing camera. `coherent` bake then commits the face to the first
-camera and drops the cut-off part to the grazing one — a diagonal line across the face.
+`run` does not append heuristic cameras to a fixed rig. It solves a small view-plan
+optimization (`src/viewcov.rs`) over a rectangular layout catalog and sampled camera
+directions:
 
-For each gap the selector adds a face-on camera (searched around the mean normal of the grazing
-texels) if it recovers ≥ 25 % of the remainder, repeating until no fixable gap remains or the
-2048×2048 sheet budget (16 tiles of 512 px) is reached. The 4-column grid is kept full by
-padding to the next multiple of 4 with the candidates that recover the most remaining
-non-good texels. With no gap the requested camera list is unchanged. `cams.json` carries the
-chosen cameras and `run.json` records `views` (effective), `views_requested` and `views_added`.
-Selection lives in `src/viewcov.rs`; `views`/`bake`/`check` are untouched (QR regression uses
-them directly).
+- **Samples.** One canonical sample per occupied atlas pixel, stably owned (interior-first,
+  deterministic under shuffled triangle order), with world surface area per texel as its
+  weight. Groups are the baker's coplanar triangle patches (canonically relabelled).
+- **Option score.** For a direction and tile size `W`: `q = visible * positive_cos *
+  min(1, area_per_texel * cos * (W/scale)^2)`; group `H` = area-weighted fraction seen at
+  `cos >= 0.5`, `A = mean(q over the group, zeros included) * H` (so two half-views cannot
+  claim a coherent single-owner group).
+- **Objective.** `F(S) = 0.4 * sum_t w[t] max_S q[t,o] + 0.6 * sum_g W[g] max_S A[g,o]`,
+  plus a small retention weight for the four golden directions. Greedy submodular fill from
+  empty and golden-seeded starts, then a bounded local-swap pass; deterministic tie-breaks.
+- **Catalog.** Rect-packed sheets within 2048x2048: `4x1-512`, `2x2-512`, `hero1024+2x512`,
+  `3x2-512` (3 columns, six.json shape), `2x3-512`, `hero1024+4x512`, `4x2-512`, `2x2-768`,
+  `3x3-512`, `2x2-1024`, `4x4-512`, tried by pixels then camera count. Tiles may differ in
+  size; `cams.json` carries a per-view `rect: [x,y,w,h]` and `views`/`bake`/`postflight`
+  read rects instead of assuming a uniform grid (old manifests without rects keep the
+  legacy uniform grid).
+- **Verification at actual tile resolution.** The shortlisted plan is rerasterised at its
+  real tile sizes and the coherent-bake winner simulated per group. Feasible means: no loss
+  of previously seen/good samples vs golden-4; every significant seam-risk face (>=90%
+  visible, baseline single-camera good coverage 90-95%, >=1% of samples) reaches >=95%
+  single-camera good coverage with zero **interior** owner fallback. The first feasible
+  layout in cost order wins; `run.json.view_plan` records the template, per-view rects,
+  certainty distribution, baseline/plan stats, and why each smaller layout was rejected.

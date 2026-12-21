@@ -95,5 +95,29 @@ class PostflightPanelsTest(unittest.TestCase):
             self.assertGreater(row["bg_fraction"], 0.05)
 
 
+    def test_correspondence_reads_rect_manifests_for_variable_tiles(self):
+        """3-column 1536x1024 sheet (six.json shape): postflight must read rects from
+        cams.json instead of assuming a 4-column grid over the 2048x512 budget."""
+        import json as _json
+        img = np.zeros((1024, 1536, 3), dtype=np.uint8)
+        img[:, :] = (7, 9, 12)
+        rects = [[col * 512, row * 512, 512, 512] for row in range(2) for col in range(3)]
+        for x, y, w, h in rects:
+            img[y + 100:y + 400, x + 100:x + 400] = (120, 120, 120)
+            img[y + 8:y + 28, x + 16:x + 180] = (255, 255, 255)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            Image.fromarray(img).save(out / "moss.png")
+            (out / "cams.json").write_text(_json.dumps([{"rect": r} for r in rects]), encoding="utf-8")
+            view = np.full((300, 400, 3), (69, 69, 75), dtype=np.uint8)
+            view[50:250, 100:300] = (120, 120, 120)
+            for name in ("view_045.png", "view_135.png", "view_225.png"):
+                Image.fromarray(view).save(out / name)
+            metrics = postflight.correspondence(out)
+        self.assertTrue(metrics["ok"], metrics["failures"])
+        self.assertEqual(len(metrics["views"]), 3)
+        for row in metrics["views"]:
+            self.assertGreater(row["iou"], 0.9)
+
 if __name__ == "__main__":
     unittest.main()

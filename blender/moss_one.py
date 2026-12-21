@@ -58,6 +58,8 @@ def main():
     src, out, prompt, res = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
     if prompt.strip() in ("", "-"): prompt = None
     prompt_sent, prompt_source = moss_prompt_text(prompt)
+    neg_env = os.environ.get("MOSS_NEG")
+    neg_sent = neg_env if neg_env else NEG
     if prompt:
         prompt = prompt_sent  # let the graph use its own default; a long prompt steers the palette
     w, h = [int(v) for v in res.lower().split('x')]
@@ -91,7 +93,7 @@ def main():
     print('moss: seed', seed)
 
     def submit(w, h):
-        g = graph(name, prompt=(prompt if prompt else None), res=w, res_h=h, seed=seed)
+        g = graph(name, prompt=(prompt if prompt else None), res=w, res_h=h, seed=seed, neg=neg_sent)
         try:
             pid = comfy._post('/prompt', {"prompt": g, "client_id": "dustbake-run"})['prompt_id']
         except urllib.error.HTTPError as ex:
@@ -191,7 +193,7 @@ def main():
                     return 3
                 try:
                     write_seed_record(out, seed, seed_pinned)
-                    write_prompt_record(out, prompt_sent, prompt_source, NEG, seed, seed_pinned)
+                    write_prompt_record(out, prompt_sent, prompt_source, neg_sent, seed, seed_pinned)
                 except OSError as ex:
                     print('moss: seed record failed:', type(ex).__name__, ex)
                 print('moss: got', out, round(time.time() - t0, 1), 's'); return 0

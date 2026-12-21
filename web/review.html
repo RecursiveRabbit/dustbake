@@ -207,9 +207,8 @@ async function load() {
     const data = await api('/api/reviews');
     const queue = data.queue || [];
     const shadowFirst = new Set(data.shadow_first || []);
-    const nf = queue.filter(j => !shadowFirst.has(j.id) && j.status === 'failed').length;
-    const ns = queue.filter(j => !shadowFirst.has(j.id) && j.status === 'succeeded').length;
-    summary.textContent = `${queue.length} jobs in the queue — ${shadowFirst.size} shadow candidates first, then ${nf} failed, then ${ns} succeeded · ${(data.reviews || []).length} reviews recorded`;
+    const marked = queue.filter(j => shadowFirst.has(j.id)).length;
+    summary.textContent = `${queue.length} jobs in the queue — newest first · ${marked} shadow candidates marked · ${(data.reviews || []).length} reviews recorded`;
     queueEl.replaceChildren(...queue.map(j => card(j, shadowFirst)));
   } catch (error) {
     summary.textContent = 'could not read /api/reviews: ' + error.message;

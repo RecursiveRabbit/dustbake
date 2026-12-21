@@ -544,23 +544,19 @@ class JobStore:
         return sorted(rows, key=lambda row: row.get("at") or "", reverse=True)
 
     def review_queue(self, first_ids: list[str] | None = None) -> list[dict]:
-        """Review order: shadow candidates first (as listed), then failed, then succeeded.
+        """Review order: most recent first (created_at descending, id as tie-break).
 
-        Only finished runs are reviewable: queued/running attempts have no output yet and
-        stay out of the queue (th-6jd).
+        `first_ids` (the shadow candidates) is kept in the API response as a badge list; it
+        no longer reorders the queue (Evans 2026-12-20: the new generations were hard to
+        find).  Only finished runs are reviewable: queued/running attempts have no output
+        yet and stay out of the queue (th-6jd).
         """
         jobs = [job for job in self.list() if job.get("status") in ("succeeded", "failed")]
-        by_id = {job["id"]: job for job in jobs}
-        ordered, seen = [], set()
-        for job_id in (first_ids or []):
-            if job_id in by_id and job_id not in seen:
-                ordered.append(by_id[job_id]); seen.add(job_id)
-        rest = [job for job in jobs if job["id"] not in seen]
+
         def newest(job):
             return (job.get("created_at") or "", job.get("id") or "")
-        failed = sorted([j for j in rest if j.get("status") == "failed"], key=newest, reverse=True)
-        succeeded = sorted([j for j in rest if j.get("status") == "succeeded"], key=newest, reverse=True)
-        return ordered + failed + succeeded
+
+        return sorted(jobs, key=newest, reverse=True)
 
     # --- acceptance and the request state (lifecycle standard, #1174 / #1173) ---------------
     # `status` is the pipeline's own record and no user act rewrites it. The REQUEST state is

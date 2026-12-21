@@ -295,6 +295,8 @@ function renderCard(job, shadowFirst, reasons) {
     const accSummary = el('summary', accepts ? 'Accept again' : 'Accept this generation (reader token)');
     accDetails.append(accSummary);
     const accForm = document.createElement('form');
+    accForm.addEventListener('input', () => { box.dataset.dirty = '1'; });
+    accForm.addEventListener('change', () => { box.dataset.dirty = '1'; });
     const accToken = el('input'); accToken.type = 'password'; accToken.autocomplete = 'off';
     accToken.placeholder = 'Reader token (Authorization: Bearer …)'; accToken.required = true;
     const accEvidence = el('textarea'); accEvidence.placeholder = 'What you read (the evidence: views, numbers, grader record)…';
@@ -310,6 +312,7 @@ function renderCard(job, shadowFirst, reasons) {
                      'Authorization': 'Bearer ' + accToken.value.trim() },
           body: JSON.stringify({ evidence: accEvidence.value }),
         });
+        box.dataset.dirty = '';
         await refresh();
       } catch (error) {
         accButton.disabled = false;

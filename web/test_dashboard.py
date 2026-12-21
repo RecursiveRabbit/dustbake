@@ -1083,6 +1083,11 @@ class DashboardTest(unittest.TestCase):
         self.assertIn(b"review-form", body)
         self.assertIn(b"reason-other-", body)
         self.assertIn(b"moss.png", body)
+        # both forms (review + accept) set the dirty guard and clear it on success
+        self.assertGreaterEqual(body.count(b"box.dataset.dirty = '1'"), 2)
+        self.assertGreaterEqual(body.count(b"box.dataset.dirty = ''"), 2)
+        self.assertIn(b"accForm.addEventListener('input', () => { box.dataset.dirty = '1'; })", body)
+        self.assertIn(b"accForm.addEventListener('change', () => { box.dataset.dirty = '1'; })", body)
         self.assertIn(b"viewer.html?id=", body)
         # /review is an alias serving the same page
         st2, body2 = self.request("/review")

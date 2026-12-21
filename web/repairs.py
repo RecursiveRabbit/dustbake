@@ -12,7 +12,9 @@ THE RULES THIS KEEPS:
     or REVIEW-REJECTED run gets a new attempt on the current pipeline and prompt;
   * the new attempt is the same request run again: same source, description, control,
     prompt/prefix/NEG overrides; a pinned seed_requested keeps its pin, an unpinned
-    request re-rolls a random seed (no `seed` copied);
+    request re-rolls a random seed (no `seed` copied); a review-reject drops a legacy
+    Moss enrich experiment mode (clause/parts/neutral_pos) so the attempt runs the
+    current default prompt instead of pinning the old prompt;
   * bounded, never a dead end: ATTEMPT_CAP attempts per request (default 5, env
     DUSTBAKE_RERUN_CAP). At the cap no further automatic attempt is made — the ticket
     asks for pipeline/prompt/source work instead of a terminal failed record;
@@ -153,6 +155,15 @@ def attempt(store, run_id, trigger="manual"):
         result["needs_work"] = True
         return result
     payload = source.read_bytes()
+    # A review reject asks for a new attempt on the CURRENT prompt (#1233 ruling
+    # 2026-12-20). The legacy Moss enrich modes were A/B experiment switches, not part
+    # of the request: carrying one pins the old prompt even after the settled template
+    # became the default (th-e2l: 6b720319d8ab neutral_pos -> auto rerun cd59645e0550
+    # re-ran the old prompt verbatim). Drop it for review-reject only; a manual or auto
+    # re-run keeps the exact request arm.
+    enrich = status.get("moss_enrich_override")
+    if trigger == "review-reject" and enrich in ("clause", "parts", "neutral_pos"):
+        enrich = None
     try:
         # same request run again: carry control, pinned seed_requested (if any), and the
         # prompt/NEG overrides; an unpinned request re-rolls its random seed (no `seed` copied).
@@ -166,7 +177,7 @@ def attempt(store, run_id, trigger="manual"):
             requested_by=requester,
             control=status.get("control"), seed_requested=status.get("seed_requested"),
             moss_prefix=status.get("moss_prefix"), moss_neg=status.get("moss_neg_override"),
-            moss_enrich=status.get("moss_enrich_override"),
+            moss_enrich=enrich,
             extra={"repair_of": run_id, "repair_class": cls,
                    "repair_attempt": len(group),
                    "repair_trigger": trigger},

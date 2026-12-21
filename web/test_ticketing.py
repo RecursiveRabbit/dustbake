@@ -288,6 +288,33 @@ class TicketingTest(unittest.TestCase):
         record = json.loads((self.root / "cccccccccccc" / "ticket.json").read_text())
         self.assertEqual(record["phase"], "reopened")
 
+    def test_review_reject_then_succeeded_rerun_still_files_the_bead(self):
+        """Evans 2026-12-20: a review reject opens a ticket even when the auto re-run
+        already succeeded and the request reads `updated` (the Dial Block report)."""
+        self.write_job("7777aaaa7777", status="succeeded", exit_code=0, error=None,
+                       postflight=self._passed_postflight(),
+                       created_at="2026-12-15T07:00:00-05:00",
+                       finished_at="2026-12-15T07:01:00-05:00")
+        self.store.add_review("7777aaaa7777", "reject", "Dial block", "the block repeats", "evans")
+        # the automatic re-run: a successor that succeeded, so the request now reads `updated`
+        self.write_job("8888bbbb8888", status="succeeded", exit_code=0, error=None,
+                       postflight=self._passed_postflight(),
+                       repair_of="7777aaaa7777", repair_class="G", repair_attempt=1,
+                       repair_trigger="review-reject",
+                       created_at="2026-12-15T07:02:00-05:00",
+                       finished_at="2026-12-15T07:03:00-05:00")
+        view = next(j for j in self.store.list() if j["id"] == "7777aaaa7777")
+        self.assertEqual(view["request"]["state"], "updated")
+        result = self.sweep()
+        self.assertEqual(len(self.client.created), 1, result)
+        self.assertIn("Dial block", self.client.created[0]["description"])
+        record = json.loads((self.root / "7777aaaa7777" / "ticket.json").read_text())
+        self.assertEqual(record["bead"]["id"], self.client.created[0]["id"])
+        self.assertEqual(record["phase"], "failed")
+        # no duplicate bead on the next sweep
+        self.sweep()
+        self.assertEqual(len(self.client.created), 1)
+
     def test_attempt_cap_posts_a_pipeline_prompt_source_work_comment(self):
         """Ruling 2026-12-20: at the cap the ticket asks for work, never a terminal failed record."""
         import os

@@ -13,7 +13,7 @@ NEG = ("photo, 3d render, dramatic lighting, heavy shadow, depth of field, text,
        "blurry, noise, grain, speckle, saturated, comic outline, high contrast, "
        "wall, room, background scenery, floor, horizon")
 
-def graph(image_name, seed=7, steps=30, cfg=4.0, res=1024, prompt=None, res_h=None):
+def graph(image_name, seed=7, steps=30, cfg=4.0, res=1024, prompt=None, res_h=None, neg=None):
     enc = lambda prompt: {
         "clip": ["3", 0], "prompt": prompt, "edit_format": "ai-toolkit",
         "images.image_0": ["5", 0], "image_strength": 1.0, "vae": ["4", 0]}
@@ -24,7 +24,7 @@ def graph(image_name, seed=7, steps=30, cfg=4.0, res=1024, prompt=None, res_h=No
         "4": {"class_type": "VAELoader", "inputs": {"vae_name": VAE}},
         "5": {"class_type": "LoadImage", "inputs": {"image": image_name}},
         "6": {"class_type": "TextEncodeMOSSImageEdit", "inputs": enc(prompt or POS)},
-        "7": {"class_type": "TextEncodeMOSSImageEdit", "inputs": enc(NEG)},
+        "7": {"class_type": "TextEncodeMOSSImageEdit", "inputs": enc(neg if neg else NEG)},
         "8": {"class_type": "EmptyLatentImage", "inputs": {"width": res, "height": res_h or res, "batch_size": 1}},
         "9": {"class_type": "KSampler", "inputs": {"model": ["2", 0], "seed": seed, "steps": steps, "cfg": cfg,
               "sampler_name": "euler", "scheduler": "simple", "positive": ["6", 0], "negative": ["7", 0],

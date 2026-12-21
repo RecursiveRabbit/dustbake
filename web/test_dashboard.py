@@ -997,6 +997,83 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(record["seed"], 123456789)
         self.assertIs(record["seed_pinned"], True)
 
+    def test_moss_prompt_overrides_are_validated_persisted_and_child_env_scoped(self):
+        import dustbake_dashboard as dd
+        payload = base64.b64encode(b"glb").decode()
+        base = {"filename": "tiny.glb", "description": "a worn grey fabric office chair",
+                "views": 4, "atlas": 512, "data_b64": payload}
+        prefix = "Unlit textured game asset, flat black background.\n\n"
+        neg = ("photo, 3d render, dramatic lighting, text, watermark, blurry, noise, saturated, "
+               "high contrast, wall, room, background scenery, floor, horizon, purple, magenta, colour cast, bluish tint")
+        status, job = self.json_request("/api/jobs", "POST",
+                                        dict(base, moss_prefix=prefix, moss_neg=neg), origin=self.base)
+        self.assertEqual(status, 202)
+        self.assertEqual(job["moss_prefix"], prefix)
+        self.assertEqual(job["moss_neg_override"], neg)
+        self.wait(job["id"])
+        _, view = self.json_request(f"/api/jobs/{job['id']}")
+        self.assertEqual(view["moss_prefix"], prefix)
+        self.assertEqual(view["moss_neg_override"], neg)
+        status, plain = self.json_request("/api/jobs", "POST", base, origin=self.base)
+        self.assertEqual(status, 202)
+        self.wait(plain["id"])
+        for bad in ({"moss_prefix": 7}, {"moss_prefix": "x" * 501},
+                    {"moss_neg": ""}, {"moss_neg": "   "}, {"moss_neg": "x" * 1001},
+                    {"moss_neg": 5}):
+            status, error = self.json_request("/api/jobs", "POST", dict(base, **bad), origin=self.base)
+            self.assertEqual(status, 400, repr(bad))
+        # prefix may be explicitly empty (no system prefix) and is kept verbatim
+        status, empty_prefix = self.json_request("/api/jobs", "POST", dict(base, moss_prefix=""), origin=self.base)
+        self.assertEqual(status, 202)
+        self.assertEqual(empty_prefix["moss_prefix"], "")
+        self.wait(empty_prefix["id"])
+
+        saved_popen = dd.subprocess.Popen
+        saved_bin = dd.DUSTBAKE_BIN
+        saved_env = {k: os.environ.get(k) for k in ("MOSS_PREFIX", "MOSS_NEG")}
+        seen = []
+
+        class FakeProc:
+            pid = 0
+            stdout = iter(())
+
+            def wait(self, timeout=None):
+                return 2
+
+        def prepare(job_id, **fields):
+            job_dir = self.store.root / job_id
+            (job_dir / "source").mkdir(parents=True)
+            (job_dir / "out").mkdir()
+            (job_dir / "source" / "model.glb").write_bytes(b"glb")
+            doc = {"id": job_id, "filename": "model.glb", "description": "x",
+                   "views": 4, "atlas": 512, "status": "running",
+                   "created_at": "2026-12-15T00:00:00-05:00", **fields}
+            self.store._write(job_id, doc)
+            return doc
+
+        try:
+            os.environ["MOSS_PREFIX"] = "stray"
+            os.environ["MOSS_NEG"] = "stray-neg"
+            dd.subprocess.Popen = lambda command, **kwargs: (seen.append(dict(kwargs.get("env") or {})), FakeProc())[1]
+            dd.DUSTBAKE_BIN = "/bin/dustbake"
+            self.store._run_pipeline(prepare("aaaaaaaaaa01"))
+            self.store._run_pipeline(prepare("aaaaaaaaaa02", moss_prefix=prefix, moss_neg_override=neg))
+            self.store._run_pipeline(prepare("aaaaaaaaaa03", moss_prefix=""))
+        finally:
+            dd.subprocess.Popen = saved_popen
+            dd.DUSTBAKE_BIN = saved_bin
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(len(seen), 3)
+        self.assertNotIn("MOSS_PREFIX", seen[0]); self.assertNotIn("MOSS_NEG", seen[0])
+        self.assertEqual(seen[1].get("MOSS_PREFIX"), prefix)
+        self.assertEqual(seen[1].get("MOSS_NEG"), neg)
+        self.assertEqual(seen[2].get("MOSS_PREFIX"), "")
+        self.assertNotIn("MOSS_NEG", seen[2])
+
     def test_moss_prompt_sidecar_is_persisted_in_the_job_record(self):
         """#1233 addendum: verbatim MOSS prompt, NEG, source and generator pointers land in status."""
         import dustbake_dashboard as dd

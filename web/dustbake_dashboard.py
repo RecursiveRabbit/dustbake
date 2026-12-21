@@ -263,7 +263,8 @@ class JobStore:
 
     def create(self, filename: str, description: str, views: int, atlas: int, payload: bytes, extra: dict | None = None,
                requested_by: str | None = None, control: str | None = None,
-               seed_requested: int | None = None) -> dict:
+               seed_requested: int | None = None, moss_prefix: str | None = None,
+               moss_neg: str | None = None) -> dict:
         if not SAFE_INPUT_NAME.fullmatch(filename or ""):
             raise ValueError("Use a simple filename with letters, digits, dot, underscore or dash")
         suffix = Path(filename).suffix.lower()
@@ -287,6 +288,20 @@ class JobStore:
                 raise ValueError("seed_requested must be an integer")
             if not (0 <= seed_requested < 2 ** 31):
                 raise ValueError("seed_requested must be between 0 and 2147483647")
+        # per-job prompt overrides for A/B cells (#1233): defaults unchanged when omitted;
+        # always persisted verbatim and passed only in this job's child env.
+        if moss_prefix is not None:
+            if not isinstance(moss_prefix, str):
+                raise ValueError("moss_prefix must be a string")
+            if len(moss_prefix) > 500:
+                raise ValueError("moss_prefix is limited to 500 characters")
+        if moss_neg is not None:
+            if not isinstance(moss_neg, str):
+                raise ValueError("moss_neg must be a string")
+            if not moss_neg.strip():
+                raise ValueError("moss_neg must not be empty")
+            if len(moss_neg) > 1000:
+                raise ValueError("moss_neg is limited to 1000 characters")
         if views not in (4, 8, 16):
             raise ValueError("Views must be 4, 8 or 16")
         if atlas not in (512, 1024, 2048):
@@ -313,6 +328,8 @@ class JobStore:
             "description": description,
             "control": control or None,
             "seed_requested": seed_requested,
+            "moss_prefix": moss_prefix,
+            "moss_neg_override": moss_neg,
             "views": views,
             "atlas": atlas,
             "status": "queued",
@@ -1015,12 +1032,17 @@ class JobStore:
             ]
             if COMFY_HOST:
                 command += ["--comfy", COMFY_HOST]
-            # seed pin travels in THIS job's child env only; ordinary jobs get no MOSS_SEED
+            # seed pin / prompt overrides travel in THIS job's child env only; ordinary
+            # jobs inherit none of MOSS_SEED / MOSS_PREFIX / MOSS_NEG.
             env = dict(os.environ)
+            for key in ("MOSS_SEED", "MOSS_PREFIX", "MOSS_NEG"):
+                env.pop(key, None)
             if job.get("seed_requested") is not None:
                 env["MOSS_SEED"] = str(job["seed_requested"])
-            else:
-                env.pop("MOSS_SEED", None)
+            if job.get("moss_prefix") is not None:
+                env["MOSS_PREFIX"] = str(job["moss_prefix"])
+            if job.get("moss_neg_override") is not None:
+                env["MOSS_NEG"] = str(job["moss_neg_override"])
             process = subprocess.Popen(
                 command, cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, start_new_session=True, env=env,
@@ -1669,7 +1691,9 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 job = store.create(str(value.get("filename", "")), str(value.get("description", "")),
                                    int(value.get("views", 16)), int(value.get("atlas", 1024)), payload,
                                    requested_by=reader, control=str(value.get("control") or ""),
-                                   seed_requested=value.get("seed_requested"))
+                                   seed_requested=value.get("seed_requested"),
+                                   moss_prefix=value.get("moss_prefix"),
+                                   moss_neg=value.get("moss_neg"))
                 return self._json(job, HTTPStatus.ACCEPTED)
             except (ValueError, binascii.Error, json.JSONDecodeError) as exc:
                 return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)

@@ -95,6 +95,7 @@ def attempt(store, run_id, trigger="manual"):
             filename, status.get("description") or "", int(status.get("views") or 4),
             int(status.get("atlas") or 512), payload,
             control=status.get("control"), seed_requested=status.get("seed_requested"),
+            moss_prefix=status.get("moss_prefix"), moss_neg=status.get("moss_neg_override"),
             extra={"repair_of": run_id, "repair_class": cls, "repair_attempt": 1,
                    "repair_trigger": trigger},
         )

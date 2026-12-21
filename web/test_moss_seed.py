@@ -49,6 +49,16 @@ class MossSeedTest(unittest.TestCase):
             self.assertEqual(prompt3, m.POS)
             self.assertEqual(source3, "moss_depth.POS")
 
+    def test_graph_uses_optional_neg_override_and_defaults_unchanged(self):
+        m = load_moss_one()
+        g_default = m.graph("depth.png")
+        self.assertEqual(g_default["7"]["inputs"]["prompt"], m.NEG)
+        self.assertEqual(g_default["6"]["inputs"]["prompt"], m.POS)
+        g_neg = m.graph("depth.png", neg="photo, purple, colour cast")
+        self.assertEqual(g_neg["7"]["inputs"]["prompt"], "photo, purple, colour cast")
+        g_prompt = m.graph("depth.png", prompt="PREFIX + a chair")
+        self.assertEqual(g_prompt["6"]["inputs"]["prompt"], "PREFIX + a chair")
+
     def test_prompt_record_carries_verbatim_prompt_neg_seed_and_pointers(self):
         m = load_moss_one()
         with tempfile.TemporaryDirectory() as tmp:

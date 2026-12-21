@@ -156,9 +156,14 @@ def attempt(store, run_id, trigger="manual"):
     try:
         # same request run again: carry control, pinned seed_requested (if any), and the
         # prompt/NEG overrides; an unpinned request re-rolls its random seed (no `seed` copied).
+        try:
+            requester = store.requester_of(run_id, status)
+        except Exception:
+            requester = status.get("requested_by")
         job = store.create(
             filename, status.get("description") or "", int(status.get("views") or 4),
             int(status.get("atlas") or 512), payload,
+            requested_by=requester,
             control=status.get("control"), seed_requested=status.get("seed_requested"),
             moss_prefix=status.get("moss_prefix"), moss_neg=status.get("moss_neg_override"),
             extra={"repair_of": run_id, "repair_class": cls,

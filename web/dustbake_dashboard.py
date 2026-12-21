@@ -606,6 +606,15 @@ class JobStore:
         except (OSError, ValueError, json.JSONDecodeError):
             return []
 
+    def delegates_for(self, job_id: str) -> set:
+        """Delegates named on any attempt in this request's lineage."""
+        out = set()
+        for member in self._lineage(job_id).get("members") or []:
+            for entry in self.read_delegates(str(member.get("id") or "")):
+                if entry.get("delegate"):
+                    out.add(entry["delegate"])
+        return out
+
     def add_delegate(self, job_id: str, delegate: str, by: str) -> dict:
         self._read(job_id)
         who = (delegate or "").strip()[:80]
@@ -721,6 +730,15 @@ class JobStore:
         for entry in reversed(claims):
             if isinstance(entry, dict) and entry.get("reader"):
                 return str(entry["reader"])
+        # a successor run inherits the request's requester across the repair_of lineage
+        parent = job.get("repair_of")
+        if parent and parent != job_id and SAFE_JOB_ID.fullmatch(str(parent)):
+            try:
+                parent_job = self._read(str(parent))
+            except (OSError, ValueError, json.JSONDecodeError):
+                parent_job = None
+            if isinstance(parent_job, dict):
+                return self.requester_of(str(parent), parent_job)
         return None
 
     def add_claim(self, job_id: str, reader: str) -> dict:
@@ -795,14 +813,28 @@ class JobStore:
         attempts = lin.get("attempts", max(1, len(members)))
         cap = repairs.attempt_cap()
         requester = self.requester_of(job_id, job)
+        if not requester:
+            for member in members:
+                requester = self.requester_of(str(member.get("id") or ""), member)
+                if requester:
+                    break
 
         flags_job = (self.read_flag(job_id) or {}).get("flags") or []
         last_flag_job = flags_job[-1] if flags_job else None
         flags_latest = (self.read_flag(latest_id) or {}).get("flags") or []
         last_flag = flags_latest[-1] if flags_latest else None
-        accepts_latest = [a for a in ((self.read_acceptance(latest_id) or {}).get("acceptances") or [])
-                          if isinstance(a, dict) and a.get("reader")]
-        last_accept = accepts_latest[-1] if accepts_latest else None
+        accepts_all = []
+        for member in members:
+            mid = member.get("id")
+            if not mid:
+                continue
+            accepts_all += [a for a in ((self.read_acceptance(str(mid)) or {}).get("acceptances") or [])
+                            if isinstance(a, dict) and a.get("reader")]
+        latest_stamp = str(latest.get("finished_at") or latest.get("created_at") or "")
+        accepts_current = [a for a in accepts_all
+                           if not latest_stamp or str(a.get("at") or "") > latest_stamp]
+        last_accept = (max(accepts_current, key=lambda a: str(a.get("at") or ""))
+                       if accepts_current else None)
         reviews_latest = (self.read_review(latest_id) or {}).get("reviews") or []
         last_review = reviews_latest[-1] if reviews_latest else None
         sups = ((self.read_supersession(job_id) or {}).get("supersessions") or [])
@@ -925,7 +957,7 @@ class JobStore:
                 job["failure"] = None
         # the effective requester (requested_by or an authenticated claim) is visible on the row
         job.setdefault("requested_by", None)
-        job["requester"] = self.requester_of(job.get("id", ""), job)
+        job["requester"] = job["request"].get("requester") or self.requester_of(job.get("id", ""), job)
         # #1188/#1195: the persisted grade record shows on EVERY job row — the list too —
         # so a status reader can count graded vs ungraded without asking per job.  Read
         # from the file; no model call.
@@ -970,19 +1002,6 @@ class JobStore:
             except Exception:
                 continue
         return sorted(jobs, key=lambda job: job.get("created_at") or "", reverse=True)
-
-    def get(self, job_id: str) -> dict:
-        return self._decorate(self._read(job_id))
-
-    def list(self) -> list[dict]:
-        jobs = []
-        for path in self.root.glob("*/status.json"):
-            try:
-                with path.open(encoding="utf-8") as handle:
-                    jobs.append(self._decorate(json.load(handle)))
-            except (OSError, json.JSONDecodeError):
-                continue
-        return sorted(jobs, key=lambda job: job["created_at"], reverse=True)
 
     def get(self, job_id: str) -> dict:
         return self._decorate(self._read(job_id))
@@ -1682,7 +1701,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 return self._json({"error": "this job records no requester (requested_by is null); "
                                             "acceptance cannot be attributed - only the requester or a delegate may accept"},
                                   HTTPStatus.FORBIDDEN)
-            delegates = {d.get("delegate") for d in store.read_delegates(job_id)}
+            delegates = store.delegates_for(job_id)
             if reader != requester and reader not in delegates:
                 return self._json({"error": "reader %r is not the requester (%r) and is not a delegate for this job"
                                             % (reader, requester)}, HTTPStatus.FORBIDDEN)
@@ -1752,7 +1771,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 return self._json({"error": "this job records no requester (requested_by is null); "
                                             "supersession cannot be attributed - only the requester or a delegate may supersede"},
                                   HTTPStatus.FORBIDDEN)
-            delegates = {d.get("delegate") for d in store.read_delegates(job_id)}
+            delegates = store.delegates_for(job_id)
             if reader != requester and reader not in delegates:
                 return self._json({"error": "reader %r is not the requester (%r) and is not a delegate for this job"
                                             % (reader, requester)}, HTTPStatus.FORBIDDEN)

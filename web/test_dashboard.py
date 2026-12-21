@@ -949,6 +949,61 @@ class DashboardTest(unittest.TestCase):
             else:
                 os.environ["DUSTBAKE_RERUN_CAP"] = saved
 
+    def test_successor_inherits_requester_and_acceptance_of_updated_result_counts(self):
+        """PR #20 review fix: a successor keeps the requester/delegates; accepting the updated
+        result on the successor OR the original root completes the request (achieved)."""
+        # chain A: requester accepts the SUCCESSOR; non-requester refused
+        job = self._new_job_as("dova")
+        status, stored = self.json_request(f"/api/jobs/{job['id']}/review", "POST", {
+            "rating": "reject", "reason": "grey", "by": "evans"}, origin=self.base)
+        self.assertEqual(status, 201)
+        succ = stored["rerun"]["new_job"]
+        self.wait(succ)
+        _, sview = self.json_request(f"/api/jobs/{succ}")
+        self.assertEqual(sview.get("requested_by"), "dova")
+        self.assertEqual(sview.get("requester"), "dova")
+        self.assertEqual(sview["request"]["state"], "updated")
+        status, _ = self.json_request(f"/api/jobs/{succ}/accept", "POST", {"evidence": "x"},
+                                      headers=self.auth("studi"))
+        self.assertEqual(status, 403)
+        status, acc = self.json_request(f"/api/jobs/{succ}/accept", "POST",
+                                        {"evidence": "read the updated result"},
+                                        headers=self.auth("dova"))
+        self.assertEqual(status, 201)
+        self.assertEqual(acc["reader"], "dova")
+        for jid in (job["id"], succ):
+            _, view = self.json_request(f"/api/jobs/{jid}")
+            self.assertEqual(view["request"]["state"], "achieved")
+            self.assertFalse(view["request"]["open"])
+        # chain B: requester accepts the ORIGINAL root after the successor succeeded
+        job2 = self._new_job_as("dova")
+        status, stored2 = self.json_request(f"/api/jobs/{job2['id']}/review", "POST", {
+            "rating": "reject", "reason": "grey", "by": "evans"}, origin=self.base)
+        succ2 = stored2["rerun"]["new_job"]
+        self.wait(succ2)
+        status, _ = self.json_request(f"/api/jobs/{job2['id']}/accept", "POST",
+                                      {"evidence": "accepted updated result via root"},
+                                      headers=self.auth("dova"))
+        self.assertEqual(status, 201)
+        _, view2 = self.json_request(f"/api/jobs/{job2['id']}")
+        self.assertEqual(view2["request"]["state"], "achieved")
+        # chain C: a delegate named on the root may accept the successor
+        job3 = self._new_job_as("dova")
+        status, _ = self.json_request(f"/api/jobs/{job3['id']}/delegate", "POST",
+                                      {"delegate": "munu"}, headers=self.auth("dova"))
+        self.assertEqual(status, 201)
+        status, stored3 = self.json_request(f"/api/jobs/{job3['id']}/review", "POST", {
+            "rating": "reject", "reason": "grey", "by": "evans"}, origin=self.base)
+        succ3 = stored3["rerun"]["new_job"]
+        self.wait(succ3)
+        status, acc3 = self.json_request(f"/api/jobs/{succ3}/accept", "POST",
+                                         {"evidence": "delegate read updated result"},
+                                         headers=self.auth("munu"))
+        self.assertEqual(status, 201)
+        self.assertEqual(acc3["reader"], "munu")
+        _, view3 = self.json_request(f"/api/jobs/{job3['id']}")
+        self.assertEqual(view3["request"]["state"], "achieved")
+
     def test_unpinned_rerun_rerolls_seed_without_requesting_one(self):
         job = self.store.create("tiny.glb", "a worn grey fabric office chair", 4, 512, b"glb")
         self.wait(job["id"])

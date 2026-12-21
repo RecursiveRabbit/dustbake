@@ -475,7 +475,14 @@ class JobStore:
     def add_review(self, job_id: str, rating: str, reason: str = "", corrections: str = "",
                    by: str | None = None) -> dict:
         """Record one operator rating (accept|reject) + reason/corrections beside the job."""
-        self._read(job_id)   # ValueError on a bad id, OSError if there is no such job
+        job = self._read(job_id)   # ValueError on a bad id, OSError if there is no such job
+        job_status = job.get("status")
+        if job_status not in ("succeeded", "failed"):
+            # th-6jd: a review is a verdict on an output; a queued/running attempt has none yet.
+            # A reject stamped before the run finishes wrote a flag and filed a false
+            # failed-generation bead for a job that then succeeded.
+            raise ValueError("job is still %s; a review needs a finished run (succeeded or failed)"
+                             % job_status)
         rating = (rating or "").strip().lower()
         if rating not in ("accept", "reject"):
             raise ValueError("rating must be accept or reject")
@@ -530,8 +537,12 @@ class JobStore:
         return sorted(rows, key=lambda row: row.get("at") or "", reverse=True)
 
     def review_queue(self, first_ids: list[str] | None = None) -> list[dict]:
-        """Review order: shadow candidates first (as listed), then failed, then succeeded."""
-        jobs = self.list()
+        """Review order: shadow candidates first (as listed), then failed, then succeeded.
+
+        Only finished runs are reviewable: queued/running attempts have no output yet and
+        stay out of the queue (th-6jd).
+        """
+        jobs = [job for job in self.list() if job.get("status") in ("succeeded", "failed")]
         by_id = {job["id"]: job for job in jobs}
         ordered, seen = [], set()
         for job_id in (first_ids or []):
@@ -542,9 +553,7 @@ class JobStore:
             return (job.get("created_at") or "", job.get("id") or "")
         failed = sorted([j for j in rest if j.get("status") == "failed"], key=newest, reverse=True)
         succeeded = sorted([j for j in rest if j.get("status") == "succeeded"], key=newest, reverse=True)
-        other = sorted([j for j in rest if j.get("status") not in ("failed", "succeeded")],
-                       key=newest, reverse=True)
-        return ordered + failed + succeeded + other
+        return ordered + failed + succeeded
 
     # --- acceptance and the request state (lifecycle standard, #1174 / #1173) ---------------
     # `status` is the pipeline's own record and no user act rewrites it. The REQUEST state is

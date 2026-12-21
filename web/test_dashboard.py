@@ -849,6 +849,44 @@ class DashboardTest(unittest.TestCase):
         status, _ = self.json_request("/api/jobs/000000000000/review", "POST", {"rating": "reject"}, origin=self.base)
         self.assertEqual(status, 404)
 
+    def test_review_refuses_unfinished_runs_and_keeps_them_out_of_the_queue(self):
+        """th-6jd: a review is a verdict on output; queued/running attempts have none yet."""
+        def write(jid, state):
+            job_dir = self.store.root / jid
+            (job_dir / "out").mkdir(parents=True, exist_ok=True)
+            doc = {"id": jid, "filename": "m.glb",
+                   "description": "a worn grey fabric office chair", "views": 4, "atlas": 512,
+                   "status": state, "created_at": "2026-12-20T19:25:48-05:00",
+                   "started_at": None, "finished_at": None,
+                   "exit_code": None if state in ("queued", "running") else 1,
+                   "error": None, "files": []}
+            if state == "failed":
+                doc["error"] = "sculta: compile failed (exit 1)"
+            (job_dir / "status.json").write_text(json.dumps(doc))
+        write("aaaaaaaaaaaa", "queued")
+        write("bbbbbbbbbbbb", "running")
+        for jid, state in (("aaaaaaaaaaaa", "queued"), ("bbbbbbbbbbbb", "running")):
+            status, err = self.json_request(f"/api/jobs/{jid}/review", "POST", {
+                "rating": "reject", "reason": "No output", "by": "evans",
+            }, origin=self.base)
+            self.assertEqual(status, 400)
+            self.assertIn(state, err["error"])
+            self.assertFalse((self.store.root / jid / "review.json").exists())
+            self.assertFalse((self.store.root / jid / "flag.json").exists())
+        _, data = self.json_request("/api/reviews")
+        ids = [row["id"] for row in data["queue"]]
+        self.assertNotIn("aaaaaaaaaaaa", ids)
+        self.assertNotIn("bbbbbbbbbbbb", ids)
+        # a finished failed run is reviewable
+        write("cccccccccccc", "failed")
+        status, stored = self.json_request("/api/jobs/cccccccccccc/review", "POST", {
+            "rating": "reject", "reason": "Boring", "by": "evans",
+        }, origin=self.base)
+        self.assertEqual(status, 201)
+        self.assertEqual(stored["rating"], "reject")
+        _, data2 = self.json_request("/api/reviews")
+        self.assertIn("cccccccccccc", [row["id"] for row in data2["queue"]])
+
     def test_index_nav_links_to_the_review_page(self):
         status, body = self.request("/")
         self.assertEqual(status, 200)

@@ -10,8 +10,9 @@
 import { createViewer } from './mini-viewer.js';
 
 const params = new URLSearchParams(location.search);
-const SRC = params.get('src') || '';
 const JOB = params.get('id') || '';
+// Every caller links /viewer.html?id=<job>; without an explicit ?src=, load that job's baked GLB.
+const SRC = params.get('src') || (JOB ? `/api/jobs/${encodeURIComponent(JOB)}/files/model_textured.glb` : '');
 const SELFTEST = params.get('selftest') === '1';
 
 const canvas = document.getElementById('view');

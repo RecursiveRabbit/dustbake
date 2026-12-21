@@ -145,9 +145,19 @@ diag=math.sqrt(float(ext[0]*ext[0]+ext[1]*ext[1]+ext[2]*ext[2])) or size_safe
 cam_d.ortho_scale=diag*MARGIN
 cam_d.clip_start=clip_start; cam_d.clip_end=clip_end
 bpy.context.view_layer.update()
+# Rotate around the bbox centre, NOT each mesh's own origin: an asset whose origin is
+# far from its bbox (LastToll: 672 m hull, off-centre origin) swung off to the right.
+pivot=bpy.data.objects.new('spin_pivot', None)
+bpy.context.collection.objects.link(pivot)
+pivot.location=ctr
+bpy.context.view_layer.update()
+for o in ms:
+    o.parent=pivot
+    o.matrix_parent_inverse=pivot.matrix_world.inverted()
+bpy.context.view_layer.update()
 for i in range(48):
     ang=2*math.pi*i/48
-    for o in ms: o.rotation_euler[2]=ang
+    pivot.rotation_euler[2]=ang
     bpy.context.view_layer.update()
     sc.render.filepath=os.path.join(spin,'f%03d.png'%i)
     bpy.ops.render.render(write_still=True)

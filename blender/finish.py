@@ -20,7 +20,11 @@ bpy.ops.wm.read_factory_settings(use_empty=True)
 _mesh = os.path.join(WS,D,'model_uv.glb')
 if not os.path.exists(_mesh): _mesh = os.path.join(WS,D,'model.glb')
 print('FINISH_MESH', os.path.basename(_mesh))
-bpy.ops.import_scene.gltf(filepath=_mesh)
+# Flat face normals: the low-poly sources carry averaged/smooth vertex normals across sharp
+# edges; under the finish lights that interpolation produced a shading terminator / zigzag
+# shadow across the coplanar quad's triangle diagonal as the turntable rotated. Evans 2026-12-21:
+# flat shading "huge improvement". (Model texturing/bake is untouched; this is render normals.)
+bpy.ops.import_scene.gltf(filepath=_mesh, import_shading="FLAT")
 ms=[o for o in bpy.data.objects if o.type=='MESH']
 m=bpy.data.materials.new('baked'); m.use_nodes=True; nt=m.node_tree
 b=nt.nodes['Principled BSDF']; b.inputs['Roughness'].default_value=0.85; b.inputs['Metallic'].default_value=0.0

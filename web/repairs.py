@@ -166,6 +166,7 @@ def attempt(store, run_id, trigger="manual"):
             requested_by=requester,
             control=status.get("control"), seed_requested=status.get("seed_requested"),
             moss_prefix=status.get("moss_prefix"), moss_neg=status.get("moss_neg_override"),
+            moss_enrich=status.get("moss_enrich_override"),
             extra={"repair_of": run_id, "repair_class": cls,
                    "repair_attempt": len(group),
                    "repair_trigger": trigger},

@@ -1245,6 +1245,47 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(seen[2].get("MOSS_PREFIX"), "")
         self.assertNotIn("MOSS_NEG", seen[2])
 
+    def test_moss_enrich_mode_validated_persisted_and_child_env_scoped(self):
+        import dustbake_dashboard as dd
+        payload = base64.b64encode(b"glb").decode()
+        base = {"filename": "tiny.glb", "description": "a worn grey fabric office chair",
+                "views": 4, "atlas": 512, "data_b64": payload}
+        for bad in ("rich", 5, ["parts"]):
+            status, error = self.json_request("/api/jobs", "POST", dict(base, moss_enrich=bad), origin=self.base)
+            self.assertEqual(status, 400, repr(bad))
+        status, job = self.json_request("/api/jobs", "POST", dict(base, moss_enrich="parts"), origin=self.base)
+        self.assertEqual(status, 202)
+        self.assertEqual(job["moss_enrich_override"], "parts")
+        self.wait(job["id"])
+        _, view = self.json_request(f"/api/jobs/{job['id']}")
+        self.assertEqual(view["moss_enrich_override"], "parts")
+        saved_popen = dd.subprocess.Popen; saved_bin = dd.DUSTBAKE_BIN
+        saved_env = os.environ.get("MOSS_ENRICH")
+        seen = []
+        class FakeProc:
+            pid = 0; stdout = iter(())
+            def wait(self, timeout=None): return 2
+        def prepare(job_id, **fields):
+            job_dir = self.store.root / job_id
+            (job_dir / "source").mkdir(parents=True); (job_dir / "out").mkdir()
+            (job_dir / "source" / "model.glb").write_bytes(b"glb")
+            doc = {"id": job_id, "filename": "model.glb", "description": "x",
+                   "views": 4, "atlas": 512, "status": "running",
+                   "created_at": "2026-12-15T00:00:00-05:00", **fields}
+            self.store._write(job_id, doc); return doc
+        try:
+            os.environ["MOSS_ENRICH"] = "stray"
+            dd.subprocess.Popen = lambda command, **kwargs: (seen.append(dict(kwargs.get("env") or {})), FakeProc())[1]
+            dd.DUSTBAKE_BIN = "/bin/dustbake"
+            self.store._run_pipeline(prepare("bbbbbbbbbb01"))
+            self.store._run_pipeline(prepare("bbbbbbbbbb02", moss_enrich_override="clause"))
+        finally:
+            dd.subprocess.Popen = saved_popen; dd.DUSTBAKE_BIN = saved_bin
+            if saved_env is None: os.environ.pop("MOSS_ENRICH", None)
+            else: os.environ["MOSS_ENRICH"] = saved_env
+        self.assertNotIn("MOSS_ENRICH", seen[0])
+        self.assertEqual(seen[1].get("MOSS_ENRICH"), "clause")
+
     def test_moss_prompt_sidecar_is_persisted_in_the_job_record(self):
         """#1233 addendum: verbatim MOSS prompt, NEG, source and generator pointers land in status."""
         import dustbake_dashboard as dd

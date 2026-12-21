@@ -96,6 +96,69 @@ class MossSeedTest(unittest.TestCase):
         self.assertEqual(prompt, m.DEFAULT_PREFIX + "a worn office chair")
         self.assertEqual(source, "moss_one.py")
 
+    def test_enrich_clause_appends_to_named_material_and_records_source(self):
+        m = load_moss_one()
+        text, source = m.moss_prompt_text("a worn grey fabric office chair", {}, mode="clause")
+        self.assertTrue(text.startswith(m.DEFAULT_PREFIX + "a worn grey fabric office chair"))
+        self.assertIn(m.ENRICH_CLAUSE, text)
+        self.assertEqual(source, "moss_one.py:enrich")
+        # idempotent: the marker is not appended twice
+        again, _ = m.moss_prompt_text(text.split(m.DEFAULT_PREFIX, 1)[1], {}, mode="clause")
+        self.assertEqual(again.count(m.ENRICH_MARKER), 1)
+
+    def test_enrich_parts_adds_missing_frame_base_but_not_duplicate_fabric(self):
+        m = load_moss_one()
+        text, source = m.moss_prompt_text("a worn grey fabric office chair", {}, mode="parts")
+        self.assertIn("worn wood frame", text)
+        self.assertIn("scuffed metal base", text)
+        self.assertNotIn("padded fabric upholstery", text)  # fabric already named
+        self.assertIn(m.ENRICH_CLAUSE, text)
+        self.assertIn("parts", source); self.assertIn("enrich", source)
+        # a bare chair still gets the full object material clause plus the clause
+        bare, source2 = m.moss_prompt_text("a chair", {}, mode="parts")
+        self.assertIn("worn wood frame, padded fabric upholstery, scuffed metal base", bare)
+        self.assertIn("materials", source2)
+        # user colour/material words stay leading and are not contradicted by a colour
+        cube, _ = m.moss_prompt_text("a white ceramic cube", {}, mode="parts")
+        self.assertTrue(cube.startswith(m.DEFAULT_PREFIX + "a white ceramic cube"))
+        self.assertNotIn("white", m.ENRICH_CLAUSE.lower())
+        # default mode (off) leaves a material-named description untouched
+        off, src_off = m.moss_prompt_text("a worn grey fabric office chair", {})
+        self.assertEqual(off, m.DEFAULT_PREFIX + "a worn grey fabric office chair")
+        self.assertEqual(src_off, "moss_one.py")
+
+    def test_parts_never_contradict_named_material_or_colour(self):
+        m = load_moss_one()
+        # fabric chair keeps wood+metal defaults and never duplicates fabric
+        self.assertEqual(m.missing_material_parts("a worn grey fabric office chair"),
+                         "worn wood frame, scuffed metal base")
+        # a stone chair gets NO wood/fabric/metal parts
+        self.assertIsNone(m.missing_material_parts("a worn stone office chair"))
+        stone, _ = m.moss_prompt_text("a worn stone office chair", {}, mode="parts")
+        for frag in ("worn wood frame", "padded fabric upholstery", "scuffed metal base"):
+            self.assertNotIn(frag, stone)
+        self.assertIn(m.ENRICH_CLAUSE, stone)
+        # leather armchair with brass studs + oak legs: all categories already named
+        self.assertIsNone(m.missing_material_parts("a red leather armchair with brass studs, dark oak legs"))
+        arm, _ = m.moss_prompt_text("a red leather armchair with brass studs, dark oak legs", {}, mode="parts")
+        for frag in ("worn wood frame", "padded fabric upholstery", "scuffed metal base"):
+            self.assertNotIn(frag, arm)
+        # brass knob does not gain a duplicate generic metal/plastic housing clause
+        self.assertIsNone(m.missing_material_parts("a machined brass control knob"))
+        # bare chair keeps the full default
+        self.assertEqual(m.missing_material_parts("a chair"),
+                         "worn wood frame, padded fabric upholstery, scuffed metal base")
+
+    def test_neutral_pos_mode_for_no_description(self):
+        m = load_moss_one()
+        old, src_old = m.moss_prompt_text("-", {})
+        self.assertEqual(old, m.POS); self.assertEqual(src_old, "moss_depth.POS")
+        new, src_new = m.moss_prompt_text("-", {}, mode="neutral_pos")
+        self.assertEqual(new, m.NEUTRAL_POS); self.assertEqual(src_new, "moss_one.py:neutral_pos")
+        # neutral base is not hull/grey/flat-specific
+        for bad in ("hull", "hull plating", "no colour cast", "low contrast"):
+            self.assertNotIn(bad, m.NEUTRAL_POS.lower())
+
     def test_prompt_record_carries_verbatim_prompt_neg_seed_and_pointers(self):
         m = load_moss_one()
         with tempfile.TemporaryDirectory() as tmp:

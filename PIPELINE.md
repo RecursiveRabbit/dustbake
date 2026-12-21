@@ -321,3 +321,22 @@ controls and the layered plan runner live in `generators/`; the model install is
 `dustbake bake-groups` votes across every view in every pass, so a 1 MP hero, a
 0.5 MP three-quarter pass and a 0.25 MP fill pass can share one atlas. The legacy
 single-sheet `bake` path is unchanged and byte-identical on the container regression.
+
+## Coverage-driven extra views (`run`, th-e48 Chair Line)
+
+`run` no longer treats the requested golden rig as final. After loading the prepared mesh it
+measures per-texel visibility at a 192 px probe (same facing/depth rules as `bake`) and groups
+texels by coplanar face. A face is a **coverage gap** when it is at least 90 % visible, yet at
+least 2 % of it has no camera within 60° of its normal (cos ≥ 0.5). That is the seam pattern:
+one camera covers most of the face, an armrest/lip cuts it off from the rest, and the remainder
+is visible only from a grazing camera. `coherent` bake then commits the face to the first
+camera and drops the cut-off part to the grazing one — a diagonal line across the face.
+
+For each gap the selector adds a face-on camera (searched around the mean normal of the grazing
+texels) if it recovers ≥ 25 % of the remainder, repeating until no fixable gap remains or the
+2048×2048 sheet budget (16 tiles of 512 px) is reached. The 4-column grid is kept full by
+padding to the next multiple of 4 with the candidates that recover the most remaining
+non-good texels. With no gap the requested camera list is unchanged. `cams.json` carries the
+chosen cameras and `run.json` records `views` (effective), `views_requested` and `views_added`.
+Selection lives in `src/viewcov.rs`; `views`/`bake`/`check` are untouched (QR regression uses
+them directly).

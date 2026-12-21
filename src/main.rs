@@ -5,6 +5,7 @@ mod http;
 mod export;
 mod geom;
 mod views;
+mod viewcov;
 mod normals;
 mod plan;
 mod label;
@@ -208,6 +209,15 @@ fn parse_cams(v: &serde_json::Value) -> Vec<views::Camera> {
             },
         }
     }).collect()
+}
+
+fn write_cams_json(path: &Path, cs: &[views::Camera]) -> Result<()> {
+    let rows: Vec<String> = cs.iter().map(|c| format!(
+        "{{\"pos\":[{:.6},{:.6},{:.6}],\"right\":[{:.6},{:.6},{:.6}],\"up\":[{:.6},{:.6},{:.6}],\"fwd\":[{:.6},{:.6},{:.6}],\"scale\":{:.6},\"aspect\":{:.4}}}",
+        c.pos[0],c.pos[1],c.pos[2], c.right[0],c.right[1],c.right[2],
+        c.up[0],c.up[1],c.up[2], c.fwd[0],c.fwd[1],c.fwd[2], c.scale, c.aspect)).collect();
+    std::fs::write(path, format!("[{}]", rows.join(",")))?;
+    Ok(())
 }
 
 fn save_gray(path: &PathBuf, px: &[u8], w: usize, h: usize) -> Result<()> {
@@ -953,11 +963,29 @@ fn main() -> Result<()> {
 
             let depth = out.join("depth.png");
             let cams = out.join("cams.json");
+            // Coverage check (th-e48 Chair Line): if the requested golden rig leaves
+            // a mostly visible face with a grazing-only remainder, add a face-on
+            // camera for it and keep the 4-column sheet grid full within the
+            // 2048x2048 (16-view) budget. With no gap the requested list stands.
+            let pad = std::env::var("DUSTBAKE_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1.2f32);
+            let meshes = geom::load(&model)?;
+            let (mn, mx) = geom::robust_bounds(&meshes);
+            let bbox = fit::Bbox { min: mn, max: mx };
+            let init_cams: Vec<views::Camera> = angle_list(n, "golden", 35.0).iter()
+                .map(|(az, el)| fit::fit_camera(&meshes, *az, *el, &bbox, pad, 1.0).0)
+                .collect();
+            let (chosen, added) = viewcov::augment(&meshes, &bbox, atlas.min(512), init_cams, pad, viewcov::BUDGET_VIEWS);
+            let n_views = chosen.len();
+            write_cams_json(&cams, &chosen)?;
+            if !added.is_empty() {
+                println!("run: coverage added {} view(s), {} views total: {:?}", added.len(), n_views,
+                         added.iter().map(|a| (a.group, a.az.round(), a.el.round(), a.covered, a.poor, a.fill)).collect::<Vec<_>>());
+            }
             let st = std::process::Command::new(&exe)
                 .args(["views"]).arg(&model).arg(&depth)
-                .args(["--views", &n.to_string(), "--tile", &RUN_TILE.to_string(),
-                       "--cols", &RUN_COLS.to_string(), "--layout", "golden", "--labels"])
-                .env("DUSTBAKE_CAMS", &cams)
+                .args(["--views", &n_views.to_string(), "--tile", &RUN_TILE.to_string(),
+                       "--cols", &RUN_COLS.to_string(), "--layout"]).arg(&cams)
+                .args(["--labels"])
                 .env("DUSTBAKE_EVIDENCE_DIR", out.join("depth_views"))
                 .env("DUSTBAKE_PAD", std::env::var("DUSTBAKE_PAD").unwrap_or_else(|_| "1.2".into()))
                 .status()?;
@@ -966,7 +994,7 @@ fn main() -> Result<()> {
             let moss = out.join("moss.png");
             let res = match &graph {
                 Some(g) => std::fs::read_to_string(g)?.trim().to_string(),
-                None => sheet_resolution(n, RUN_COLS, RUN_TILE),
+                None => sheet_resolution(n_views, RUN_COLS, RUN_TILE),
             };
             let desc_arg = if desc.trim().is_empty() || desc.trim() == "-" { "-".to_string() } else { desc.clone() };
             // A job is not over when the server answers; it is over when there is a
@@ -989,7 +1017,7 @@ fn main() -> Result<()> {
             let atlasp = out.join("atlas.png");
             let st = std::process::Command::new(&exe)
                 .args(["bake"]).arg(&model).arg(&moss).arg(&atlasp)
-                .args(["--views", &n.to_string(), "--layout", "golden",
+                .args(["--views", &n_views.to_string(), "--layout", "golden",
                        "--cols", &RUN_COLS.to_string(), "--atlas", &atlas.to_string(),
                        "--vote", "coherent"])
                 .env("DUSTBAKE_MANIFEST", &cams).status()?;
@@ -1039,8 +1067,16 @@ fn main() -> Result<()> {
             let mut report = serde_json::json!({
                 "model": model.display().to_string(), "depth": depth.display().to_string(),
                 "cameras": cams.display().to_string(), "moss": moss.display().to_string(),
-                "atlas": atlasp.display().to_string(), "prompt": desc, "views": n,
+                "atlas": atlasp.display().to_string(), "prompt": desc,
+                "views": n_views, "views_requested": n,
             });
+            if !added.is_empty() {
+                let arr: Vec<serde_json::Value> = added.iter().map(|a| serde_json::json!({
+                    "group": a.group, "az": a.az, "el": a.el,
+                    "covered": a.covered, "poor": a.poor, "fill": a.fill,
+                })).collect();
+                report["views_added"] = serde_json::Value::Array(arr);
+            }
             if let Some(f) = fit_block { report["fit"] = f; }
             if let Some(f) = evidence_block { report["evidence"] = f; }
             if let Some(f) = finish_block { report["finish"] = f; }

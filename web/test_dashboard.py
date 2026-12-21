@@ -903,6 +903,33 @@ class DashboardTest(unittest.TestCase):
         status, _ = self.json_request("/api/jobs/000000000000/review", "POST", {"rating": "reject"}, origin=self.base)
         self.assertEqual(status, 404)
 
+    def test_review_reject_reruns_on_the_current_prompt_not_a_legacy_enrich_mode(self):
+        """th-e2l: a review reject runs the CURRENT prompt; a legacy A/B enrich override
+        (neutral_pos) must not be carried and pin the old prompt (6b720319d8ab ->
+        cd59645e0550 re-ran neutral_pos verbatim under the settled template default)."""
+        job = self.store.create("tiny.glb", "a worn grey fabric office chair", 4, 512, b"glb",
+                                control="prompt-enrich v7 tiny.glb seed 1471341507",
+                                seed_requested=1471341507, moss_enrich="neutral_pos")
+        self.wait(job["id"])
+        jid = job["id"]
+        self.assertEqual(self.store._read(jid).get("moss_enrich_override"), "neutral_pos")
+        status, stored = self.json_request(f"/api/jobs/{jid}/review", "POST", {
+            "rating": "reject", "reason": "Moss Output Irregular",
+            "corrections": "This uses the old Moss prompt ... run it again with the new prompt.",
+            "by": "evans",
+        }, origin=self.base)
+        self.assertEqual(status, 201)
+        rerun = stored.get("rerun") or {}
+        self.assertTrue(rerun.get("attempted"), rerun)
+        succ = rerun["new_job"]
+        self.wait(succ)
+        srec = self.store._read(succ)
+        self.assertEqual(srec.get("repair_of"), jid)
+        self.assertEqual(srec.get("repair_trigger"), "review-reject")
+        self.assertIsNone(srec.get("moss_enrich_override"))
+        self.assertEqual(srec.get("description"), "a worn grey fabric office chair")
+        self.assertEqual(srec.get("seed_requested"), 1471341507)
+
     def test_review_refuses_unfinished_runs_and_keeps_them_out_of_the_queue(self):
         """th-6jd: a review is a verdict on output; queued/running attempts have none yet."""
         def write(jid, state):

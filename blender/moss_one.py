@@ -63,6 +63,27 @@ FALLBACK_MATERIAL_DEFAULT = (
     "with natural colours and light wear"
 )
 
+# 2026-12-20 Bomu/Evans: the base MOSS prompt should add material/structure/wear
+# richness even when the user names little.  Deterministic, neutral: no colour, no
+# object nouns, no hull words; appended after the description so any material or
+# colour the requester named stays leading and is not contradicted.
+ENRICH_CLAUSE = (
+    "made of clearly separate parts with distinct materials fitting the object — such as "
+    "bare metal, wood, rubber, plastic, ceramic or padded fabric surfaces as appropriate — "
+    "with visible wear along edges and seams, scratches, grime in the crevices, stitching "
+    "on sewn surfaces where present, surface grain, subtle shading, hand-painted "
+    "game-texture finish"
+)
+ENRICH_MARKER = "hand-painted game-texture finish"
+# Clause 3: neutral, object-agnostic fallback for a description-less generation
+# (replaces the hull-plating-specific POS for this mode; A/B before any default switch).
+NEUTRAL_POS = (
+    "hand-painted game texture of an object with clearly separate parts and distinct materials, "
+    "natural colour variation, visible wear along edges and seams, subtle shading and surface grain, "
+    "flat even lighting, plain neutral background"
+)
+MOSS_ENRICH_MODES = ("off", "clause", "parts", "neutral_pos")
+
 
 def expand_object_description(description, environ=None):
     """Add a concrete material default when the description names no material.
@@ -88,23 +109,79 @@ def expand_object_description(description, environ=None):
     return f"{base}, {clause}", clause
 
 
-def moss_prompt_text(description, environ=None):
+def _object_clause_for(text):
+    for pattern, hinted in OBJECT_MATERIAL_DEFAULTS:
+        if pattern.search(text):
+            return hinted
+    return None
+
+
+def _material_words(text):
+    return {m.group(0).lower() for m in _MATERIAL_CUE.finditer(text or "")}
+
+
+def missing_material_parts(text):
+    """For a known object noun, the clause parts whose materials the description lacks.
+
+    "a worn grey fabric office chair" names fabric but not the frame/base, so this
+    returns "worn wood frame, scuffed metal base" (the legs stop being grey)."""
+    hinted = _object_clause_for(text)
+    if not hinted:
+        return None
+    present = _material_words(text)
+    missing = []
+    for part in [p.strip() for p in hinted.split(",") if p.strip()]:
+        words = _material_words(part)
+        if words and any(w in present for w in words):
+            continue
+        missing.append(part)
+    return ", ".join(missing) if missing else None
+
+
+def moss_prompt_text(description, environ=None, mode=None):
     """The verbatim prompt actually sent to MOSS, plus its source.
 
     A description gets the system prefix (unless it already starts with it); no
-    description falls back to moss_depth.POS, exactly as graph() resolves prompt or POS.
+    description falls back to moss_depth.POS (or NEUTRAL_POS in mode neutral_pos).
     A bare object description receives a concrete material default (source
     "moss_one.py:materials").
+    mode (env MOSS_ENRICH, default off = current live behaviour):
+      off         current behaviour only
+      clause      + ENRICH_CLAUSE appended to every description (v5)
+      parts       + clause 1 and the object's missing-part material defaults (v6)
+      neutral_pos no-description fallback uses NEUTRAL_POS instead of hull POS (v7)
     """
     env = os.environ if environ is None else environ
+    mode = (mode if mode is not None else env.get("MOSS_ENRICH", "off")).strip().lower()
+    if mode not in MOSS_ENRICH_MODES:
+        mode = "off"
     text = (description or "").strip()
     if text in ("", "-"):
+        if mode == "neutral_pos":
+            return NEUTRAL_POS, "moss_one.py:neutral_pos"
         return POS, "moss_depth.POS"
     prefix = env.get("MOSS_PREFIX", DEFAULT_PREFIX)
     if text.startswith("Preview of unlit textured game asset"):
         return text, "moss_one.py"
-    expanded, added = expand_object_description(text, env)
-    return prefix + expanded, ("moss_one.py:materials" if added else "moss_one.py")
+    if mode not in ("clause", "parts"):
+        expanded, added = expand_object_description(text, env)
+        return prefix + expanded, ("moss_one.py:materials" if added else "moss_one.py")
+    # clause/parts modes keep the current bare-object material expansion as their base
+    base_env = dict(env)
+    base_env["MOSS_MATERIAL_DEFAULTS"] = "1"
+    expanded, added = expand_object_description(text, base_env)
+    tags = ["materials"] if added else []
+    base = expanded
+    if mode == "parts":
+        missing = missing_material_parts(base)
+        if missing:
+            base = base.rstrip(" .!;,") + ", " + missing
+            tags.append("parts")
+    if ENRICH_MARKER not in base:
+        base = base.rstrip(" .!;,") + ", " + ENRICH_CLAUSE
+        tags.append("enrich")
+    source = "moss_one.py" + ((":" + "+".join(tags)) if tags else "")
+    return prefix + base, source
 
 def generator_pointers():
     return {"workflow": "blender/tools/moss_depth.py", "unet": UNET, "lora": LORA,
@@ -142,10 +219,11 @@ def write_seed_record(out, seed, seed_pinned):
 def main():
     src, out, prompt, res = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
     if prompt.strip() in ("", "-"): prompt = None
-    prompt_sent, prompt_source = moss_prompt_text(prompt)
+    enrich_mode = os.environ.get("MOSS_ENRICH", "off")
+    prompt_sent, prompt_source = moss_prompt_text(prompt, mode=enrich_mode)
     neg_env = os.environ.get("MOSS_NEG")
     neg_sent = neg_env if neg_env else NEG
-    if prompt:
+    if prompt or prompt_source == "moss_one.py:neutral_pos":
         prompt = prompt_sent  # let the graph use its own default; a long prompt steers the palette
     w, h = [int(v) for v in res.lower().split('x')]
     # ComfyUI can reset the connection while restarting after an OOM or while another

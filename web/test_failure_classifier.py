@@ -232,6 +232,7 @@ class AutoRepairTest(unittest.TestCase):
                     "seed_requested": 424242,
                     "moss_prefix": "Unlit textured game asset, flat black background.\n\n",
                     "moss_neg_override": "photo, purple, colour cast",
+                    "moss_enrich_override": "parts",
                     "repair_of": None, "repair_class": None, "repair_attempt": None,
                     "repair_trigger": None,
                 }))
@@ -242,6 +243,7 @@ class AutoRepairTest(unittest.TestCase):
                 self.assertEqual(new[0].get("seed_requested"), 424242)
                 self.assertEqual(new[0].get("moss_prefix"), "Unlit textured game asset, flat black background.\n\n")
                 self.assertEqual(new[0].get("moss_neg_override"), "photo, purple, colour cast")
+                self.assertEqual(new[0].get("moss_enrich_override"), "parts")
         finally:
             if saved is not None:
                 os.environ["DUSTBAKE_AUTO_REPAIR"] = saved

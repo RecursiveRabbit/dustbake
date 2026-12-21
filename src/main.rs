@@ -135,6 +135,8 @@ enum Cmd {
         #[arg(long, default_value_t = 1024)] atlas: usize,
         #[arg(long)] graph: Option<PathBuf>,
         #[arg(long, default_value = "http://127.0.0.1:8188")] comfy: String,
+        /// Pin an important camera angle as AZ/EL (repeatable); the solver fills the rest.
+        #[arg(long = "view")] views_forced: Vec<String>,
     },
 }
 
@@ -1005,7 +1007,7 @@ fn main() -> Result<()> {
             }
             if fails > 0 { std::process::exit(2); }
         }
-        Cmd::Run { sculta, desc, out, views: n, atlas, graph, comfy } => {
+        Cmd::Run { sculta, desc, out, views: n, atlas, graph, comfy, views_forced } => {
             std::fs::create_dir_all(&out)?;
             let exe = std::env::current_exe()?;
             let glb = out.join("model.glb");
@@ -1041,7 +1043,19 @@ fn main() -> Result<()> {
             let meshes = geom::load(&model)?;
             let (mn, mx) = geom::robust_bounds(&meshes);
             let bbox = fit::Bbox { min: mn, max: mx };
-            let opt = viewcov::optimize(&meshes, &bbox, atlas, pad);
+            let forced: Vec<(f32, f32)> = views_forced.iter().map(|v| {
+                let mut it = v.split('/');
+                let az = it.next().and_then(|x| x.trim().parse::<f32>().ok());
+                let el = it.next().and_then(|x| x.trim().parse::<f32>().ok());
+                match (az, el) {
+                    (Some(a), Some(e)) => Ok((a, e)),
+                    _ => Err(anyhow::anyhow!("--view expects AZ/EL (e.g. 0/0), got {:?}", v)),
+                }
+            }).collect::<Result<Vec<_>>>()?;
+            if !forced.is_empty() {
+                println!("run: forced views {:?}", forced);
+            }
+            let opt = viewcov::optimize(&meshes, &bbox, atlas, pad, &forced);
             let plan = &opt.plan;
             let chosen: Vec<views::Camera> = plan.views.iter().map(|v| v.cam).collect();
             let rects: Vec<bake::Rect> = plan.views.iter().map(|v| v.rect).collect();
@@ -1051,8 +1065,10 @@ fn main() -> Result<()> {
                      plan.template, plan.sheet_w, plan.sheet_h, plan.sheet_px, n_views, plan.objective,
                      opt.baseline.seen, opt.baseline.good, plan.stats.seen, plan.stats.good, plan.stats.owner_fallback);
             for (i, v) in plan.views.iter().enumerate() {
-                println!("run: view{} AZ {:.0} EL {:+.0} rect [{},{},{},{}]{}", i, v.az, v.el,
-                         v.rect.x, v.rect.y, v.rect.w, v.rect.h, if v.golden { " (golden)" } else { "" });
+                println!("run: view{} AZ {:.0} EL {:+.0} rect [{},{},{},{}]{}{}", i, v.az, v.el,
+                         v.rect.x, v.rect.y, v.rect.w, v.rect.h,
+                         if v.golden { " (golden)" } else { "" },
+                         if v.forced { " (forced)" } else { "" });
             }
             let st = std::process::Command::new(&exe)
                 .args(["views"]).arg(&model).arg(&depth)
@@ -1154,7 +1170,7 @@ fn main() -> Result<()> {
                 "certainty_p50": st.certainty_p50, "certainty_p95": st.certainty_p95,
             });
             let plan_views: Vec<serde_json::Value> = plan.views.iter().map(|v| serde_json::json!({
-                "az": v.az, "el": v.el, "golden": v.golden,
+                "az": v.az, "el": v.el, "golden": v.golden, "forced": v.forced,
                 "rect": [v.rect.x, v.rect.y, v.rect.w, v.rect.h],
             })).collect();
             let tried: Vec<serde_json::Value> = opt.tried.iter().map(|t| serde_json::json!({

@@ -76,6 +76,7 @@ pub struct PlanView {
     pub el: f32,
     pub dir_id: usize,
     pub golden: bool,
+    pub forced: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -374,18 +375,19 @@ struct DirInfo {
     scale: f32,
 }
 
-fn add_dir(list: &mut Vec<(f32, f32, bool)>, az: f32, el: f32, golden: bool) {
+fn add_dir(list: &mut Vec<(f32, f32, bool)>, az: f32, el: f32, golden: bool) -> usize {
     let a = az.rem_euclid(360.0);
     let e = el.clamp(-89.0, 89.0);
     let (ar, er) = (a.to_radians(), e.to_radians());
     let d = [er.cos() * ar.cos(), er.sin(), er.cos() * ar.sin()];
-    for (pa, pe, _) in list.iter() {
+    for (i, (pa, pe, _)) in list.iter().enumerate() {
         let (pr, er2) = (pa.to_radians(), pe.to_radians());
         let pd = [er2.cos() * pr.cos(), er2.sin(), er2.cos() * pr.sin()];
         let dot = d[0] * pd[0] + d[1] * pd[1] + d[2] * pd[2];
-        if dot > 0.9997 { return; }
+        if dot > 0.9997 { return i; }
     }
     list.push((a, e, golden));
+    list.len() - 1
 }
 
 fn candidate_directions(samples: &[Sample], ngroups: usize) -> Vec<(f32, f32, bool)> {
@@ -676,11 +678,12 @@ fn greedy_fill(cache: &Cache, tmpl: &Template, seed: &HashMap<usize, (usize, usi
     plan.into_iter().map(|x| x.unwrap_or((0, cache.class_of(512)))).collect()
 }
 
-fn local_search(cache: &Cache, plan: &mut Vec<(usize, usize)>) -> f64 {
+fn local_search(cache: &Cache, plan: &mut Vec<(usize, usize)>, locked: &HashSet<usize>) -> f64 {
     let mut cur_f = objective_arrays(cache, plan).3;
     for _round in 0..2 {
         let mut improved = false;
         for s in 0..plan.len() {
+            if locked.contains(&s) { continue; }
             let mut without: Vec<(usize, usize)> = plan.clone();
             without.remove(s);
             let (bq, ba, bh, _) = objective_arrays(cache, &without);
@@ -875,7 +878,8 @@ fn group_h_for_cam(meshes: &[Mesh], cam: &Camera, samples: &[Sample], indices: &
     sum / group_w
 }
 
-pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32) -> Optimization {
+pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
+                forced: &[(f32, f32)]) -> Optimization {
     let analysis_atlas = atlas.min(512);
     let (all_samples, ngroups) = samples(meshes, analysis_atlas);
     // Optimization cache uses every second sample (~100k) for speed; final
@@ -893,6 +897,28 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32) -> Opti
 
     // Phase 1: base candidate directions (golden4 + axes + fib64 + every group normal).
     let mut dirs = candidate_directions(&opt_samples, ngroups);
+    // Caller-forced camera angles: exact directions, locked into the plan.
+    let mut forced_ids: Vec<usize> = Vec::new();
+    for &(az, el) in forced {
+        let a = az.rem_euclid(360.0);
+        let e = el.clamp(-89.0, 89.0);
+        // replace a near-duplicate base direction with the exact requested angle
+        let mut found = None;
+        {
+            let (ar, er) = (a.to_radians(), e.to_radians());
+            let d = [er.cos() * ar.cos(), er.sin(), er.cos() * ar.sin()];
+            for (i, (pa, pe, _)) in dirs.iter().enumerate() {
+                let (pr, er2) = (pa.to_radians(), pe.to_radians());
+                let pd = [er2.cos() * pr.cos(), er2.sin(), er2.cos() * pr.sin()];
+                if d[0] * pd[0] + d[1] * pd[1] + d[2] * pd[2] > 0.9997 { found = Some(i); break; }
+            }
+        }
+        let id = match found {
+            Some(i) => { dirs[i].0 = a; dirs[i].1 = e; i }
+            None => add_dir(&mut dirs, a, e, false),
+        };
+        if !forced_ids.contains(&id) { forced_ids.push(id); }
+    }
     let cache0 = build_cache(meshes, bbox, margin, &opt_samples, ngroups, &class_sizes, &dirs);
     // Phase 2: for every poorly-covered-but-visible group, search small angular
     // offsets around its normal and add the best face-on/offset view.
@@ -975,15 +1001,38 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32) -> Opti
     let mut best_feasible: Option<Plan> = None;
     let mut best_fallback: Option<Plan> = None;
     for tmpl in &cat {
+        if tmpl.slots.len() < forced_ids.len() {
+            tried.push(TemplateReport {
+                name: tmpl.name, sheet_w: tmpl.w, sheet_h: tmpl.h, px: tmpl.px,
+                views: tmpl.slots.len(), objective: f64::NEG_INFINITY, feasible: false,
+                reason: format!("too few slots ({}) for {} forced view(s)", tmpl.slots.len(), forced_ids.len()),
+                stats: PlanStats::default(),
+            });
+            continue;
+        }
         let mut plans: Vec<Vec<(usize, usize)>> = Vec::new();
-        plans.push(greedy_fill(&cache, tmpl, &HashMap::new()));
-        let g512: Vec<usize> = (0..tmpl.slots.len()).filter(|&i| tmpl.slots[i].rect.w == 512).collect();
-        if g512.len() >= 4 && golden.len() == 4 {
+        let mut locked_slots: HashSet<usize> = HashSet::new();
+        if !forced_ids.is_empty() {
+            // Put forced camera(s) on the largest tiles (hero first), lock them.
+            let mut slots_by_size: Vec<usize> = (0..tmpl.slots.len()).collect();
+            slots_by_size.sort_by(|&a, &b| tmpl.slots[b].rect.w.cmp(&tmpl.slots[a].rect.w).then(a.cmp(&b)));
             let mut seed: HashMap<usize, (usize, usize)> = HashMap::new();
-            for (k, &slot) in g512.iter().take(4).enumerate() {
-                seed.insert(slot, (golden[k], cache.class_of(512)));
+            for (k, &di) in forced_ids.iter().enumerate() {
+                let slot = slots_by_size[k];
+                seed.insert(slot, (di, cache.class_of(tmpl.slots[slot].rect.w)));
+                locked_slots.insert(slot);
             }
             plans.push(greedy_fill(&cache, tmpl, &seed));
+        } else {
+            plans.push(greedy_fill(&cache, tmpl, &HashMap::new()));
+            let g512: Vec<usize> = (0..tmpl.slots.len()).filter(|&i| tmpl.slots[i].rect.w == 512).collect();
+            if g512.len() >= 4 && golden.len() == 4 {
+                let mut seed: HashMap<usize, (usize, usize)> = HashMap::new();
+                for (k, &slot) in g512.iter().take(4).enumerate() {
+                    seed.insert(slot, (golden[k], cache.class_of(512)));
+                }
+                plans.push(greedy_fill(&cache, tmpl, &seed));
+            }
         }
         let mut best_t: Option<(f64, Vec<(usize, usize)>)> = None;
         for mut p in plans {
@@ -991,14 +1040,16 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32) -> Opti
             if best_t.as_ref().map_or(true, |(bf, _)| f > *bf + 1e-12) { best_t = Some((f, p)); }
         }
         let (_, mut pl) = best_t.unwrap();
-        let f = local_search(&cache, &mut pl);
+        let f = local_search(&cache, &mut pl, &locked_slots);
+        let forced_set: HashSet<usize> = forced_ids.iter().copied().collect();
         let mut views_pl: Vec<PlanView> = Vec::new();
         let mut cams_t: Vec<(Camera, usize)> = Vec::new();
         for (slot_i, &(di, cls)) in pl.iter().enumerate() {
             let rect = tmpl.slots[slot_i].rect;
             let cam = cache.dirs[di].cam;
             views_pl.push(PlanView { cam, rect, az: cache.dirs[di].az, el: cache.dirs[di].el,
-                                     dir_id: di, golden: cache.dirs[di].golden });
+                                     dir_id: di, golden: cache.dirs[di].golden,
+                                     forced: forced_set.contains(&di) });
             cams_t.push((cam, cache.class_sizes[cls]));
         }
         let masks_full: Vec<Vec<u8>> = cams_t.iter()
@@ -1069,7 +1120,7 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32) -> Opti
         let tmpl = &catalog()[0];
         let views_pl: Vec<PlanView> = golden.iter().take(tmpl.slots.len()).zip(tmpl.slots.iter()).map(|(&d, s)| PlanView {
             cam: cache.dirs[d].cam, rect: s.rect, az: cache.dirs[d].az, el: cache.dirs[d].el,
-            dir_id: d, golden: true,
+            dir_id: d, golden: true, forced: false,
         }).collect();
         Plan { template: tmpl.name, sheet_w: tmpl.w, sheet_h: tmpl.h, sheet_px: tmpl.px,
                views: views_pl, objective: 0.0, stats: baseline.clone() }
@@ -1131,11 +1182,24 @@ mod tests {
     }
 
     #[test]
+    fn forced_view_is_locked_into_the_chair_plan() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("chair_geo_uv.glb");
+        let meshes = crate::geom::load(&path).expect("load chair_geo_uv.glb");
+        let bbox = fit::robust_bbox(&meshes);
+        let opt = optimize(&meshes, &bbox, 512, 1.2, &[(180.0, 0.0)]);
+        let plan = &opt.plan;
+        let v = plan.views.iter().find(|v| v.forced).expect("forced view missing");
+        assert_eq!((v.az.round() as i32, v.el.round() as i32), (180, 0));
+        assert!(opt.tried.iter().any(|t| t.feasible));
+        assert_eq!((plan.sheet_w, plan.sheet_h), (2048, 2048));
+    }
+
+    #[test]
     fn chair_plan_fixes_backrest_without_losing_baseline_coverage() {
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("chair_geo_uv.glb");
         let meshes = crate::geom::load(&path).expect("load chair_geo_uv.glb");
         let bbox = fit::robust_bbox(&meshes);
-        let opt = optimize(&meshes, &bbox, 512, 1.2);
+        let opt = optimize(&meshes, &bbox, 512, 1.2, &[]);
         let plan = &opt.plan;
         assert_eq!((plan.sheet_w, plan.sheet_h, plan.sheet_px), (2048, 2048, BUDGET_PX),
                    "full 2048x2048 budget must be used");

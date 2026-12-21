@@ -719,7 +719,7 @@ fn full_cos(meshes: &[Mesh], cam: &Camera, tile: usize, samples: &[Sample]) -> V
     let mut out = vec![0u8; samples.len()];
     for (si, s) in samples.iter().enumerate() {
         let cos = -(s.n[0] * cam.fwd[0] + s.n[1] * cam.fwd[1] + s.n[2] * cam.fwd[2]);
-        if cos <= 0.0 { continue; }
+        if cos <= 1e-3 { continue; }
         let (x, y, z) = cam.project(s.p);
         let (u, v) = cam.uv(x, y);
         if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { continue; }

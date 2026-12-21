@@ -196,6 +196,17 @@ pub struct Bake {
     pub depth_tol: f32,
 }
 
+/// Minimum positive facing cosine for a camera to vote on a texel. Exactly
+/// edge-on faces (cos == 0) project to a line; accepting them let AZ90 EL+7 own
+/// the armrest inner faces in the 16-view chair bake (th-e48: camera 10 at
+/// cos 0 projected the whole +x face onto one pixel column and won the
+/// coherent group on the 0.05 weight floor).
+pub const MIN_FACE_COS: f32 = 1e-3;
+
+fn faces_camera(n: [f32; 3], fwd: [f32; 3]) -> bool {
+    -(n[0] * fwd[0] + n[1] * fwd[1] + n[2] * fwd[2]) > MIN_FACE_COS
+}
+
 fn median(mut v: Vec<[f32; 3]>) -> Option<[f32; 3]> {
     if v.is_empty() { return None; }
     let n = v.len();
@@ -275,7 +286,7 @@ impl Bake {
                     let rect = sh.rects.get(vr.panel).copied().unwrap_or(Rect { x: 0, y: 0, w: sh.w, h: sh.h });
                     let cell_w = rect.w;
                     let cell_h = rect.h;
-                    if !noback && t.n[0] * cam.fwd[0] + t.n[1] * cam.fwd[1] + t.n[2] * cam.fwd[2] > 0.0 { continue; }
+                    if !noback && !faces_camera(t.n, cam.fwd) { continue; }
                     let (x, y, z) = cam.project(t.p);
                     let (ud, vd) = cam.uv(x, y);
                     let mut u = ud; let mut v = vd;
@@ -346,7 +357,7 @@ impl Bake {
                 if let Some(g) = &gate {
                     if g[i][t.y as usize * a + t.x as usize] == 0 { r_unc += 1; continue; }
                 }
-                if !noback && t.n[0] * cam.fwd[0] + t.n[1] * cam.fwd[1] + t.n[2] * cam.fwd[2] > 0.0 {
+                if !noback && !faces_camera(t.n, cam.fwd) {
                     r_back += 1; continue;
                 }
                 let (x, y, z) = cam.project(t.p);
@@ -749,6 +760,16 @@ mod tests {
         assert!(inside(1150, 700), "right-bottom object must be foreground");
         assert!(!inside(1150, 100), "right-top background must stay background");
         assert!(!inside(1013, 50), "no leak across the hero rect edge");
+    }
+
+    #[test]
+    fn edge_on_faces_are_not_accepted_by_a_camera() {
+        // armrest inner face normal +x; camera 10 (AZ 90 EL +7) is edge-on (cos 0)
+        let n = [1.0f32, 0.0, 0.0];
+        assert!(!faces_camera(n, [-0.0, -0.124034, -0.992278]), "exact zero must be rejected");
+        assert!(faces_camera(n, [-0.087156, -0.996195, 0.0]), "grazing top-down cos .087 still valid");
+        assert!(faces_camera(n, [-1.0, 0.0, 0.0]));
+        assert!(!faces_camera(n, [1.0, 0.0, 0.0]), "back-facing");
     }
 
     #[test]

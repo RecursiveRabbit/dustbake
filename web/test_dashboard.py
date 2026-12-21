@@ -1020,7 +1020,7 @@ class DashboardTest(unittest.TestCase):
         self.assertIn(b'./review.html', body)
         self.assertIn(b'review', body.lower())
 
-    def test_review_page_is_served_and_queue_puts_shadow_candidates_first(self):
+    def test_review_page_is_served_and_queue_is_newest_first(self):
         for path in ("/review", "/review.html"):
             status, body = self.request(path)
             self.assertEqual(status, 200, path)
@@ -1046,11 +1046,12 @@ class DashboardTest(unittest.TestCase):
         _, data = self.json_request("/api/reviews")
         self.assertEqual(data["shadow_first"][0], shadow_id)
         ids = [row["id"] for row in data["queue"]]
-        self.assertEqual(ids[0], shadow_id)
-        self.assertLess(ids.index("dddd11112222"), ids.index("eeee11112222"))
-        self.assertIn("files", data["queue"][0])
-        self.assertEqual(data["queue"][0]["moss_prompt"], "PREFIX + x")
-        self.assertEqual(data["queue"][0]["moss_neg"], "neg")
+        # newest first: 12:00 succeeded, 11:00 failed, 10:00 shadow candidate
+        self.assertEqual(ids[:3], ["eeee11112222", "dddd11112222", shadow_id])
+        row = next(r for r in data["queue"] if r["id"] == shadow_id)
+        self.assertIn("files", row)
+        self.assertEqual(row["moss_prompt"], "PREFIX + x")
+        self.assertEqual(row["moss_neg"], "neg")
 
     def test_seed_requested_is_validated_and_persisted(self):
         payload = base64.b64encode(b"glb").decode()

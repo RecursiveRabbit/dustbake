@@ -166,6 +166,13 @@ class DashboardTest(unittest.TestCase):
         self.assertIn(b"controls.minDistance = Math.max(radius", body)
         self.assertIn(b"camera.position.distanceTo(controls.target)", body)
 
+    def test_review_viewer_and_spin_links_open_in_a_new_tab(self):
+        """#1233: opening the viewer or spin gif must not lose the review page position."""
+        status, body = self.request("/review.html")
+        self.assertEqual(status, 200)
+        self.assertIn(b"viewer.target = '_blank'", body)
+        self.assertIn(b"spin.target = '_blank'", body)
+
     def test_static_route_refuses_traversal_and_unknown_types(self):
         for path in (
             "/static/../dustbake_dashboard.py",

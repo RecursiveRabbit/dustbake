@@ -474,7 +474,7 @@ impl Cache {
 }
 
 fn build_cache(meshes: &[Mesh], bbox: &Bbox, margin: f32, samples: &[Sample], ngroups: usize,
-               class_sizes: &[usize], dirs_raw: &[(f32, f32, bool)]) -> Cache {
+               class_sizes: &[usize], dirs_raw: &[(f32, f32, bool)], res_scale: f32) -> Cache {
     let mut dirs = Vec::with_capacity(dirs_raw.len());
     for &(az, el, golden) in dirs_raw {
         let cam = fit::fit_camera(meshes, az, el, bbox, margin, 1.0).0;
@@ -533,7 +533,9 @@ fn build_cache(meshes: &[Mesh], bbox: &Bbox, margin: f32, samples: &[Sample], ng
             for (si, s) in samples.iter().enumerate() {
                 let c = base[di][si] as f32 / 255.0;
                 if c <= 0.0 { continue; }
-                let dens = (s.weight * c * k).min(1.0);
+                // s.weight is world area per ANALYSIS-texel; scale by (analysis_atlas/atlas)^2 so
+                // the density term measures real output pixels per atlas texel (Claude review 2026-12-21).
+                let dens = (s.weight * res_scale * c * k).min(1.0);
                 let val = c * dens;
                 let q8 = (val * 255.0).round().clamp(0.0, 255.0) as u8;
                 if q8 > 0 { qv.push((si as u32, q8)); }
@@ -778,7 +780,17 @@ fn protected_groups(samples: &[Sample], ngroups: usize, baseline: &[(Vec<u8>, bo
     (prot, masks)
 }
 
-fn stats_from_masks(mas: &[Vec<u8>], samples: &[Sample], ngroups: usize) -> PlanStats {
+/// Clamped projected pixel density per sample for one view (same formula as the q term):
+/// min(1, world_area_per_texel * cos * (tile / scale)^2), scaled to the real atlas.
+fn dens_for(samples: &[Sample], cam: &Camera, tile: usize, res_scale: f32) -> Vec<f32> {
+    let k = (tile as f32 / cam.scale).powi(2);
+    samples.iter().map(|s| {
+        let cos = -(s.n[0] * cam.fwd[0] + s.n[1] * cam.fwd[1] + s.n[2] * cam.fwd[2]);
+        (s.weight * res_scale * cos.max(0.05) * k).min(1.0)
+    }).collect()
+}
+
+fn stats_from_masks(mas: &[Vec<u8>], dens: &[Vec<f32>], samples: &[Sample], ngroups: usize) -> PlanStats {
     let n = samples.len();
     let th = (GOOD_COS * 255.0).round() as u8;
     let mut seen = vec![false; n];
@@ -815,7 +827,7 @@ fn stats_from_masks(mas: &[Vec<u8>], samples: &[Sample], ngroups: usize) -> Plan
             for i in 0..n {
                 if samples[i].group != g { continue; }
                 let face = (m[i] as f32 / 255.0).max(0.05) as f64;
-                if m[i] > 0 { cnt += 1; score += face; }
+                if m[i] > 0 { cnt += 1; score += face * if ci < dens.len() { dens[ci][i] as f64 } else { 1.0 }; }
             }
             let w = score * (cnt as f64 / size[g] as f64);
             if w > best + 1e-12 { best = w; winner[g] = ci; }
@@ -881,6 +893,7 @@ fn group_h_for_cam(meshes: &[Mesh], cam: &Camera, samples: &[Sample], indices: &
 pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
                 forced: &[(f32, f32)]) -> Optimization {
     let analysis_atlas = atlas.min(512);
+    let res_scale = (analysis_atlas as f32 / atlas.max(1) as f32).powi(2);
     let (all_samples, ngroups) = samples(meshes, analysis_atlas);
     // Optimization cache uses every second sample (~100k) for speed; final
     // verification and reporting always use the full sample table.
@@ -919,7 +932,7 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
         };
         if !forced_ids.contains(&id) { forced_ids.push(id); }
     }
-    let cache0 = build_cache(meshes, bbox, margin, &opt_samples, ngroups, &class_sizes, &dirs);
+    let cache0 = build_cache(meshes, bbox, margin, &opt_samples, ngroups, &class_sizes, &dirs, res_scale);
     // Phase 2: for every poorly-covered-but-visible group, search small angular
     // offsets around its normal and add the best face-on/offset view.
     let mut gidx: Vec<Vec<usize>> = vec![Vec::new(); ngroups];
@@ -951,7 +964,7 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
             }
         }
     }
-    let mut cache = build_cache(meshes, bbox, margin, &opt_samples, ngroups, &class_sizes, &dirs);
+    let mut cache = build_cache(meshes, bbox, margin, &opt_samples, ngroups, &class_sizes, &dirs, res_scale);
     cache.sample_scale = all_samples.len() as f64 / opt_samples.len().max(1) as f64;
     let golden = golden4_ids(&cache);
 
@@ -960,7 +973,8 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
     let base_cams: Vec<(Camera, usize)> = golden.iter()
         .map(|&d| (cache.dirs[d].cam, 512usize)).collect();
     let base_masks: Vec<Vec<u8>> = base_cams.iter().map(|(c, t)| full_cos(meshes, c, *t, &all_samples)).collect();
-    let mut baseline = stats_from_masks(&base_masks, &all_samples, ngroups);
+    let base_dens: Vec<Vec<f32>> = base_cams.iter().map(|(c, t)| dens_for(&all_samples, c, *t, res_scale)).collect();
+    let mut baseline = stats_from_masks(&base_masks, &base_dens, &all_samples, ngroups);
     let base_full: Vec<(Vec<u8>, bool)> = base_masks.iter().map(|m| (m.clone(), false)).collect();
     let (protected, _bm) = protected_groups(&all_samples, ngroups, &base_full);
     let _ = base_cls;
@@ -1054,7 +1068,8 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
         }
         let masks_full: Vec<Vec<u8>> = cams_t.iter()
             .map(|(c, t)| full_cos(meshes, c, *t, &all_samples)).collect();
-        let mut stats = stats_from_masks(&masks_full, &all_samples, ngroups);
+        let dens_full: Vec<Vec<f32>> = cams_t.iter().map(|(c, t)| dens_for(&all_samples, c, *t, res_scale)).collect();
+        let mut stats = stats_from_masks(&masks_full, &dens_full, &all_samples, ngroups);
         let (gt, gok, g_reasons) = check_targets(&masks_full);
         stats.group_targets = gt;
         stats.group_targets_ok = gok;
@@ -1069,7 +1084,7 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
                 for i in 0..full_n {
                     if all_samples[i].group != g { continue; }
                     if m[i] >= th { gc += 1; }
-                    if m[i] > 0 { cnt += 1; score += (m[i] as f32 / 255.0).max(0.05) as f64; }
+                    if m[i] > 0 { cnt += 1; score += ((m[i] as f32 / 255.0).max(0.05) * dens_full[ci][i]) as f64; }
                 }
                 if gc > single { single = gc; }
                 let w = score * (cnt as f64 / full_size[g].max(1) as f64);

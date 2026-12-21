@@ -123,6 +123,19 @@ pub fn fit_camera(meshes: &[Mesh], az: f32, el: f32, bbox: &Bbox, margin: f32, a
     let dy = (y1 - y0).max(1e-6);
     let width_m = dx.max(dy * aspect) * margin;
     let height_m = width_m / aspect;
+    // Centre on the PROJECTED outline midpoint, not the 3-D bbox centre: a diagonal
+    // view of an asymmetric object (the LastToll ship) puts the projected bounds
+    // off-centre, so centring on the 3-D centre leaves views up to 53 px off and can
+    // cut off the extreme geometry (Claude review, 2026-12-21). right/up depend only
+    // on the view direction, so shifting the camera centre by (right*cx + up*cy)
+    // moves the projected outline midpoint onto the frame centre.
+    let cx = 0.5 * (x0 + x1);
+    let cy = 0.5 * (y0 + y1);
+    let center = [
+        center[0] + base.right[0] * cx + base.up[0] * cy,
+        center[1] + base.right[1] * cx + base.up[1] * cy,
+        center[2] + base.right[2] * cx + base.up[2] * cy,
+    ];
     let cam = views::camera_aspect(az, el, center, dist, width_m, aspect);
     let fill = (dx * dy / (width_m * height_m)).clamp(0.0, 1.0);
     let fit = Fit {
@@ -245,6 +258,31 @@ mod tests {
         let cb = Bbox { min: [-0.5, -0.5, -0.5], max: [0.5, 0.5, 0.5] };
         assert_eq!(aspect_policy(side.fwd, &cb), 1.0);
         let _ = cube;
+    }
+
+    #[test]
+    fn fit_centres_the_projected_outline_not_the_3d_bbox() {
+        // A long thin object seen diagonally: the projected outline's midpoint must sit
+        // at the frame centre (Claude review 2026-12-21: views sat up to 53 px off).
+        let m = vec![box_mesh(11.8, [0.0; 3])];
+        let b = robust_bbox(&m);
+        for (az, el) in [(45.0f32, 25.0f32), (30.0, -20.0), (75.0, 40.0)] {
+            let (cam, _) = fit_camera(&m, az, el, &b, 1.15, 1.0);
+            let mut x0 = f32::INFINITY; let mut x1 = f32::NEG_INFINITY;
+            let mut y0 = f32::INFINITY; let mut y1 = f32::NEG_INFINITY;
+            for mesh in &m {
+                for p in &mesh.positions {
+                    let (x, y, _) = cam.project(*p);
+                    x0 = x0.min(x); x1 = x1.max(x); y0 = y0.min(y); y1 = y1.max(y);
+                }
+            }
+            assert!(((x0 + x1) * 0.5).abs() < 1e-3, "x midpoint {} az {az} el {el}", (x0 + x1) * 0.5);
+            assert!(((y0 + y1) * 0.5).abs() < 1e-3, "y midpoint {} az {az} el {el}", (y0 + y1) * 0.5);
+            // and the outline must fit inside the frame
+            let half_w = cam.scale * 0.5;
+            let half_h = cam.scale / cam.aspect * 0.5;
+            assert!(x1 - x0 <= 2.0 * half_w + 1e-4 && y1 - y0 <= 2.0 * half_h + 1e-4);
+        }
     }
 
     #[test]

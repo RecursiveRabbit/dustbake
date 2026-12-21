@@ -11,6 +11,8 @@ pub struct Texel {
     pub n: [f32; 3],
     /// coplanar face group (triangulated polygons of one flat face share a group)
     pub group: u32,
+    /// world surface area per atlas texel (m^2) for the density term in coherent scoring
+    pub weight: f32,
 }
 
 /// Group triangles into coplanar patches by shared edge + identical normal.
@@ -107,7 +109,10 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
                                     [p2[0]-p0[0], p2[1]-p0[1], p2[2]-p0[2]]);
                     let cr = [e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0]];
                     let ln = (cr[0]*cr[0]+cr[1]*cr[1]+cr[2]*cr[2]).sqrt().max(1e-12);
+                    let texel_area = (0.5 * den.abs() * a * a).max(1.0);
+                    let weight = (0.5 * ln) / texel_area;
                     out.push(Texel {
+                        weight,
                         x: x as u32,
                         y: y as u32,
                         n: [cr[0]/ln, cr[1]/ln, cr[2]/ln],
@@ -233,6 +238,7 @@ impl Bake {
         let (mut n_att, mut n_acc) = (0usize, 0usize);
         let mut r_vis = 0usize;
         let mut r_unc = 0usize;
+        let mut r_zero = 0usize;
         let dump = std::env::var("DUSTBAKE_SAMPLES").ok();
         let mut recs: Vec<String> = Vec::new();
         let stride: usize = std::env::var("DUSTBAKE_SAMPLE_STRIDE").ok().and_then(|v| v.parse().ok()).unwrap_or(997);
@@ -317,7 +323,12 @@ impl Bake {
                     if cw_ <= 0.0 { continue; }
                     let face = -(t.n[0] * cam.fwd[0] + t.n[1] * cam.fwd[1] + t.n[2] * cam.fwd[2]);
                     let g = t.group as usize;
-                    score[g][i] += cw_ * face.max(0.05);
+                    // Resolution matters: a 1024 hero tile at cos 0.90 should beat a 512 tile at
+                    // 0.95 (Claude review 2026-12-21). Density = projected pixels per atlas texel.
+                    let fmax = face.max(0.05);
+                    let k = (cell_w as f32 / cam.scale).powi(2);
+                    let dens = (t.weight * fmax * k).min(1.0);
+                    score[g][i] += cw_ * fmax * dens;
                     seen[g][i] += 1;
                 }
             }
@@ -418,7 +429,7 @@ impl Bake {
                     if kd < sh.key_tol { r_key += 1; continue; }
                 }
                 let cw_ = cweights.get(i).copied().unwrap_or(1.0);
-                if cw_ <= 0.0 { continue; }
+                if cw_ <= 0.0 { r_zero += 1; continue; }
                 // pixels this polygon occupies in this view scale with |cos| under
                 // orthographic projection: that is the vote's information content
                 let face = -(t.n[0]*cam.fwd[0] + t.n[1]*cam.fwd[1] + t.n[2]*cam.fwd[2]);
@@ -532,7 +543,7 @@ impl Bake {
             for r in &recs { out.push_str(r); out.push_str(",accept\n"); }
             let _ = std::fs::write(path, out);
         }
-        let sum = r_proj + r_mask + r_back + r_depth + r_key + r_auto;
+        let sum = r_proj + r_mask + r_back + r_depth + r_key + r_auto + r_vis + r_unc + r_zero;
         eprintln!("attempts {} = accept {} + proj {} + mask {} + back {} + depth {} + key {} + automask {} + shadow {} + ungated {}  conserved {}",
                   n_att, n_acc, r_proj, r_mask, r_back, r_depth, r_key, r_auto, r_vis, r_unc, n_att == n_acc + sum);
         BakeReport { atlas, direct, counts, filled, fallback }

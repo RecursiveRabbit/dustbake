@@ -1,4 +1,5 @@
 import base64
+import gzip
 import json
 import os
 import tempfile
@@ -1471,6 +1472,123 @@ class DashboardTest(unittest.TestCase):
         record = self.store._read(job_id)
         self.assertNotIn("seed", record)
         self.assertNotIn("seed_pinned", record)
+
+
+    # --- polling performance (#perf 2026-12-22) ----------------------------------------------
+
+    def _new_mock_job(self, description="x"):
+        payload = base64.b64encode(b"glb").decode()
+        st, job = self.json_request("/api/jobs", "POST", {
+            "filename": "tiny.glb", "description": description, "views": 4, "atlas": 512,
+            "data_b64": payload}, origin=self.base)
+        self.assertEqual(st, 202)
+        self.wait(job["id"])
+        return job["id"]
+
+    def test_polling_reuses_one_snapshot_and_mutations_invalidate_it(self):
+        """Repeated /api/reviews polls must not re-decorate every job (single-flight snapshot);
+        a store write and a direct status-file change must still show immediately."""
+        ids = [self._new_mock_job("job %d" % i) for i in range(3)]
+        calls = {"n": 0}
+        original = self.store._decorate
+
+        def counted(doc, rows=None, **kwargs):
+            calls["n"] += 1
+            return original(doc, rows=rows, **kwargs)
+
+        self.store._decorate = counted
+        try:
+            for _ in range(5):
+                status, data = self.json_request("/api/reviews")
+                self.assertEqual(status, 200)
+            self.assertEqual(calls["n"], 3, "five polls should build the snapshot once")
+            # a review write invalidates the snapshot
+            status, _ = self.json_request(
+                f"/api/jobs/{ids[0]}/review", "POST",
+                {"rating": "accept", "reason": "Great", "by": "evans"}, origin=self.base)
+            self.assertEqual(status, 201)
+            status, data = self.json_request("/api/reviews")
+            self.assertEqual(status, 200)
+            self.assertTrue(any(r["job"] == ids[0] for r in data["reviews"]))
+            self.assertGreater(calls["n"], 3)
+            # a status.json written outside the store (signature change) is seen at once too
+            jid = "dddd11112222"
+            job_dir = self.store.root / jid
+            (job_dir / "out").mkdir(parents=True)
+            (job_dir / "status.json").write_text(json.dumps({
+                "id": jid, "filename": "m.glb", "description": "direct", "views": 4,
+                "atlas": 512, "status": "succeeded", "created_at": "2026-12-22T10:00:00-05:00",
+                "started_at": None, "finished_at": None, "exit_code": 0, "error": None,
+                "files": []}))
+            status, data = self.json_request("/api/reviews")
+            self.assertEqual(status, 200)
+            self.assertIn(jid, [row["id"] for row in data["queue"]])
+        finally:
+            self.store._decorate = original
+
+    def test_large_json_is_gzipped_only_when_the_client_accepts_it(self):
+        self._new_mock_job("gzip body")
+        request = urllib.request.Request(self.base + "/api/reviews")
+        request.add_header("Accept-Encoding", "gzip")
+        with urllib.request.urlopen(request, timeout=5) as response:
+            self.assertEqual(response.headers.get("Content-Encoding"), "gzip")
+            data = json.loads(gzip.decompress(response.read()))
+        self.assertIn("queue", data)
+        status, body = self.request("/api/reviews")
+        self.assertEqual(status, 200)
+        self.assertIsNone(urllib.request.urlopen(self.base + "/api/reviews", timeout=5).headers.get("Content-Encoding"))
+
+    def test_index_polling_never_stacks_and_skips_hidden_tabs(self):
+        status, body = self.request("/index.html")
+        self.assertEqual(status, 200)
+        self.assertIn(b"if (refreshActive) { refreshQueued = true; return; }", body)
+        self.assertIn(b"document.hidden", body)
+        self.assertNotIn(b"setInterval(refresh, 4000)", body)
+
+    def test_concurrent_preflight_checks_share_one_probe(self):
+        import dustbake_dashboard as dd
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        hits = {"n": 0}
+
+        class Stub(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                hits["n"] += 1
+                time.sleep(0.05)
+                raw = json.dumps({"TextEncodeMOSSImageEdit": {}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        saved_host = dd.COMFY_HOST
+        saved = dict(dd._preflight)
+        try:
+            dd.COMFY_HOST = "http://127.0.0.1:%d" % srv.server_port
+            dd._preflight.update(at=0.0, ok=False, detail="stale")
+            results = []
+
+            def probe():
+                results.append(dd.moss_preflight())
+
+            workers = [threading.Thread(target=probe) for _ in range(6)]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join()
+            self.assertEqual(len(results), 6)
+            self.assertTrue(all(ok for ok, _ in results), results)
+            self.assertEqual(hits["n"], 1, "concurrent status polls must share one /object_info probe")
+        finally:
+            dd.COMFY_HOST = saved_host
+            dd._preflight.update(saved)
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

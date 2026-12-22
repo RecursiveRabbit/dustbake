@@ -15,12 +15,18 @@
 #
 #   deploy/build-candidate.sh <commit>
 set -eu
-COMMIT=${1:?usage: build-candidate.sh <commit>}
+ARG=${1:?usage: build-candidate.sh <commit>}
 RUN=${RUN:-/home/sexton/dustbake-api/run}
 Q=/home/sexton/qr-regression
 LH=/home/sexton/.local/share/containers/storage/volumes/lark-home/_data
-WORK=/mnt/storage/lark-bulk/cand-build-$(echo "$COMMIT" | cut -c1-12)
 BUILD_IMAGE=${BUILD_IMAGE:-docker.io/library/node:20-bookworm}
+
+# Normalize the argument to the full 40-char commit before anything reads it:
+# candidate_binary_for() compares candidate.json's `commit` against the full sha, so
+# staging a short hash produces a candidate the gate cannot match (dova 2026-12-22).
+git -C "$RUN" cat-file -e "${ARG}^{commit}" 2>/dev/null || git -C "$RUN" fetch -q origin "$ARG"
+COMMIT=$(git -C "$RUN" rev-parse --verify "${ARG}^{commit}")
+WORK=/mnt/storage/lark-bulk/cand-build-$(echo "$COMMIT" | cut -c1-12)
 
 if [ -f "$Q/candidate/candidate.json" ]; then
   HAVE=$(python3 -c 'import json;print(json.load(open("'"$Q"'/candidate/candidate.json")).get("commit",""))')
@@ -30,7 +36,6 @@ if [ -f "$Q/candidate/candidate.json" ]; then
   fi
 fi
 
-git -C "$RUN" cat-file -e "$COMMIT^{commit}" 2>/dev/null || git -C "$RUN" fetch -q origin "$COMMIT"
 rm -rf "$WORK"
 mkdir -p "$WORK"
 git -C "$RUN" archive "$COMMIT" | tar -x -C "$WORK"

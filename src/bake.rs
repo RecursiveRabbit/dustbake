@@ -358,6 +358,11 @@ impl Bake {
             let mut weights: Vec<f32> = Vec::with_capacity(self.views.len());
             for (i, vr) in self.views.iter().enumerate() {
                 if let Some(k) = only { if i != k { continue; } }
+                // Coherent mode commits a face group to ONE camera. Texels that the
+                // committed camera cannot see (occlusion, sheet mask) are left to
+                // same-face propagation instead of letting another camera with a
+                // different exposure/shadow drop a patch inside the face.
+                if let Some(pc) = preferred { if i != pc { continue; } }
                 let cam = &vr.cam;
                 let sh = &self.sheets[vr.sheet];
                 let rgb: &[u8] = if norm { &normed[vr.sheet] } else { &sh.rgb };
@@ -484,16 +489,24 @@ impl Bake {
                 atlas[i] = m; painted[i] = 1; direct[i] = 1; counts[i] = votes.len() as u32;
             }
         }
-        // fill only through texels inside a UV island: crossing the island margin is
-        // how one part's colour bleeds onto another's unseen surfaces
+        // fill only through texels inside the same coplanar face group: crossing the
+        // island margin (or a UV boundary shared by two UV-touching parts) is how one
+        // surface's colour bleeds onto another's unseen surfaces
         let mut inside = vec![0u8; a * a];
-        for t in texels { inside[t.y as usize * a + t.x as usize] = 1; }
+        let mut group_of = vec![u32::MAX; a * a];
+        for t in texels {
+            let i = t.y as usize * a + t.x as usize;
+            inside[i] = 1;
+            group_of[i] = t.group;
+        }
         let raw = std::env::var("DUSTBAKE_NOFILL").ok().as_deref() == Some("1");
-        // Bound propagation: unbounded dilation turns a large unobserved region into
-        // triangles and starbursts where four colour fronts meet along diagonals.
+        // Propagate to convergence within a group (frontier wavefront, O(texels)): a
+        // fixed 12 px cap left large occluded faces (inner armrests, seat underside,
+        // pedestal column) to the noisy fallback, which read as splotches.
+        // DUSTBAKE_FILL_PASSES still bounds it for experiments.
         let max_passes: usize = std::env::var("DUSTBAKE_FILL_PASSES").ok()
-            .and_then(|v| v.parse().ok()).unwrap_or(12);
-        if !raw { self.fill(&mut atlas, &mut painted, &inside, max_passes); }
+            .and_then(|v| v.parse().ok()).unwrap_or(a);
+        if !raw { self.fill(&mut atlas, &mut painted, &inside, &group_of, max_passes); }
         let filled: Vec<u8> = atlas.iter().zip(direct.iter())
             .map(|(_, d)| if *d == 1 { 0 } else { 1 }).collect();
         // Anything still unpainted after convergence gets the median of the painted
@@ -502,9 +515,11 @@ impl Bake {
         let mut fallback = vec![0u8; a * a];
         if !raw {
             // Unknown means no camera was pointed at it, which in practice means occluded.
-            // So: take the DARKEST painted pixel nearby, darken it further and add grain.
-            // A global median produced plausible-but-wrong surfaces (a red blotch under the
-            // rocker that no camera could see); an honest shadow reads as shadow.
+            // So: take the DARKEST painted pixel nearby and darken it further. A global
+            // median produced plausible-but-wrong surfaces (a red blotch under the rocker
+            // that no camera could see); an honest shadow reads as shadow. No per-pixel
+            // grain: the hash noise was a visible salt-and-pepper splotch on any large
+            // unknown island.
             let rad = std::env::var("DUSTBAKE_FALLBACK_RADIUS").ok()
                 .and_then(|v| v.parse().ok()).unwrap_or(8usize);
             let darken = std::env::var("DUSTBAKE_FALLBACK_DARKEN").ok()
@@ -519,22 +534,20 @@ impl Bake {
             for y in 0..a { for x in 0..a {
                 let i = y * a + x;
                 if painted[i] == 1 || inside[i] == 0 { continue; }
+                let g = group_of[i];
                 let mut best: Option<(f32, [f32; 3])> = None;
                 for dy in -(rad as i32)..=(rad as i32) {
                     for dx in -(rad as i32)..=(rad as i32) {
                         let nx = x as i32 + dx; let ny = y as i32 + dy;
                         if nx < 0 || ny < 0 || nx >= a as i32 || ny >= a as i32 { continue; }
                         let j = ny as usize * a + nx as usize;
-                        if painted[j] == 0 { continue; }
+                        if painted[j] == 0 || group_of[j] != g { continue; }
                         let l = atlas[j][0] + atlas[j][1] + atlas[j][2];
                         if best.map_or(true, |(bl, _)| l < bl) { best = Some((l, atlas[j])); }
                     }
                 }
                 let base = best.map(|(_, c)| c).unwrap_or(global_dark);
-                // deterministic grain so a large unknown region does not read as flat paint
-                let hsh = ((x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663)) % 1000;
-                let g = (hsh as f32 / 1000.0 - 0.5) * 0.10;
-                for k in 0..3 { atlas[i][k] = (base[k] * darken + g).clamp(0.0, 1.0); }
+                for k in 0..3 { atlas[i][k] = (base[k] * darken).clamp(0.0, 1.0); }
                 fallback[i] = 1;
             }}
         }
@@ -550,35 +563,70 @@ impl Bake {
     }
 
     /// Dilate colour into texels no camera saw. Counted, never hidden.
-    fn fill(&self, atlas: &mut [[f32; 3]], painted: &mut [u8], inside: &[u8], max_passes: usize) {
+    fn fill(&self, atlas: &mut [[f32; 3]], painted: &mut [u8], inside: &[u8],
+            group_of: &[u32], max_passes: usize) {
         let a = (atlas.len() as f64).sqrt() as usize;
-        // Propagation is bounded (DUSTBAKE_FILL_PASSES, default 12): unbounded dilation
-        // turns a large unobserved region into triangular fronts and starbursts where four
-        // colours meet along diagonals. Whatever stays unpainted here becomes the explicit
-        // global fallback, which is reported separately rather than disguised as data.
-        for _ in 0..max_passes {
-            let mut changed = false;
+        // Wavefront propagation: one pixel per pass, averaging painted 8-neighbours of
+        // the SAME coplanar face group. Each texel is painted once, so running to
+        // convergence costs O(inside texels), not passes * atlas.
+        let mut in_front = vec![0u8; a * a];
+        let mut frontier: Vec<usize> = Vec::new();
+        for y in 0..a { for x in 0..a {
+            let i = y * a + x;
+            if inside[i] == 0 || painted[i] == 1 { continue; }
+            let g = group_of[i];
+            let mut adj = false;
+            for dy in -1i32..=1 { for dx in -1i32..=1 {
+                if dx == 0 && dy == 0 { continue; }
+                let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                if nx < 0 || ny < 0 || nx >= a as i32 || ny >= a as i32 { continue; }
+                let j = ny as usize * a + nx as usize;
+                if painted[j] == 1 && group_of[j] == g { adj = true; }
+            }}
+            if adj { in_front[i] = 1; frontier.push(i); }
+        }}
+        let mut passes = 0usize;
+        while !frontier.is_empty() && passes < max_passes {
             let src = atlas.to_vec();
-        let src_painted = painted.to_vec();
-            for y in 0..a {
-                for x in 0..a {
-                    let i = y * a + x;
-                    if inside[i] == 0 { continue; }
-                    if painted[i] == 1 { continue; }
-                    let mut acc = [0.0; 3];
-                    let mut n = 0.0;
-                    for dy in -1i32..=1 {
-                        for dx in -1i32..=1 {
-                            let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-                            if nx < 0 || ny < 0 || nx >= a as i32 || ny >= a as i32 { continue; }
-                            let c = src[ny as usize * a + nx as usize];
-                            if src_painted[ny as usize * a + nx as usize] == 1 { acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; n += 1.0; }
-                        }
+            let mut fresh: Vec<(usize, [f32; 3])> = Vec::with_capacity(frontier.len());
+            for &i in &frontier {
+                let (y, x) = (i / a, i % a);
+                let g = group_of[i];
+                let mut acc = [0.0f32; 3];
+                let mut n = 0.0f32;
+                for dy in -1i32..=1 { for dx in -1i32..=1 {
+                    if dx == 0 && dy == 0 { continue; }
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    if nx < 0 || ny < 0 || nx >= a as i32 || ny >= a as i32 { continue; }
+                    let j = ny as usize * a + nx as usize;
+                    if painted[j] == 1 && group_of[j] == g {
+                        let c = src[j];
+                        acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; n += 1.0;
                     }
-                    if n > 0.0 { atlas[i] = [acc[0] / n, acc[1] / n, acc[2] / n]; painted[i] = 1; changed = true; }
-                }
+                }}
+                if n > 0.0 { fresh.push((i, [acc[0] / n, acc[1] / n, acc[2] / n])); }
             }
-            if !changed { break; }
+            if fresh.is_empty() { break; }
+            let mut next: Vec<usize> = Vec::new();
+            for (i, c) in fresh {
+                atlas[i] = c;
+                painted[i] = 1;
+                in_front[i] = 0;
+                let (y, x) = (i / a, i % a);
+                let g = group_of[i];
+                for dy in -1i32..=1 { for dx in -1i32..=1 {
+                    if dx == 0 && dy == 0 { continue; }
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    if nx < 0 || ny < 0 || nx >= a as i32 || ny >= a as i32 { continue; }
+                    let j = ny as usize * a + nx as usize;
+                    if inside[j] == 1 && painted[j] == 0 && group_of[j] == g && in_front[j] == 0 {
+                        in_front[j] = 1;
+                        next.push(j);
+                    }
+                }}
+            }
+            frontier = next;
+            passes += 1;
         }
     }
 }
@@ -781,6 +829,131 @@ mod tests {
         assert!(faces_camera(n, [-0.087156, -0.996195, 0.0]), "grazing top-down cos .087 still valid");
         assert!(faces_camera(n, [-1.0, 0.0, 0.0]));
         assert!(!faces_camera(n, [1.0, 0.0, 0.0]), "back-facing");
+    }
+
+    fn quad_mesh() -> Mesh {
+        Mesh {
+            name: "quad".into(),
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
+            uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+            normals: vec![[0., 0., 1.]; 4],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+        }
+    }
+
+    fn top_camera(aspect: f32) -> crate::views::Camera {
+        crate::views::Camera {
+            pos: [0.5, 0.5, 3.0], right: [1., 0., 0.], up: [0., 1., 0.],
+            fwd: [0., 0., -1.], scale: 1.0, aspect,
+        }
+    }
+
+    fn flat_depth(sz: usize, mask_fn: impl Fn(usize, usize) -> u8) -> crate::views::Depth {
+        let mut mask = vec![0u8; sz * sz];
+        for y in 0..sz { for x in 0..sz { mask[y * sz + x] = mask_fn(x, y); } }
+        crate::views::Depth { w: sz, h: sz, z: vec![3.0; sz * sz], mask }
+    }
+
+    fn two_panel_sheet(sz: usize, a: [u8; 3], b: [u8; 3]) -> Sheet {
+        let (w, h) = (sz * 2, sz);
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h { for x in 0..w {
+            let o = (y * w + x) * 3;
+            let c = if x < sz { a } else { b };
+            rgb[o] = c[0]; rgb[o + 1] = c[1]; rgb[o + 2] = c[2];
+        }}
+        Sheet { rgb, w, h,
+            rects: vec![Rect { x: 0, y: 0, w: sz, h: sz }, Rect { x: sz, y: 0, w: sz, h: sz }],
+            mask: None, key: [0.0, 0.0, 0.0], key_tol: 0.0 }
+    }
+
+    #[test]
+    fn coherent_group_never_takes_a_second_cameras_colour_on_its_face() {
+        // Camera A sees the left half of the quad (red); camera B sees the right half
+        // (green). Coherent bake commits the face group to one camera: the uncovered
+        // half must be propagated from A, not patched with B's green (the stand/base
+        // splotches: cam 6/0/13/15 each owned a block of the base top).
+        let m = quad_mesh();
+        let tx = texels(std::slice::from_ref(&m), 16);
+        let sz = 16;
+        let mut mask_a = vec![0u8; sz * sz];
+        for y in 0..sz { for x in 0..sz / 2 { mask_a[y * sz + x] = 1; } }
+        let mut mask_b = vec![0u8; sz * sz];
+        for y in 0..sz { for x in sz / 2..sz { mask_b[y * sz + x] = 1; } }
+        let views = vec![
+            ViewRef { sheet: 0, panel: 0, cam: top_camera(1.0),
+                depth: crate::views::Depth { w: sz, h: sz, z: vec![3.0; sz * sz], mask: mask_a },
+                reg: [0., 1., 0., 1., 0., 1., 0., 1.] },
+            ViewRef { sheet: 0, panel: 1, cam: top_camera(1.0),
+                depth: crate::views::Depth { w: sz, h: sz, z: vec![3.0; sz * sz], mask: mask_b },
+                reg: [0., 1., 0., 1., 0., 1., 0., 1.] },
+        ];
+        let b = Bake { region: None, vote: Vote::Coherent, jitter: 0.0,
+            sheets: vec![two_panel_sheet(sz, [255, 0, 0], [0, 255, 0])], views, atlas: 16, depth_tol: 0.0 };
+        let r = b.run_report(&tx);
+        let mut n_direct = 0;
+        let mut n_filled = 0;
+        for t in &tx {
+            let i = t.y as usize * 16 + t.x as usize;
+            let c = r.atlas[i];
+            assert!(c[1] < 1e-4, "green from camera B leaked into the coherent face at ({},{}): {:?}", t.x, t.y, c);
+            assert!(c[0] > 0.9, "face texel not covered by camera A's red: {:?}", c);
+            n_direct += r.direct[i] as usize;
+            n_filled += r.filled[i] as usize;
+        }
+        assert!(n_direct > 0, "camera A should own some texels");
+        assert!(n_filled > 0, "uncovered half of a coherent face must be propagated");
+        assert!(r.fallback.iter().all(|&f| f == 0), "no fallback needed on a partly seen face");
+    }
+
+    #[test]
+    fn fill_runs_to_convergence_within_a_group_and_not_across() {
+        // Two adjacent 16x16 blocks (group 1 red seed, group 2 blue seed). An old
+        // 12-pass cap left far corners on the noisy darkest-neighbour fallback; fill
+        // must reach every texel of its own group and never bleed across the seam.
+        let a = 32usize;
+        let mut atlas = vec![[0.0f32; 3]; a * a];
+        let mut painted = vec![0u8; a * a];
+        let mut inside = vec![0u8; a * a];
+        let mut group_of = vec![u32::MAX; a * a];
+        for y in 0..a { for x in 0..a {
+            let i = y * a + x;
+            inside[i] = 1;
+            group_of[i] = if x < 16 { 0 } else { 1 };
+        }}
+        atlas[0] = [1.0, 0.0, 0.0]; painted[0] = 1;
+        atlas[31 * a + 31] = [0.0, 0.0, 1.0]; painted[31 * a + 31] = 1;
+        let b = Bake { region: None, vote: Vote::Coherent, jitter: 0.0,
+            sheets: vec![], views: vec![], atlas: a, depth_tol: 0.0 };
+        b.fill(&mut atlas, &mut painted, &inside, &group_of, a);
+        assert!(painted.iter().all(|&p| p == 1), "fill must reach every texel");
+        for y in 0..a { for x in 0..a {
+            let c = atlas[y * a + x];
+            if x < 16 {
+                assert!((c[0] - 1.0).abs() < 1e-6 && c[2] < 1e-6, "left group wrong at ({x},{y}): {:?}", c);
+            } else {
+                assert!((c[2] - 1.0).abs() < 1e-6 && c[0] < 1e-6, "right group bled at ({x},{y}): {:?}", c);
+            }
+        }}
+    }
+
+    #[test]
+    fn fallback_is_uniform_without_hash_grain() {
+        // No camera sees anything: the whole face is unknown. It should read as one
+        // shadow tone, not salt-and-pepper deterministic grain.
+        let m = quad_mesh();
+        let tx = texels(std::slice::from_ref(&m), 16);
+        let sz = 16;
+        let views = vec![ViewRef { sheet: 0, panel: 0, cam: top_camera(1.0),
+            depth: flat_depth(sz, |_, _| 0), reg: [0., 1., 0., 1., 0., 1., 0., 1.] }];
+        let b = Bake { region: None, vote: Vote::Coherent, jitter: 0.0,
+            sheets: vec![two_panel_sheet(sz, [255, 0, 0], [0, 255, 0])], views, atlas: 16, depth_tol: 0.0 };
+        let r = b.run_report(&tx);
+        let vals: Vec<[f32; 3]> = tx.iter().map(|t| r.atlas[t.y as usize * 16 + t.x as usize]).collect();
+        let lo = vals.iter().fold(f32::INFINITY, |m, c| m.min(c[0]));
+        let hi = vals.iter().fold(0.0f32, |m, c| m.max(c[0]));
+        assert!(hi - lo < 1e-6, "fallback grain varies across face: {}..{}", lo, hi);
+        assert!(r.fallback.iter().any(|&f| f == 1), "unseen face must be reported as fallback");
     }
 
     #[test]

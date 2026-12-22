@@ -141,7 +141,7 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Vote { Median, Min, Best, Weighted, HeadOn, WMedian, Coherent }
+pub enum Vote { Median, Min, Best, Weighted, HeadOn, WMedian, Coherent, Blend }
 
 pub struct BakeReport {
     pub atlas: Vec<[f32; 3]>,
@@ -272,7 +272,8 @@ impl Bake {
         // view weight (coverage x facing) before baking. Per-texel voting let a camera
         // that sees only part of a face (occluded by a flange, grazing sliver) own that
         // part and the other camera own the rest, leaving a hard block every run.
-        let coherent = self.vote == Vote::Coherent;
+        let coherent = matches!(self.vote, Vote::Coherent | Vote::Blend);
+        let is_blend = self.vote == Vote::Blend;
         let mut group_best: Vec<Option<usize>> = Vec::new();
         if coherent {
             let mut ngroups = 0usize;
@@ -345,6 +346,48 @@ impl Bake {
                 bi
             }).collect();
         }
+        // For Blend: distance (in texels) from each texel to its coplanar group's boundary.
+        // Interior texels lean to the one-camera (coherent) colour; edge texels lean to the
+        // cosine-weighted average where views disagree.
+        let mut inside = vec![0u8; a * a];
+        let mut group_of = vec![u32::MAX; a * a];
+        for t in texels {
+            let i = t.y as usize * a + t.x as usize;
+            inside[i] = 1;
+            group_of[i] = t.group;
+        }
+        let mut edge_dist = vec![0u16; a * a];
+        if is_blend {
+            use std::collections::VecDeque;
+            let mut d = vec![u16::MAX; a * a];
+            let mut q: VecDeque<usize> = VecDeque::new();
+            for t in texels {
+                let x = t.x as usize; let y = t.y as usize;
+                let i = y * a + x;
+                let g = t.group;
+                let mut boundary = false;
+                for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                    let nx = x as i32 + dx; let ny = y as i32 + dy;
+                    if nx < 0 || ny < 0 || nx >= a as i32 || ny >= a as i32 { boundary = true; break; }
+                    let j = ny as usize * a + nx as usize;
+                    if inside[j] == 0 || group_of[j] != g { boundary = true; break; }
+                }
+                if boundary { d[i] = 0; q.push_back(i); }
+            }
+            while let Some(i) = q.pop_front() {
+                let di = d[i];
+                if di >= 32 { continue; }
+                let x = i % a; let y = i / a; let g = group_of[i];
+                for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                    let nx = x as i32 + dx; let ny = y as i32 + dy;
+                    if nx < 0 || ny < 0 || nx >= a as i32 || ny >= a as i32 { continue; }
+                    let j = ny as usize * a + nx as usize;
+                    if inside[j] == 0 || group_of[j] != g { continue; }
+                    if d[j] > di + 1 { d[j] = di + 1; q.push_back(j); }
+                }
+            }
+            for i in 0..a * a { if d[i] != u16::MAX { edge_dist[i] = d[i]; } }
+        }
         for (ti, t) in texels.iter().enumerate() {
             let in_region = self.region.map(|r| {
                 t.p[0] >= r[0] && t.p[0] <= r[1] && t.p[1] >= r[2] && t.p[1] <= r[3]
@@ -362,7 +405,7 @@ impl Bake {
                 // committed camera cannot see (occlusion, sheet mask) are left to
                 // same-face propagation instead of letting another camera with a
                 // different exposure/shadow drop a patch inside the face.
-                if let Some(pc) = preferred { if i != pc { continue; } }
+                if let Some(pc) = preferred { if i != pc && !is_blend { continue; } }
                 let cam = &vr.cam;
                 let sh = &self.sheets[vr.sheet];
                 let rgb: &[u8] = if norm { &normed[vr.sheet] } else { &sh.rgb };
@@ -443,7 +486,31 @@ impl Bake {
                 votes.push(c); weights.push(wt); n_acc += 1;
             }
             let vote_mode = if coherent { Vote::WMedian } else { self.vote };
-            let chosen = if let Some(c) = preferred_color { Some(c) } else { match if in_region { Vote::Best } else { vote_mode } {
+            let chosen = if is_blend && !in_region {
+                let avg = if votes.is_empty() { None } else {
+                    let tot: f32 = weights.iter().sum();
+                    let mut acc = [0.0f32; 3];
+                    for (c, w) in votes.iter().zip(weights.iter()) {
+                        for k in 0..3 { acc[k] += c[k] * w / tot; }
+                    }
+                    Some(acc)
+                };
+                let r: f32 = std::env::var("DUSTBAKE_BLEND_R").ok().and_then(|v| v.parse().ok()).unwrap_or(6.0);
+                let i = t.y as usize * a + t.x as usize;
+                let h = ((edge_dist[i] as f32) / r).clamp(0.0, 1.0);
+                let h = h * h * (3.0 - 2.0 * h);
+                match (preferred_color, avg) {
+                    (Some(c), Some(av)) => Some([av[0] + (c[0]-av[0])*h, av[1] + (c[1]-av[1])*h, av[2] + (c[2]-av[2])*h]),
+                    (None, Some(av)) => Some(av),
+                    (Some(c), None) => Some(c),
+                    (None, None) => None,
+                }
+            } else if is_blend {
+                if let Some(c) = preferred_color { Some(c) } else { match if in_region { Vote::Best } else { Vote::Weighted } {
+                    Vote::Weighted => { if votes.is_empty() { None } else { let tot: f32 = weights.iter().sum(); let mut acc=[0.0f32;3]; for (c,w) in votes.iter().zip(weights.iter()) { for k in 0..3 { acc[k]+=c[k]*w/tot; } } Some(acc) } }
+                    _ => None,
+                } }
+            } else if let Some(c) = preferred_color { Some(c) } else { match if in_region { Vote::Best } else { vote_mode } {
                 Vote::Median => median(votes.clone()),
                 Vote::Min => {
                     if votes.is_empty() { None } else {
@@ -483,6 +550,7 @@ impl Bake {
                         Some(acc)
                     }
                 }
+                Vote::Blend => None,
             } };
             if let Some(m) = chosen {
                 let i = t.y as usize * a + t.x as usize;
@@ -492,13 +560,6 @@ impl Bake {
         // fill only through texels inside the same coplanar face group: crossing the
         // island margin (or a UV boundary shared by two UV-touching parts) is how one
         // surface's colour bleeds onto another's unseen surfaces
-        let mut inside = vec![0u8; a * a];
-        let mut group_of = vec![u32::MAX; a * a];
-        for t in texels {
-            let i = t.y as usize * a + t.x as usize;
-            inside[i] = 1;
-            group_of[i] = t.group;
-        }
         let raw = std::env::var("DUSTBAKE_NOFILL").ok().as_deref() == Some("1");
         // Propagate to convergence within a group (frontier wavefront, O(texels)): a
         // fixed 12 px cap left large occluded faces (inner armrests, seat underside,

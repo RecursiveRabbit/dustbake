@@ -137,7 +137,8 @@ const fileUrl = (job, name) => `/api/jobs/${job.id}/files/${encodeURIComponent(n
 function fmtPostflight(job) {
   if (job.postflight === null || job.postflight === undefined) return 'postflight: null';
   const pf = job.postflight;
-  const ious = (pf.views || []).map(v => (v.iou === null || v.iou === undefined) ? '—' : Number(v.iou).toFixed(3)).join(' / ');
+  const rows = (pf.panels && pf.panels.length) ? pf.panels : (pf.views || []);
+  const ious = rows.map(v => (v.iou === null || v.iou === undefined) ? '—' : Number(v.iou).toFixed(3)).join(' / ');
   const failures = (pf.failures || []).length;
   return `postflight: ${pf.ok ? 'ok' : 'failed'} · IoUs ${ious || '—'} · failures ${failures}` +
     (failures ? ` (${(pf.failures || []).join('; ')})` : '');

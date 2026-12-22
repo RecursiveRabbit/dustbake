@@ -45,6 +45,17 @@ class ClassifierTest(unittest.TestCase):
             self.assertIn("does not correspond", c["sentence"])
             self.assertTrue(c["repairable"])
 
+    def test_a_from_same_camera_panel_correspondence_floor(self):
+        """th-5eh: the correspondence floor now names an uncorresponded MOSS panel."""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = make_run(tmp, error=("RuntimeError: correspondence failure: panel 03 does not correspond: "
+                                     "same-camera IoU 0.120 (floor 0.20)"))
+            c = fc.classify(r)
+            self.assertEqual(c["class"], "A")
+            self.assertEqual(c["source"], "error")
+            self.assertIn("same-camera IoU", c["sentence"])
+            self.assertTrue(c["repairable"])
+
     def test_d_only_in_the_log_and_error_null(self):
         with tempfile.TemporaryDirectory() as tmp:
             r = make_run(tmp, error=None, log="error: unexpected argument '--out' found\n\nUsage: dustbake run --desc <DESC> <SCULTA> <OUT>\n")

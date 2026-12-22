@@ -1,16 +1,34 @@
 """postflight.py — does the bake correspond to the image MOSS handed us?
 
 The service must not report success for a render it has not compared to anything.
-This module measures, per finished view, the object's coverage and its silhouette
-IoU against the best-matching MOSS panel (both cropped to their bounding boxes, so
-framing is not the question), and measures the atlas it baked. The floors below are
-declared once; a job that misses them fails with the numbers in its message.
+This module measures:
+
+  * per MOSS panel, the silhouette IoU against the depth render made from the SAME
+    camera (`depth.png` + `cams.json` rects). The sheet MOSS returns is conditioned on
+    the depth sheet, so this is the correspondence that actually matters: same camera,
+    same panel, no angle search. (th-5eh, 2026-12-22: the finished stills sit at fixed
+    az 45/135/225/315 el 18 while the adaptive planner puts the sheet cameras wherever
+    texel coverage is best — 36-46° away for the sparse el_helm_1 sheet — and a sparse
+    multi-piece silhouette is not angle-invariant. Its finished views scored
+    0.190-0.197 against the best unrelated-angle panel and failed the 0.20 floor while
+    their own panels matched the depth render at 0.66-0.95. Cross-asset bbox-cropped
+    silhouettes score 0.17-0.39 — the same range — so the old best-panel floor could
+    not tell that sheet from another asset's sheet.)
+  * per finished view, the object's coverage: a broken or out-of-frame finish render
+    is empty. The view's silhouette IoU against the best-matching MOSS panel is still
+    reported, as a diagnostic only (same angle mismatch as above).
+  * the atlas it baked (asset_facts).
+
+The floors below are declared once; a job that misses them fails with the numbers in
+its message.
 
 Measured 2026-12-14 on real artifacts, for the record:
   empty render (672 m object, nothing in frame): coverage 0.000, IoU 0.000, island area 0.6 %, island black 0.98
   chair:  coverage 0.20-0.30, IoU 0.41-0.52, island area 61 %, island black 0.30
   ship:   coverage 0.04-0.06, IoU 0.30-0.47, island area 10 %, island black 0.91
   knob:   coverage 0.17-0.18, IoU 0.68-0.73, island area 59 %, island black 0.39
+Same-camera panel IoU (depth vs MOSS) measured 2026-12-22 over 119 stored runs with
+artifacts: min panel 0.235-0.940, median 0.38-0.97; el_helm_1 (th-5eh) 0.661-0.952.
 """
 from __future__ import annotations
 
@@ -31,7 +49,7 @@ LABEL_BAND = 48
 NEUTRAL_TOL = 8
 FLOORS = {
     "view_bg_fraction_min": 0.005,   # object pixels / frame pixels
-    "view_iou_min": 0.20,            # silhouette IoU vs the best MOSS panel
+    "panel_iou_min": 0.20,           # same-camera depth-vs-MOSS panel silhouette IoU
     "views_required": 3,             # of the finished views
     "island_area_min": 0.01,         # rasterised UV-island area / atlas area
     "island_black_max": 0.95,        # black share inside the islands
@@ -118,6 +136,53 @@ def _panels_from_rects(moss: np.ndarray, rects: list[list[int]]) -> list[tuple[i
     return out
 
 
+def _depth_panels(out: Path, moss: np.ndarray, rects: list[list[int]] | None):
+    """Same-camera correspondence: depth-sheet silhouette vs MOSS panel silhouette.
+
+    Both come from the same camera (MOSS is conditioned on the depth sheet at these
+    rects), so a panel that does not overlap its depth render is a generator/sheet
+    mismatch, not an angle artefact. Panels are cropped to their bounding boxes and
+    compared at 128x128 like the view metric, with the MOSS label band cleared on
+    both sides. Returns (rows, error).
+    """
+    depth_path = out / "depth.png"
+    if not depth_path.is_file():
+        return None, "no depth.png: there is nothing to compare the MOSS sheet to"
+    dep = np.asarray(Image.open(depth_path))
+    if dep.ndim == 3:
+        dep = dep[..., 0]
+    h, w, _ = moss.shape
+    if rects is None:
+        cols = 4
+        tile = w // cols
+        rows = h // tile
+        rects = [[c * tile, r * tile, tile, tile] for r in range(rows) for c in range(cols)]
+    if dep.shape[0] < h or dep.shape[1] < w:
+        return None, "depth.png is %dx%d but the MOSS sheet is %dx%d" % (dep.shape[1], dep.shape[0], w, h)
+    out_rows = []
+    for i, (x, y, rw, rh) in enumerate(rects):
+        if rw <= 0 or rh <= 0 or x + rw > w or y + rh > h:
+            continue
+        pan = moss[y:y + rh, x:x + rw].copy()
+        band = max(LABEL_BAND, rh // 12)
+        mmask = _panel_mask(pan, band)
+        dmask = dep[y:y + rh, x:x + rw] > 0
+        dmask[:band] = False
+        d_crop, _ = _crop_resize(dmask)
+        m_crop, _ = _crop_resize(mmask)
+        union = np.logical_or(d_crop, m_crop).sum()
+        iou = float(np.logical_and(d_crop, m_crop).sum() / union) if union else 1.0
+        out_rows.append({
+            "panel": i,
+            "depth_fraction": round(float(dmask.mean()), 4),
+            "moss_fraction": round(float(mmask.mean()), 4),
+            "iou": round(iou, 3),
+        })
+    if not out_rows:
+        return None, "no panels found in moss.png"
+    return out_rows, None
+
+
 def _atlas_metrics(glb: Path) -> dict:
     """The two atlas numbers this gate floors — measured by asset_facts (one implementation).
 
@@ -142,10 +207,12 @@ def correspondence(out: Path) -> dict:
     out = Path(out)
     moss_path = out / "moss.png"
     if not moss_path.is_file():
-        return {"ok": False, "failures": ["no moss.png: there is nothing to compare the bake to"], "views": [], "atlas": {}}
+        return {"ok": False, "failures": ["no moss.png: there is nothing to compare the bake to"],
+                "views": [], "panels": [], "atlas": {}}
     moss = _rgb(moss_path)
     rects = _cams_rects(out)
     panels = _panels_from_rects(moss, rects) if rects else _panels(moss)
+    panel_rows, panel_error = _depth_panels(out, moss, rects)
     views = sorted(p for p in out.glob("view_*.png"))
     rows = []
     for path in views:
@@ -176,9 +243,12 @@ def correspondence(out: Path) -> dict:
         if row["bg_fraction"] < FLOORS["view_bg_fraction_min"]:
             failures.append("%s is empty: object covers %.2f%% of the frame (floor %.2f%%)"
                             % (row["view"], row["bg_fraction"] * 100, FLOORS["view_bg_fraction_min"] * 100))
-        elif row["iou"] < FLOORS["view_iou_min"]:
-            failures.append("%s does not correspond: best-panel IoU %.3f (floor %.2f)"
-                            % (row["view"], row["iou"], FLOORS["view_iou_min"]))
+    if panel_error:
+        failures.append(panel_error)
+    for row in panel_rows or []:
+        if row["iou"] < FLOORS["panel_iou_min"]:
+            failures.append("panel %02d does not correspond: same-camera IoU %.3f (floor %.2f)"
+                            % (row["panel"], row["iou"], FLOORS["panel_iou_min"]))
     if atlas:
         if atlas.get("island_area_fraction", 0) < FLOORS["island_area_min"]:
             failures.append("atlas carries almost no UV: island area %.2f%% (floor %.0f%%)"
@@ -186,4 +256,5 @@ def correspondence(out: Path) -> dict:
         if atlas.get("island_black_fraction", 1) > FLOORS["island_black_max"]:
             failures.append("atlas is mostly black inside its islands: %.1f%% (max %.0f%%)"
                             % (atlas["island_black_fraction"] * 100, FLOORS["island_black_max"] * 100))
-    return {"ok": not failures, "failures": failures, "views": rows, "atlas": atlas}
+    return {"ok": not failures, "failures": failures, "views": rows,
+            "panels": panel_rows or [], "atlas": atlas}

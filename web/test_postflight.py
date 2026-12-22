@@ -5,6 +5,7 @@ The bug this pins: MOSS moved its default background from green to flat black
 black sheet the mask became the entire panel, best_panel was always [0,0], and
 the IoU check silently degenerated (th-zl3 / 2e04197524ba).
 """
+import json
 import sys
 import tempfile
 import unittest
@@ -17,13 +18,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import postflight
 
 
-def sheet(panels, bg):
-    """2048x512 four-panel MOSS sheet with each panel's object mask as a white rect."""
-    out = np.zeros((512, 2048, 3), dtype=np.uint8)
+def sheet(panels, bg, tile=512, cols=4):
+    """MOSS sheet with each panel's object mask as a white rect (labels in the top band)."""
+    rows = (len(panels) + cols - 1) // cols
+    out = np.zeros((rows * tile, cols * tile, 3), dtype=np.uint8)
     out[:, :] = bg
-    for col, (x0, y0, x1, y1) in enumerate(panels):
-        out[y0:y1, col * 512 + x0:col * 512 + x1] = (120, 120, 120)
-        out[8:28, col * 512 + 16:col * 512 + 180] = (255, 255, 255)  # AZ/EL label
+    for i, (x0, y0, x1, y1) in enumerate(panels):
+        row, col = divmod(i, cols)
+        out[row * tile + y0:row * tile + y1, col * tile + x0:col * tile + x1] = (120, 120, 120)
+        out[row * tile + 8:row * tile + 28, col * tile + 16:col * tile + 180] = (255, 255, 255)
+    return out
+
+
+def depth_for(panels, tile=512, cols=4):
+    """Same-camera depth sheet: bright (depth > 0) on each panel's object rect."""
+    rows = (len(panels) + cols - 1) // cols
+    out = np.zeros((rows * tile, cols * tile), dtype=np.uint8)
+    for i, (x0, y0, x1, y1) in enumerate(panels):
+        row, col = divmod(i, cols)
+        out[row * tile + y0:row * tile + y1, col * tile + x0:col * tile + x1] = 200
     return out
 
 
@@ -60,11 +73,13 @@ class PostflightPanelsTest(unittest.TestCase):
         self.assertEqual(int(panels[0][2].sum()), 0)
 
     def test_correspondence_passes_a_matching_black_sheet(self):
-        img = sheet([(100, 100, 400, 400), (120, 80, 380, 420),
-                     (80, 120, 420, 380), (110, 110, 400, 400)], (7, 9, 12))
+        panels = [(100, 100, 400, 400), (120, 80, 380, 420),
+                  (80, 120, 420, 380), (110, 110, 400, 400)]
+        img = sheet(panels, (7, 9, 12))
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             Image.fromarray(img).save(out / "moss.png")
+            Image.fromarray(depth_for(panels)).save(out / "depth.png")
             view = np.full((300, 400, 3), (69, 69, 75), dtype=np.uint8)
             view[50:250, 100:300] = (120, 120, 120)
             for name in ("view_045.png", "view_135.png", "view_225.png"):
@@ -84,6 +99,7 @@ class PostflightPanelsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             Image.fromarray(img).save(out / "moss.png")
+            Image.fromarray(depth_for([(100, 100, 400, 400)] * 4)).save(out / "depth.png")
             view = np.full((300, 400, 3), (69, 69, 75), dtype=np.uint8)
             view[50:250, 100:300] = (50, 50, 55)   # diff 20 from bg: inside the old 25 key
             for name in ("view_045.png", "view_135.png", "view_225.png"):
@@ -102,12 +118,15 @@ class PostflightPanelsTest(unittest.TestCase):
         img = np.zeros((1024, 1536, 3), dtype=np.uint8)
         img[:, :] = (7, 9, 12)
         rects = [[col * 512, row * 512, 512, 512] for row in range(2) for col in range(3)]
+        dep = np.zeros((1024, 1536), dtype=np.uint8)
         for x, y, w, h in rects:
             img[y + 100:y + 400, x + 100:x + 400] = (120, 120, 120)
             img[y + 8:y + 28, x + 16:x + 180] = (255, 255, 255)
+            dep[y + 100:y + 400, x + 100:x + 400] = 200
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
             Image.fromarray(img).save(out / "moss.png")
+            Image.fromarray(dep).save(out / "depth.png")
             (out / "cams.json").write_text(_json.dumps([{"rect": r} for r in rects]), encoding="utf-8")
             view = np.full((300, 400, 3), (69, 69, 75), dtype=np.uint8)
             view[50:250, 100:300] = (120, 120, 120)
@@ -118,6 +137,80 @@ class PostflightPanelsTest(unittest.TestCase):
         self.assertEqual(len(metrics["views"]), 3)
         for row in metrics["views"]:
             self.assertGreater(row["iou"], 0.9)
+
+
+    def test_sparse_multi_piece_sheet_passes_on_same_camera_panels_not_still_angle(self):
+        """th-5eh (el_helm_1): the finished stills are fixed az 45/135/225/315 el 18 while
+        the adaptive planner can place every MOSS panel 36-46° away; a sparse kit of small
+        pieces is not angle-invariant, so the best unrelated-angle panel scores 0.19
+        (< floor 0.20) while each panel matches its own depth render. The gate keys on
+        the same-camera depth panels, and the still IoU stays a diagnostic."""
+        squares = [(20, 20, 60, 60), (130, 170, 170, 210), (240, 80, 280, 120)]
+        img = np.zeros((512, 3 * 512, 3), dtype=np.uint8)
+        img[:, :] = (7, 9, 12)
+        dep = np.zeros((512, 3 * 512), dtype=np.uint8)
+        for col in range(3):
+            for (x0, y0, x1, y1) in squares:
+                img[y0:y1, col * 512 + x0:col * 512 + x1] = (120, 120, 120)
+                dep[y0:y1, col * 512 + x0:col * 512 + x1] = 200
+            img[8:28, col * 512 + 16:col * 512 + 180] = (255, 255, 255)
+        # A still from another angle: same kind of scatter, mirrored in the bbox.
+        view = np.full((400, 400, 3), (69, 69, 75), dtype=np.uint8)
+        for (x0, y0, x1, y1) in [(150, 40, 190, 80), (40, 200, 80, 240), (170, 280, 210, 320)]:
+            view[y0:y1, x0:x1] = (120, 120, 120)
+        rects = [[col * 512, 0, 512, 512] for col in range(3)]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            Image.fromarray(img).save(out / "moss.png")
+            Image.fromarray(dep).save(out / "depth.png")
+            (out / "cams.json").write_text(json.dumps([{"rect": r} for r in rects]), encoding="utf-8")
+            for name in ("view_045.png", "view_135.png", "view_225.png"):
+                Image.fromarray(view).save(out / name)
+            metrics = postflight.correspondence(out)
+        self.assertTrue(metrics["ok"], metrics["failures"])
+        self.assertLess(metrics["views"][0]["iou"], postflight.FLOORS["panel_iou_min"],
+                        "fixture must keep the unrelated-angle still IoU under the floor")
+        self.assertEqual(len(metrics["panels"]), 3)
+        for row in metrics["panels"]:
+            self.assertGreater(row["iou"], 0.9)
+
+    def test_panel_that_does_not_correspond_fails_with_its_number(self):
+        panels = [(100, 100, 400, 400)] * 4
+        img = sheet(panels, (7, 9, 12))
+        dep = depth_for(panels)
+        # panel 1's depth render is a diagonal scatter (sparse) where MOSS drew a
+        # solid square: bbox-cropped silhouettes differ in shape, not framing
+        dep[100:400, 512:1024] = 0
+        for (x0, y0, x1, y1) in [(100, 100, 140, 140), (200, 200, 240, 240),
+                                 (300, 300, 340, 340), (360, 360, 400, 400)]:
+            dep[y0:y1, 512 + x0:512 + x1] = 200
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            Image.fromarray(img).save(out / "moss.png")
+            Image.fromarray(dep).save(out / "depth.png")
+            view = np.full((300, 400, 3), (69, 69, 75), dtype=np.uint8)
+            view[50:250, 100:300] = (120, 120, 120)
+            for name in ("view_045.png", "view_135.png", "view_225.png"):
+                Image.fromarray(view).save(out / name)
+            metrics = postflight.correspondence(out)
+        self.assertFalse(metrics["ok"])
+        self.assertTrue(any(f.startswith("panel 01 does not correspond: same-camera IoU")
+                            for f in metrics["failures"]), metrics["failures"])
+        self.assertEqual(len(metrics["failures"]), 1, metrics["failures"])
+
+    def test_missing_depth_sheet_fails_the_correspondence_check(self):
+        panels = [(100, 100, 400, 400)] * 4
+        img = sheet(panels, (7, 9, 12))
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            Image.fromarray(img).save(out / "moss.png")
+            view = np.full((300, 400, 3), (69, 69, 75), dtype=np.uint8)
+            view[50:250, 100:300] = (120, 120, 120)
+            for name in ("view_045.png", "view_135.png", "view_225.png"):
+                Image.fromarray(view).save(out / name)
+            metrics = postflight.correspondence(out)
+        self.assertFalse(metrics["ok"])
+        self.assertTrue(any("no depth.png" in f for f in metrics["failures"]), metrics["failures"])
 
 if __name__ == "__main__":
     unittest.main()

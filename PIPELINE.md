@@ -176,11 +176,17 @@ the actual border colour, which typically comes back around (0, 0.83, 0.05).)
 ## Verifying without eyes
 
 1. `atlas.png` painted fraction ≈ 1.0.
-2. Cross-view consistency: a feature must sit on the same *physical* panel in all four
+2. Correspondence is measured per sheet panel, same camera: the MOSS panel against the
+   depth render at its own `cams.json` rect (`web/postflight.py`, floor 0.20 on the
+   bbox-cropped silhouette; measured 0.235–0.997 across stored runs). The four finished
+   stills are fixed az 45/135/225/315 el 18 views while the adaptive planner places the
+   sheet cameras for coverage, so a still can be 36–46° from every panel; its best-panel
+   IoU is reported as a diagnostic, not gated (th-5eh, sparse el_helm_1 sheet).
+3. Cross-view consistency: a feature must sit on the same *physical* panel in all four
    stills, not the same screen position.
-3. If mapping is in doubt, run the marker or QR cube through the same code path — both
+4. If mapping is in doubt, run the marker or QR cube through the same code path — both
    fail loudly.
-4. VQA may be unavailable on a running server; do not block a run waiting for it.
+5. VQA may be unavailable on a running server; do not block a run waiting for it.
    Measurements above are sufficient to accept an asset, with the caveat that only a
    human can judge whether it looks right.
 

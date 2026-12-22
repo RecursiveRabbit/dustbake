@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import io
 import zipfile
 import binascii
@@ -44,6 +45,10 @@ COMFY_HOST = os.environ.get("COMFY_HOST", "")
 # The generator is MOSS through ComfyUI; these nodes must exist BEFORE a job is accepted.
 MOSS_REQUIRED_NODES = ("TextEncodeMOSSImageEdit",)
 MOSS_PREFLIGHT_TTL = 60.0
+# Snapshot TTL for the read paths every open page polls (/api/health, /api/reviews).
+# Status-file changes and store writes invalidate immediately; this bounds only records
+# written by other processes (ticket.json, grade.json).
+SNAPSHOT_TTL_S = float(os.environ.get("DUSTBAKE_SNAPSHOT_TTL", "2.0"))
 BLEND_PY = os.environ.get("DUSTBAKE_BPY", "/home/sexton/blender/venv/bin/python")
 SCULTA_BIN = os.environ.get("DUSTBAKE_SCULTA", "/home/sexton/dustbake-api/bin/sculta")
 MAX_JSON = 70 * 1024 * 1024
@@ -143,6 +148,7 @@ def now_us() -> str:
 
 
 _preflight = {"at": 0.0, "ok": False, "detail": "not checked yet"}
+_preflight_lock = threading.Lock()
 
 # THE DEMAND SIGNAL (#1187). Policy on TheMachine (Evans): Gaming > Dustbake > Valley — with no
 # Dustbake queue the Valley voice may hold the 4090, and ComfyUI is started on demand instead
@@ -186,20 +192,26 @@ def moss_preflight(force: bool = False) -> tuple[bool, str]:
     now_s = time.time()
     if not force and now_s - _preflight["at"] < MOSS_PREFLIGHT_TTL:
         return _preflight["ok"], _preflight["detail"]
-    import urllib.request
-    url = COMFY_HOST.rstrip("/") + "/object_info"
-    try:
-        with urllib.request.urlopen(url, timeout=8) as response:
-            info = json.load(response)
-    except Exception as exc:
-        ok, detail = False, "generator unreachable at %s: %s: %s" % (COMFY_HOST, type(exc).__name__, exc)
-    else:
-        missing = [name for name in MOSS_REQUIRED_NODES if name not in info]
-        ok = not missing
-        detail = ("generator nodes present: " + ", ".join(MOSS_REQUIRED_NODES)) if ok else \
-                 ("generator is missing required nodes: " + ", ".join(missing))
-    _preflight.update(at=now_s, ok=ok, detail=detail)
-    return ok, detail
+    # One probe at a time. Every open page polls /api/health; when the TTL expires, waiters
+    # re-check the cache after the winner writes it instead of each hitting /object_info.
+    with _preflight_lock:
+        now_s = time.time()
+        if not force and now_s - _preflight["at"] < MOSS_PREFLIGHT_TTL:
+            return _preflight["ok"], _preflight["detail"]
+        import urllib.request
+        url = COMFY_HOST.rstrip("/") + "/object_info"
+        try:
+            with urllib.request.urlopen(url, timeout=8) as response:
+                info = json.load(response)
+        except Exception as exc:
+            ok, detail = False, "generator unreachable at %s: %s: %s" % (COMFY_HOST, type(exc).__name__, exc)
+        else:
+            missing = [name for name in MOSS_REQUIRED_NODES if name not in info]
+            ok = not missing
+            detail = ("generator nodes present: " + ", ".join(MOSS_REQUIRED_NODES)) if ok else \
+                     ("generator is missing required nodes: " + ", ".join(missing))
+        _preflight.update(at=now_s, ok=ok, detail=detail)
+        return ok, detail
 
 
 def atomic_json(path: Path, value: dict) -> None:
@@ -215,6 +227,26 @@ def atomic_json(path: Path, value: dict) -> None:
             os.unlink(tmp)
 
 
+def _group_reasons(rows: list[dict]) -> list[dict]:
+    """Distinct review reasons: case/whitespace-folded, first spelling kept, ordered by use
+    count then most recent. One pass over an already-read review list."""
+    groups = {}
+    for row in reversed(rows):   # oldest first -> first spelling kept
+        display = " ".join(str(row.get("reason") or "").split())
+        if not display:
+            continue
+        key = display.lower()
+        g = groups.setdefault(key, {"reason": display, "key": key, "count": 0, "last_at": ""})
+        g["count"] += 1
+        at = str(row.get("at") or "")
+        if at > g["last_at"]:
+            g["last_at"] = at
+    out = sorted(groups.values(), key=lambda g: g["key"])
+    out.sort(key=lambda g: g["last_at"], reverse=True)
+    out.sort(key=lambda g: g["count"], reverse=True)
+    return out
+
+
 class JobStore:
     @classmethod
     def read_only(cls, root: Path) -> "JobStore":
@@ -224,16 +256,89 @@ class JobStore:
         store = cls.__new__(cls)
         store.root = Path(root)
         store.mock = False
+        store._init_cache()
         return store
 
     def __init__(self, root: Path, mock: bool = False):
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
         self.mock = mock
+        self._init_cache()
         self._queue: queue.Queue[str] = queue.Queue()
         self._worker = threading.Thread(target=self._drain, name="dustbake-worker", daemon=True)
         self._worker.start()
         self._resume()
+
+    def _init_cache(self) -> None:
+        self._cache_lock = threading.RLock()
+        self._cache: dict | None = None
+
+    def invalidate(self) -> None:
+        """Drop the read snapshot; the next reader rebuilds it."""
+        with self._cache_lock:
+            self._cache = None
+
+    def _status_signature(self):
+        """Cheap change detector: per job, the mtimes+sizes of its status record and the two
+        records written by other paths (ticketing's ticket.json, grading's out/grade.json).
+        A new/edited record invalidates the snapshot without waiting for the TTL."""
+        entries = []
+        try:
+            with os.scandir(self.root) as it:
+                for entry in it:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    sig = [entry.name]
+                    for rel in ("status.json", "ticket.json", "out/grade.json"):
+                        try:
+                            st = os.stat(os.path.join(entry.path, rel))
+                        except OSError:
+                            continue
+                        sig.extend((rel, st.st_mtime_ns, st.st_size))
+                    if len(sig) > 1 and sig[1] == "status.json":
+                        entries.append(tuple(sig))
+        except OSError:
+            return ()
+        entries.sort()
+        return tuple(entries)
+
+    def _snapshot(self) -> dict:
+        """One decorated read of the runs dir, shared by concurrent polls (single flight).
+
+        /api/health and /api/reviews run from every open tab every 4 s. Re-reading and
+        re-decorating every job per request put the whole history on the GIL per poll; at
+        186 jobs × several tabs that exceeded one core and requests queued for tens of
+        seconds. Build once per TTL/change and let waiters share the result.
+        """
+        with self._cache_lock:
+            sig = self._status_signature()
+            cache = self._cache
+            if (cache is not None and cache["signature"] == sig
+                    and (time.monotonic() - cache["at"]) < SNAPSHOT_TTL_S):
+                return cache
+            raw = []
+            for entry_sig in sig:
+                path = self.root / entry_sig[0] / "status.json"
+                try:
+                    with path.open(encoding="utf-8") as handle:
+                        doc = json.load(handle)
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if isinstance(doc, dict):
+                    raw.append(doc)
+            rows = {(doc.get("id") or ""): doc for doc in raw}
+            jobs = []
+            for doc in raw:
+                try:
+                    jobs.append(self._decorate(doc, rows=rows))
+                except Exception:
+                    continue
+            jobs.sort(key=lambda job: job.get("created_at") or "", reverse=True)
+            reviews = self._reviews_from_rows(rows)
+            cache = {"at": time.monotonic(), "signature": sig, "jobs": jobs, "rows": rows,
+                     "reviews": reviews, "reasons": _group_reasons(reviews), "files": {}}
+            self._cache = cache
+            return cache
 
     def _resume(self) -> None:
         """Jobs live on disk: a restart must not orphan queued work or lie about a run it killed."""
@@ -365,6 +470,7 @@ class JobStore:
 
     def _write(self, job_id: str, job: dict) -> None:
         atomic_json(self._path(job_id), job)
+        self.invalidate()
 
     def _update(self, job_id: str, **changes) -> dict:
         job = self._read(job_id)
@@ -436,6 +542,7 @@ class JobStore:
         entry = {"at": now_us(), "by": who, "whats_wrong": text}
         flags = flags + [entry]
         atomic_json(self.flag_path(job_id), {"job": job_id, "flags": flags})
+        self.invalidate()
         return {"job": job_id, "at": entry["at"], "by": who, "whats_wrong": text, "count": len(flags)}
 
     def flags(self) -> list[dict]:
@@ -506,6 +613,7 @@ class JobStore:
                  "reason": reason, "corrections": corrections}
         reviews = reviews + [entry]
         atomic_json(self.review_path(job_id), {"job": job_id, "reviews": reviews})
+        self.invalidate()
         flag_record = None
         if rating == "reject":
             parts = ["review: " + rating]
@@ -518,9 +626,10 @@ class JobStore:
                 "reason": reason, "corrections": corrections, "count": len(reviews),
                 "flag": flag_record}
 
-    def reviews(self) -> list[dict]:
-        """Every review across every job, newest first: the survey's one-request read."""
-        rows = []
+    def _reviews_from_rows(self, rows: dict) -> list[dict]:
+        """Every review across every job, newest first, joined to the snapshot's status rows
+        so one request does not re-read every status.json per reviewed job."""
+        out = []
         for path in self.root.glob("*/review.json"):
             try:
                 with path.open(encoding="utf-8") as handle:
@@ -528,39 +637,28 @@ class JobStore:
             except (OSError, json.JSONDecodeError):
                 continue
             job_id = path.parent.name
-            try:
-                job = self._read(job_id)
-            except (OSError, ValueError, json.JSONDecodeError):
-                job = {"id": job_id}
+            job = rows.get(job_id) or {}
             for entry in record.get("reviews") or []:
                 if not isinstance(entry, dict):
                     continue
-                rows.append({"job": job_id, "filename": job.get("filename"),
-                             "description": job.get("description"),
-                             "status": job.get("status"), "at": entry.get("at"),
-                             "by": entry.get("by"), "rating": entry.get("rating"),
-                             "reason": entry.get("reason"),
-                             "corrections": entry.get("corrections")})
-        return sorted(rows, key=lambda row: row.get("at") or "", reverse=True)
+                out.append({"job": job_id, "filename": job.get("filename"),
+                            "description": job.get("description"),
+                            "status": job.get("status"), "at": entry.get("at"),
+                            "by": entry.get("by"), "rating": entry.get("rating"),
+                            "reason": entry.get("reason"),
+                            "corrections": entry.get("corrections")})
+        return sorted(out, key=lambda row: row.get("at") or "", reverse=True)
 
-    def review_reasons(self) -> list[dict]:
+    def reviews(self) -> list[dict]:
+        """Every review across every job, newest first: the survey's one-request read."""
+        return [dict(row) for row in self._snapshot()["reviews"]]
+
+    def review_reasons(self, review_rows: list[dict] | None = None) -> list[dict]:
         """Distinct previous review reasons: case/whitespace-folded, first spelling,
-        ordered by use count then most recent."""
-        groups = {}
-        for row in reversed(self.reviews()):   # oldest first -> first spelling kept
-            display = " ".join(str(row.get("reason") or "").split())
-            if not display:
-                continue
-            key = display.lower()
-            g = groups.setdefault(key, {"reason": display, "key": key, "count": 0, "last_at": ""})
-            g["count"] += 1
-            at = str(row.get("at") or "")
-            if at > g["last_at"]:
-                g["last_at"] = at
-        out = sorted(groups.values(), key=lambda g: g["key"])
-        out.sort(key=lambda g: g["last_at"], reverse=True)
-        out.sort(key=lambda g: g["count"], reverse=True)
-        return out
+        ordered by use count then most recent. Pass review_rows to reuse one reviews() read."""
+        if review_rows is None:
+            return [dict(g) for g in self._snapshot()["reasons"]]
+        return [dict(g) for g in _group_reasons(review_rows)]
 
     def review_queue(self, first_ids: list[str] | None = None) -> list[dict]:
         """Review order: most recent first (created_at descending, id as tie-break).
@@ -613,6 +711,7 @@ class JobStore:
                  "artifact": "model_textured.glb", "artifact_sha256": sha}
         accepts.append(entry)
         atomic_json(self.acceptance_path(job_id), {"job": job_id, "acceptances": accepts})
+        self.invalidate()
         return {"job": job_id, **entry, "count": len(accepts)}
 
     def delegates_path(self, job_id: str) -> Path:
@@ -648,6 +747,7 @@ class JobStore:
         entry = {"at": now_us(), "delegate": who, "by": by}
         entries.append(entry)
         atomic_json(self.delegates_path(job_id), {"job": job_id, "delegates": entries})
+        self.invalidate()
         return {"job": job_id, **entry, "already": False}
 
     # --- supersession: a failed original linked to an achieved same-intent successor ----------
@@ -718,6 +818,7 @@ class JobStore:
         entry = {"at": now_us(), "by": who, "successor": succ, "evidence": ev, "source_sha256": here}
         entries.append(entry)
         atomic_json(self.superseded_path(job_id), {"job": job_id, "supersessions": entries})
+        self.invalidate()
         return {"job": job_id, **entry, "count": len(entries), "already": False}
 
     # --- claim: an authenticated reader claims an unowned job (#1176) -----------------------
@@ -774,6 +875,7 @@ class JobStore:
         entry = {"at": now_us(), "reader": who}
         claims = self.read_claims(job_id) + [entry]
         atomic_json(self.claim_path(job_id), {"job": job_id, "claims": claims})
+        self.invalidate()
         return {"job": job_id, **entry, "count": len(claims)}
 
     def _lineage(self, job_id: str, rows: dict | None = None) -> dict:
@@ -1007,23 +1109,9 @@ class JobStore:
         return job
 
     def list(self) -> list[dict]:
-        raw = []
-        for path in self.root.glob("*/status.json"):
-            try:
-                with path.open(encoding="utf-8") as handle:
-                    doc = json.load(handle)
-            except (OSError, json.JSONDecodeError):
-                continue
-            if isinstance(doc, dict):
-                raw.append(doc)
-        rows = {(doc.get("id") or ""): doc for doc in raw}
-        jobs = []
-        for doc in raw:
-            try:
-                jobs.append(self._decorate(doc, rows=rows))
-            except Exception:
-                continue
-        return sorted(jobs, key=lambda job: job.get("created_at") or "", reverse=True)
+        # Shallow copies: callers add presentation fields (e.g. /api/reviews sets "files")
+        # and must not mutate the shared snapshot.
+        return [dict(job) for job in self._snapshot()["jobs"]]
 
     def get(self, job_id: str) -> dict:
         return self._decorate(self._read(job_id))
@@ -1032,6 +1120,22 @@ class JobStore:
         self._read(job_id)
         out = self.root / job_id / "out"
         return sorted(path.name for path in out.iterdir() if path.is_file() and is_output_name(path.name))
+
+    def snapshot_files(self, job_id: str) -> list[str]:
+        """Output names for a finished row in the review list, cached with the snapshot so a
+        4 s poll does not iterdir every job's out/ directory again."""
+        with self._cache_lock:
+            snap = self._snapshot()
+            fmap = snap.setdefault("files", {})
+            if job_id not in fmap:
+                try:
+                    self._read(job_id)
+                    out = self.root / job_id / "out"
+                    fmap[job_id] = sorted(path.name for path in out.iterdir()
+                                          if path.is_file() and is_output_name(path.name))
+                except (OSError, ValueError):
+                    fmap[job_id] = []
+            return list(fmap[job_id])
 
     def file_path(self, job_id: str, name: str) -> Path | None:
         self._read(job_id)
@@ -1300,6 +1404,27 @@ def review_shadow_ids() -> list[str]:
 
 
 def repo_head() -> str:
+    """The served commit (8 hex). Read the ref file directly when it is a normal checkout:
+    /api/health is polled every few seconds and does not need a git subprocess each time."""
+    git_dir = REPO / ".git"
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+        if head.startswith("ref: "):
+            ref = head[5:].strip()
+            loose = git_dir / ref
+            if loose.is_file():
+                return loose.read_text(encoding="utf-8").strip()[:8]
+            packed = git_dir / "packed-refs"
+            if packed.is_file():
+                for line in packed.read_text(encoding="utf-8").splitlines():
+                    if line and not line.startswith(("#", "^")):
+                        sha, _, name = line.partition(" ")
+                        if name.strip() == ref:
+                            return sha.strip()[:8]
+        elif head:
+            return head[:8]
+    except OSError:
+        pass
     try:
         return subprocess.check_output(["git", "-C", str(REPO), "rev-parse", "--short=8", "HEAD"],
                                        text=True, stderr=subprocess.DEVNULL).strip()
@@ -1340,9 +1465,19 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
             )
 
         def _json(self, value, status=HTTPStatus.OK) -> None:
-            body = json.dumps(value, indent=2, sort_keys=True).encode("utf-8") + b"\n"
+            raw = json.dumps(value, indent=2, sort_keys=True).encode("utf-8") + b"\n"
+            body = raw
+            encoding = None
+            # The review list is ~900 KB at 186 jobs and is polled every 4 s; gzip cuts it to
+            # ~30 KB with no change for clients that do not ask for it.
+            if len(raw) > 1024 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower():
+                body = gzip.compress(raw)
+                encoding = "gzip"
             self.send_response(status)
             self._headers()
+            if encoding:
+                self.send_header("Content-Encoding", encoding)
+            self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             if self.command != "HEAD":
@@ -1522,11 +1657,9 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 first = review_shadow_ids()
                 queue = store.review_queue(first)
                 for row in queue:
-                    try:
-                        row["files"] = store.files(row["id"])
-                    except (OSError, ValueError):
-                        row["files"] = []
-                return self._json({"reviews": store.reviews(), "reasons": store.review_reasons(),
+                    row["files"] = store.snapshot_files(row["id"])
+                reviews = store.reviews()
+                return self._json({"reviews": reviews, "reasons": store.review_reasons(reviews),
                                    "shadow_first": first, "queue": queue})
             if path == "/api/review-reasons":
                 return self._json({"reasons": store.review_reasons()})

@@ -345,7 +345,13 @@ function jobSignature(job, reasons) {
     job.moss_generator, job.flag, reasons]);
 }
 
+let refreshActive = false;
+let refreshQueued = false;
 async function refresh() {
+  // One refresh at a time: a slow API must never stack a new poll on every 4 s tick.
+  if (refreshActive) { refreshQueued = true; return; }
+  refreshActive = true;
+  try {
   try {
     const health = await api('/api/health');
     setText('repo-head', health.repo_head);
@@ -387,6 +393,10 @@ async function refresh() {
     });
     for (const id of Array.from(cards.keys())) if (!queue.some(j => j.id === id)) cards.delete(id);
   } catch (error) { $('summary').textContent = 'could not read /api/reviews: ' + error.message; }
+  } finally {
+    refreshActive = false;
+    if (refreshQueued) { refreshQueued = false; setTimeout(refresh, 0); }
+  }
 }
 
 $('bake-form').addEventListener('submit', async (event) => {
@@ -417,7 +427,10 @@ $('bake-form').addEventListener('submit', async (event) => {
 });
 $('refresh').addEventListener('click', refresh);
 refresh();
-setInterval(refresh, 4000);
+setTimeout(function poll() {
+  if (!document.hidden) refresh();
+  setTimeout(poll, 4000);
+}, 4000);
 </script>
 </body>
 </html>

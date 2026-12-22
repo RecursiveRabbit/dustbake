@@ -1526,6 +1526,36 @@ class DashboardTest(unittest.TestCase):
         finally:
             self.store._decorate = original
 
+    def test_reviews_page_takes_one_snapshot_and_one_signature_scan(self):
+        """Regression for the 2026-12-22 live read-back: /api/reviews called snapshot_files()
+        per queue row, and each call re-ran _status_signature() over all jobs under the lock
+        (~1 s for 199 rows). One request must scan the signature once."""
+        ids = [self._new_mock_job("poll %d" % i) for i in range(3)]
+        calls = {"n": 0}
+        original = self.store._status_signature
+
+        def counted():
+            calls["n"] += 1
+            return original()
+
+        self.store._status_signature = counted
+        try:
+            status, data = self.json_request("/api/reviews")
+            self.assertEqual(status, 200)
+            self.assertEqual(calls["n"], 1, "a warm-or-cold /api/reviews must scan the signature once")
+            queue_ids = [row["id"] for row in data["queue"]]
+            for jid in ids:
+                self.assertIn(jid, queue_ids)
+            self.assertTrue(all("files" in row for row in data["queue"]))
+            calls["n"] = 0
+            status, data2 = self.json_request("/api/reviews")
+            self.assertEqual(status, 200)
+            self.assertEqual(calls["n"], 1)
+            self.assertEqual(data2, data)
+        finally:
+            self.store._status_signature = original
+
+
     def test_large_json_is_gzipped_only_when_the_client_accepts_it(self):
         self._new_mock_job("gzip body")
         request = urllib.request.Request(self.base + "/api/reviews")

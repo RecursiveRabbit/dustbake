@@ -46,9 +46,10 @@ COMFY_HOST = os.environ.get("COMFY_HOST", "")
 MOSS_REQUIRED_NODES = ("TextEncodeMOSSImageEdit",)
 MOSS_PREFLIGHT_TTL = 60.0
 # Snapshot TTL for the read paths every open page polls (/api/health, /api/reviews).
-# Status-file changes and store writes invalidate immediately; this bounds only records
-# written by other processes (ticket.json, grade.json).
-SNAPSHOT_TTL_S = float(os.environ.get("DUSTBAKE_SNAPSHOT_TTL", "2.0"))
+# Freshness is decided by the per-job signature (status.json, ticket.json, out/grade.json)
+# and immediate invalidation on store writes; this TTL only bounds records changed by an
+# unknown path. It must outlive the 4 s page poll or every poll pays a cold rebuild.
+SNAPSHOT_TTL_S = float(os.environ.get("DUSTBAKE_SNAPSHOT_TTL", "10.0"))
 BLEND_PY = os.environ.get("DUSTBAKE_BPY", "/home/sexton/blender/venv/bin/python")
 SCULTA_BIN = os.environ.get("DUSTBAKE_SCULTA", "/home/sexton/dustbake-api/bin/sculta")
 MAX_JSON = 70 * 1024 * 1024
@@ -311,34 +312,57 @@ class JobStore:
         seconds. Build once per TTL/change and let waiters share the result.
         """
         with self._cache_lock:
-            sig = self._status_signature()
-            cache = self._cache
-            if (cache is not None and cache["signature"] == sig
-                    and (time.monotonic() - cache["at"]) < SNAPSHOT_TTL_S):
-                return cache
-            raw = []
-            for entry_sig in sig:
-                path = self.root / entry_sig[0] / "status.json"
-                try:
-                    with path.open(encoding="utf-8") as handle:
-                        doc = json.load(handle)
-                except (OSError, json.JSONDecodeError):
-                    continue
-                if isinstance(doc, dict):
-                    raw.append(doc)
-            rows = {(doc.get("id") or ""): doc for doc in raw}
-            jobs = []
-            for doc in raw:
-                try:
-                    jobs.append(self._decorate(doc, rows=rows))
-                except Exception:
-                    continue
-            jobs.sort(key=lambda job: job.get("created_at") or "", reverse=True)
-            reviews = self._reviews_from_rows(rows)
-            cache = {"at": time.monotonic(), "signature": sig, "jobs": jobs, "rows": rows,
-                     "reviews": reviews, "reasons": _group_reasons(reviews), "files": {}}
-            self._cache = cache
+            return self._snapshot_locked()
+
+    def _snapshot_locked(self) -> dict:
+        """The snapshot build/check; caller must hold _cache_lock (re-entrant).
+
+        Callers doing several snapshot-backed reads in one request (review_page) take the
+        lock once and call this directly: calling _snapshot() per row re-ran the 200-job
+        _status_signature() scan per row, which cost ~1 s per /api/reviews on 2026-12-22.
+        """
+        sig = self._status_signature()
+        cache = self._cache
+        if (cache is not None and cache["signature"] == sig
+                and (time.monotonic() - cache["at"]) < SNAPSHOT_TTL_S):
             return cache
+        raw = []
+        for entry_sig in sig:
+            path = self.root / entry_sig[0] / "status.json"
+            try:
+                with path.open(encoding="utf-8") as handle:
+                    doc = json.load(handle)
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(doc, dict):
+                raw.append(doc)
+        rows = {(doc.get("id") or ""): doc for doc in raw}
+        jobs = []
+        for doc in raw:
+            try:
+                jobs.append(self._decorate(doc, rows=rows))
+            except Exception:
+                continue
+        jobs.sort(key=lambda job: job.get("created_at") or "", reverse=True)
+        reviews = self._reviews_from_rows(rows)
+        cache = {"at": time.monotonic(), "signature": sig, "jobs": jobs, "rows": rows,
+                 "reviews": reviews, "reasons": _group_reasons(reviews), "files": {}}
+        self._cache = cache
+        return cache
+
+    def _snapshot_files_locked(self, snap: dict, job_id: str) -> list[str]:
+        fmap = snap.setdefault("files", {})
+        if job_id not in fmap:
+            if job_id in (snap.get("rows") or {}):
+                try:
+                    out = self.root / job_id / "out"
+                    fmap[job_id] = sorted(path.name for path in out.iterdir()
+                                          if path.is_file() and is_output_name(path.name))
+                except OSError:
+                    fmap[job_id] = []
+            else:
+                fmap[job_id] = []
+        return list(fmap[job_id])
 
     def _resume(self) -> None:
         """Jobs live on disk: a restart must not orphan queued work or lie about a run it killed."""
@@ -1125,17 +1149,29 @@ class JobStore:
         """Output names for a finished row in the review list, cached with the snapshot so a
         4 s poll does not iterdir every job's out/ directory again."""
         with self._cache_lock:
-            snap = self._snapshot()
-            fmap = snap.setdefault("files", {})
-            if job_id not in fmap:
-                try:
-                    self._read(job_id)
-                    out = self.root / job_id / "out"
-                    fmap[job_id] = sorted(path.name for path in out.iterdir()
-                                          if path.is_file() and is_output_name(path.name))
-                except (OSError, ValueError):
-                    fmap[job_id] = []
-            return list(fmap[job_id])
+            snap = self._snapshot_locked()
+            return self._snapshot_files_locked(snap, job_id)
+
+    def review_page(self, first_ids: list[str] | None = None) -> dict:
+        """The whole /api/reviews payload from ONE snapshot acquisition.
+
+        queue, file lists, reviews and reasons all come from the same lock hold, so a poll
+        does one signature scan and never re-enters the snapshot per row."""
+        first = [str(x) for x in (first_ids or [])]
+        with self._cache_lock:
+            snap = self._snapshot_locked()
+            jobs = [job for job in snap["jobs"]
+                    if job.get("status") in ("succeeded", "failed")]
+            jobs.sort(key=lambda job: ((job.get("created_at") or ""), job.get("id") or ""),
+                      reverse=True)
+            queue = []
+            for job in jobs:
+                row = dict(job)
+                row["files"] = self._snapshot_files_locked(snap, row.get("id") or "")
+                queue.append(row)
+            return {"reviews": [dict(row) for row in snap["reviews"]],
+                    "reasons": [dict(group) for group in snap["reasons"]],
+                    "shadow_first": first, "queue": queue}
 
     def file_path(self, job_id: str, name: str) -> Path | None:
         self._read(job_id)
@@ -1654,13 +1690,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 page = REPO / "web" / "index.html"
                 return self._bytes(page.read_bytes(), "text/html; charset=utf-8")
             if path == "/api/reviews":
-                first = review_shadow_ids()
-                queue = store.review_queue(first)
-                for row in queue:
-                    row["files"] = store.snapshot_files(row["id"])
-                reviews = store.reviews()
-                return self._json({"reviews": reviews, "reasons": store.review_reasons(reviews),
-                                   "shadow_first": first, "queue": queue})
+                return self._json(store.review_page(review_shadow_ids()))
             if path == "/api/review-reasons":
                 return self._json({"reasons": store.review_reasons()})
             bundle_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/bundle\.zip", path)

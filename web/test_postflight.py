@@ -198,6 +198,31 @@ class PostflightPanelsTest(unittest.TestCase):
                             for f in metrics["failures"]), metrics["failures"])
         self.assertEqual(len(metrics["failures"]), 1, metrics["failures"])
 
+    def test_stray_edge_pixel_does_not_stretch_the_panel_bbox(self):
+        """th-e5s (el_comms_2 panel 09): a 1-px MOSS edge noise pixel (9,3,4) on a flat
+        black background stretched the bbox to the whole tile while the object masks
+        overlapped at 0.85; the crop-resize scored 0.137 and failed a good sheet."""
+        panels = [(100, 100, 400, 400)] * 4
+        img = sheet(panels, (0, 0, 0))
+        row, col = divmod(3, 4)
+        img[row * 512 + 511, col * 512 + 0] = (9, 3, 4)  # just over the 8-level key
+        img[row * 512 + 511, col * 512 + 1] = (0, 0, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            Image.fromarray(img).save(out / "moss.png")
+            Image.fromarray(depth_for(panels)).save(out / "depth.png")
+            view = np.full((300, 400, 3), (69, 69, 75), dtype=np.uint8)
+            view[50:250, 100:300] = (120, 120, 120)
+            for name in ("view_045.png", "view_135.png", "view_225.png"):
+                Image.fromarray(view).save(out / name)
+            raw_panel = postflight._panel_mask(img[0:512, 1536:2048].astype(np.int16), 48)
+            metrics = postflight.correspondence(out)
+        self.assertGreater(raw_panel.sum(), 0)
+        self.assertTrue(raw_panel[511, 0], "fixture must make the stray pixel part of the raw mask")
+        self.assertTrue(metrics["ok"], metrics["failures"])
+        p3 = [r for r in metrics["panels"] if r["panel"] == 3][0]
+        self.assertGreater(p3["iou"], 0.9)
+
     def test_missing_depth_sheet_fails_the_correspondence_check(self):
         panels = [(100, 100, 400, 400)] * 4
         img = sheet(panels, (7, 9, 12))

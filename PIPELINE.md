@@ -238,6 +238,20 @@ prompt scored higher on gradient energy (0.0053 vs 0.0048) and looked worse — 
 rewards grime, the eye rewards coherence. Short prompts also *add* structure the geometry
 lacks (a speaker grille appeared that the long prompt never got drawn).
 
+**Separate thin parts must be described as separate thin parts.** When the geometry is
+two or more thin parallel strips (a 1.1 m x 1.2 cm bar is 2-4 px wide in a fitted 512
+tile), the shared hardware boilerplate ("painted steel ... spaceship hardware") wins:
+MOSS draws an equipment panel filling the box between the rails and the same-camera
+panel gate rejects every panel. Measured on `desk_commander:obj_trim` (th-47l, job
+`8e1de5e7cb06`, 5/5 attempts failed, panel IoU 0.04-0.09, moss 10-35% of tile vs depth
+0.9-1.9%): naming the pieces in the description ("two separate long thin ... bars with a
+gap between them and nothing between the bars (only the two thin strips, not a panel)")
+took 6/10 panels over the 0.20 floor at the same seed; adding `cabinet, panel, plate,
+box, filled rectangle, solid surface, door, wall` to the negative took 10/10 (min panel
+IoU 0.346). Dilating the depth strokes +6 px alone did not (5/10). If a strip assembly
+does not need its own texture, merging it into the part it sits on is the cheaper
+source fix.
+
 ## Cost and throughput
 
 Measured per model on this pod: prep ~3 s, 16 depth views ~5 s, **MOSS 94-110 s**,

@@ -64,13 +64,64 @@ def _mask_from_bg(arr: np.ndarray, bg: np.ndarray, tol: int) -> np.ndarray:
     return np.abs(arr - bg).max(axis=2) > tol
 
 
+def _drop_specks(mask: np.ndarray, min_pixels: int = 4) -> np.ndarray:
+    """Drop tiny 8-connected noise clusters (measured 1-px MOSS edge noise) before bbox crop.
+
+    th-e5s (el_comms_2): one stray pixel at the panel corner (value (9,3,4) against a
+    flat black background, just over the 8-level key) stretched panel 09's bbox from
+    the object (43..468 x 170..341) to the whole tile (0..468 x 168..511); the crop
+    resize then compared mismatched crops and scored IoU 0.137 where the same-pixel
+    masks overlap at 0.854. A bbox that one noise pixel can move is not a measurement.
+    """
+    if not mask.any():
+        return mask
+    h, _ = mask.shape
+    runs = []  # (row, x0, x1) horizontal True runs; union adjacent rows' overlapping runs
+    for y in range(h):
+        row = mask[y]
+        if not row.any():
+            continue
+        d = np.diff(np.concatenate(([False], row, [False])).astype(np.int8))
+        for x0, x1 in zip(np.where(d == 1)[0].tolist(), np.where(d == -1)[0].tolist()):
+            runs.append((y, x0, x1))
+    parent = list(range(len(runs)))
+    size = [x1 - x0 for _, x0, x1 in runs]
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    byrow = {}
+    for i, (y, _, _) in enumerate(runs):
+        byrow.setdefault(y, []).append(i)
+    for y, idxs in byrow.items():
+        prev = byrow.get(y - 1) or []
+        for i in idxs:
+            _, a0, a1 = runs[i]
+            for j in prev:
+                _, b0, b1 = runs[j]
+                if a0 <= b1 and b0 <= a1:
+                    ri, rj = find(i), find(j)
+                    if ri != rj:
+                        parent[ri] = rj
+                        size[rj] += size[ri]
+    out = np.zeros_like(mask, dtype=bool)
+    for i, (y, x0, x1) in enumerate(runs):
+        if size[find(i)] >= min_pixels:
+            out[y, x0:x1] = True
+    return out
+
+
 def _crop_resize(mask: np.ndarray, size: int = 128) -> tuple[np.ndarray, int]:
-    ys, xs = np.where(mask)
+    clean = _drop_specks(mask)
+    ys, xs = np.where(clean)
     if len(ys) == 0:
         return np.zeros((size, size), dtype=bool), 0
-    crop = mask[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    crop = clean[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
     img = Image.fromarray((crop * 255).astype(np.uint8)).resize((size, size), Image.BILINEAR)
-    return (np.asarray(img) > 127), int(mask.sum())
+    return (np.asarray(img) > 127), int(clean.sum())
 
 
 def _panel_mask(pan: np.ndarray, band: int = LABEL_BAND) -> np.ndarray:

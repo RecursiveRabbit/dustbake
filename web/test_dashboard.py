@@ -1720,6 +1720,45 @@ class DashboardTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_concurrent_fragment_requests_share_one_render_and_skip_payload_build(self):
+        """30 tabs waking on one SSE revision must not each rebuild the 200-job payload."""
+        import render
+        self._new_mock_job("single-flight fixture")
+        render_calls = {"n": 0}
+        view_calls = {"n": 0}
+        original_render = render.render_page
+        original_view = self.store.view_snapshot
+        def counted_render(snapshot):
+            render_calls["n"] += 1
+            time.sleep(0.05)
+            return original_render(snapshot)
+        def counted_view(first_ids=None):
+            view_calls["n"] += 1
+            return original_view(first_ids)
+        render.render_page = counted_render
+        self.store.view_snapshot = counted_view
+        results = []
+        try:
+            def fetch():
+                status, headers, body = self.get_with_headers("/fragment/jobs", {"Accept-Encoding": "gzip"})
+                results.append((status, headers.get("ETag"), gzip.decompress(body)))
+            threads = [threading.Thread(target=fetch) for _ in range(10)]
+            for t in threads: t.start()
+            for t in threads: t.join(timeout=10)
+            self.assertEqual(len(results), 10)
+            self.assertTrue(all(r[0] == 200 for r in results))
+            self.assertEqual(len({r[2] for r in results}), 1)
+            self.assertEqual(render_calls["n"], 1, "one revision change must render once")
+            self.assertEqual(view_calls["n"], 1, "cache hits must not rebuild the snapshot payload")
+            for _ in range(5):
+                st, h, body = self.get_with_headers("/fragment/jobs")
+                self.assertEqual(st, 200)
+            self.assertEqual(render_calls["n"], 1)
+            self.assertEqual(view_calls["n"], 1)
+        finally:
+            render.render_page = original_render
+            self.store.view_snapshot = original_view
+
     def test_revision_is_monotonic_across_store_writes_and_disk_changes(self):
         """Store revision = status signature + writes, monotonic."""
         rev0 = self.store.revision()

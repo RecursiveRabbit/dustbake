@@ -55,7 +55,7 @@ details.accept-box button { margin-top:0; width:max-content; }
 </style>
 </head>
 <body>
-<main>
+<main id="surface" data-revision="{{REVISION}}">
 <header>
   <div><h1>Dustbake</h1><p class="muted">The work surface: bake, inspect, review, download, and call the API.</p></div>
   <nav><a href="#runs">runs / review ↧</a> · <a href="./open.html">open work ↗</a> · <a href="./renders.html">successful renders ↗</a> · <a href="http://100.64.0.1:3005/lark/dustbake">source repository ↗</a></nav>
@@ -81,11 +81,11 @@ details.accept-box button { margin-top:0; width:max-content; }
 <section class="card">
   <h2>Service</h2>
   <dl>
-    <dt>Repo head</dt><dd id="repo-head">reading…</dd>
-    <dt>Pipeline binary</dt><dd id="binary">reading…</dd>
-    <dt>Worker</dt><dd id="worker">reading…</dd>
-    <dt>Jobs</dt><dd id="job-counts">reading…</dd>
-    <dt>Mode</dt><dd id="mode">reading…</dd>
+    <dt>Repo head</dt><dd id="repo-head">{{REPO_HEAD}}</dd>
+    <dt>Pipeline binary</dt><dd id="binary">{{BINARY}}</dd>
+    <dt>Worker</dt><dd id="worker">{{WORKER}}</dd>
+    <dt>Jobs</dt><dd id="job-counts">{{JOB_COUNTS}}</dd>
+    <dt>Mode</dt><dd id="mode">{{MODE}}</dd>
   </dl>
 </section>
 </div>
@@ -93,13 +93,17 @@ details.accept-box button { margin-top:0; width:max-content; }
 <section class="card" id="runs">
   <h2>Runs / review <button class="secondary" id="refresh" type="button">Refresh</button></h2>
   <p class="muted">Finished runs, newest first. Rate with <b>accept</b> or <b>reject</b> + a reason (previous reasons in the dropdown, or Other…). A reject opens a reason ticket; an accept is rating-only — lifecycle acceptance below stays reader-token.</p>
-  <p class="muted" id="summary">reading…</p>
-  <div id="jobs"><p class="muted">Reading runs…</p></div>
+  <div id="runs-fragment">
+{{FRAGMENT}}
+  </div>
 </section>
 
 <section class="card">
   <h2>Documented API</h2>
-<pre>GET  /api/health
+<pre>GET  /
+GET  /fragment/jobs        (server-rendered runs fragment; ETag / 304)
+GET  /api/events           (SSE revision stream: event: revision, data: &lt;rev&gt;)
+GET  /api/health
 GET  /api/info
 GET  /api/jobs
 POST /api/jobs             { filename, description, views, atlas, data_b64, control, seed_requested, moss_prefix, moss_neg, moss_enrich }
@@ -130,275 +134,127 @@ const api = async (path, options = {}) => {
   if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
   return value;
 };
-const setText = (id, value) => { $(id).textContent = value; };
-const el = (tag, text) => { const node = document.createElement(tag); if (text !== undefined) node.textContent = text; return node; };
-const fileUrl = (job, name) => `/api/jobs/${job.id}/files/${encodeURIComponent(name)}`;
-
-function fmtPostflight(job) {
-  if (job.postflight === null || job.postflight === undefined) return 'postflight: null';
-  const pf = job.postflight;
-  const rows = (pf.panels && pf.panels.length) ? pf.panels : (pf.views || []);
-  const ious = rows.map(v => (v.iou === null || v.iou === undefined) ? '—' : Number(v.iou).toFixed(3)).join(' / ');
-  const failures = (pf.failures || []).length;
-  return `postflight: ${pf.ok ? 'ok' : 'failed'} · IoUs ${ious || '—'} · failures ${failures}` +
-    (failures ? ` (${(pf.failures || []).join('; ')})` : '');
-}
-
-function renderCard(job, shadowFirst, reasons) {
-  const box = el('article'); box.className = 'job'; box.id = 'job-' + job.id; box.dataset.job = job.id;
-  const head = el('div'); head.className = 'job-head';
-  head.append(el('strong', job.id), el('span', job.filename));
-  const reqState = (job.request || {}).state || job.status;
-  const stateText = ({
-    repair_queue: 'in repair queue', needs_work: 'needs pipeline/prompt/source work',
-    re_running: 're-running', updated: 'updated / succeeded', generated_unverified: 'succeeded · awaiting review',
-    achieved: 'achieved', superseded: 'superseded', received: 'received', running: 'running'
-  })[reqState] || reqState;
-  const status = el('span', stateText); status.className = 'badge'; head.append(status);
-  const runBadge = el('span', 'run: ' + job.status); runBadge.className = 'badge'; head.append(runBadge);
-  if (shadowFirst.has(job.id)) { const s = el('span', 'shadow candidate'); s.className = 'badge shadow'; head.append(s); }
-  if (job.control) { const c = el('span', 'control: ' + job.control); c.className = 'badge'; head.append(c); }
-  box.append(head);
-  box.append(el('p', 'Prompt / description: ' + job.description)); box.lastChild.className = 'prompt';
-
-  const meta = el('p'); meta.className = 'meta';
-  meta.append(`${job.views} views · atlas ${job.atlas} · created ${job.created_at}` +
-    (job.seed !== undefined && job.seed !== null ? ` · seed ${job.seed}${job.seed_pinned ? ' (pinned)' : ''}` : '') +
-    (job.seed_requested !== undefined && job.seed_requested !== null ? ` · seed_requested ${job.seed_requested}` : ''));
-  box.append(meta);
-  box.append(el('p', fmtPostflight(job))); box.lastChild.className = 'meta';
-  box.append(el('p', `request: ${reqState} · attempts ${job.attempts || 1}/${
-    (job.request || {}).attempt_cap || 5}` +
-    ((job.request || {}).reason ? ` — ${job.request.reason}` : '') +
-    (job.successor ? ` · successor ${job.successor}` : ''))); box.lastChild.className = 'meta';
-  if (job.successor) {
-    const succ = el('p'); succ.className = 'meta';
-    const a = el('a', 'new attempt / successor: ' + job.successor + ' ↗');
-    a.href = '#job-' + job.successor; succ.append(a); box.append(succ);
-  }
-  const g = job.grade || {};
-  box.append(el('p', g.graded ? `graded at ${g.graded_at || '—'}` : 'not graded')); box.lastChild.className = 'meta';
-
-  const files = job.files || [];
-  const sources = ['moss.png', 'depth.png'].filter(n => files.includes(n));
-  if (sources.length) {
-    const sgrid = el('div'); sgrid.className = 'sources';
-    for (const name of sources) {
-      const fig = el('figure');
-      const img = el('img'); img.loading = 'lazy'; img.alt = `${job.id} — ${name}`; img.src = fileUrl(job, name);
-      const cap = name === 'moss.png' ? 'moss.png — generated sheet (MOSS output)' : 'depth.png — depth input';
-      fig.append(img, el('figcaption', cap)); sgrid.append(fig);
-    }
-    box.append(sgrid);
-  }
-  const views = files.filter(n => /^view_\d{3}\.png$/i.test(n)).sort().slice(0, 4);
-  const shots = views.length ? views : files.filter(n => /^thumb_\d{3}\.jpg$/i.test(n)).sort().slice(0, 4);
-  const grid = el('div'); grid.className = 'views';
-  for (const name of shots) {
-    const fig = el('figure');
-    const img = el('img'); img.loading = 'lazy'; img.alt = `${job.id} — ${name}`; img.src = fileUrl(job, name);
-    fig.append(img, el('figcaption', name.replace(/\.[^.]+$/, ''))); grid.append(fig);
-  }
-  box.append(grid);
-
-  const mp = el('details'); mp.className = 'moss-params';
-  mp.append(el('summary', (job.moss_prompt !== undefined && job.moss_prompt !== null)
-    ? 'MOSS prompt + NEG (verbatim)' : 'MOSS prompt not recorded (pre-addendum job)'));
-  if (job.moss_prompt !== undefined && job.moss_prompt !== null) {
-    mp.append(el('div', 'MOSS prompt sent:')); mp.append(el('pre', job.moss_prompt));
-  }
-  if (job.moss_neg !== undefined && job.moss_neg !== null) {
-    mp.append(el('div', 'NEG:')); mp.append(el('pre', job.moss_neg));
-  }
-  if (job.moss_source || job.moss_generator) {
-    mp.append(el('div', 'Generator / pointers:'));
-    mp.append(el('pre', JSON.stringify({ source: job.moss_source || null, generator: job.moss_generator || null,
-      seed: job.seed !== undefined ? job.seed : null, seed_pinned: job.seed_pinned === true }, null, 1)));
-  }
-  box.append(mp);
-
-  const links = el('p'); links.className = 'meta';
-  const viewer = el('a', 'open in 3D viewer ↗'); viewer.href = `/viewer.html?id=${encodeURIComponent(job.id)}`;
-  viewer.target = '_blank'; viewer.rel = 'noopener'; links.append(viewer);
-  links.append(' · ');
-  const apiLink = el('a', 'job API'); apiLink.href = `/api/jobs/${encodeURIComponent(job.id)}`; links.append(apiLink);
-  if (files.includes('spin.gif')) {
-    links.append(' · ');
-    const spin = el('a', 'spin.gif'); spin.href = fileUrl(job, 'spin.gif');
-    spin.target = '_blank'; spin.rel = 'noopener'; links.append(spin);
-  }
-  if (g.graded) { links.append(' · '); const gr = el('a', 'grade record'); gr.href = g.url || `/api/jobs/${job.id}/grade`; links.append(gr); }
-  box.append(links);
-
-  // Restored after the Runs+Review merge: every job file stays downloadable from the card.
-  if (files.length) {
-    const fl = el('p'); fl.className = 'meta files';
-    fl.append(el('span', 'files: '));
-    const ordered = files.slice().sort((a, b) => (b.endsWith('.glb') - a.endsWith('.glb')) || a.localeCompare(b));
-    for (const name of ordered) {
-      if (fl.childNodes.length > 1) fl.append(' · ');
-      const a = el('a', name); a.href = fileUrl(job, name); fl.append(a);
-    }
-    box.append(fl);
-  }
-
-  if (job.review) {
-    const last = el('p', `last review: ${job.review.rating} by ${job.review.by || '—'} at ${job.review.at}` +
-      (job.review.reason ? ` — ${job.review.reason}` : '') +
-      (job.review.corrections ? ` · corrections: ${job.review.corrections}` : '') +
-      (job.review.count > 1 ? ` (${job.review.count} reviews)` : ''));
-    last.className = 'last'; box.append(last);
-  }
-
-  if (job.status === 'succeeded' || job.status === 'failed') {
-    const form = el('form'); form.className = 'review-form';
-    const lbl1 = el('label', 'Rating'); lbl1.htmlFor = `rating-${job.id}`;
-    const sel = el('select'); sel.id = `rating-${job.id}`; sel.name = 'rating';
-    for (const v of ['accept', 'reject']) { const o = el('option', v); o.value = v; sel.append(o); }
-    const lbl2 = el('label', 'Reason'); lbl2.htmlFor = `reason-${job.id}`;
-    const reasonSel = el('select'); reasonSel.id = `reason-${job.id}`; reasonSel.name = 'reason';
-    const placeholder = el('option', 'Choose a reason…'); placeholder.value = ''; reasonSel.append(placeholder);
-    for (const r of (reasons || [])) {
-      const opt = el('option', `${r.reason} (${r.count})`); opt.value = r.reason; reasonSel.append(opt);
-    }
-    const otherOpt = el('option', 'Other…'); otherOpt.value = '__other__'; reasonSel.append(otherOpt);
-    const reason = el('input'); reason.id = `reason-other-${job.id}`; reason.maxLength = 1000;
-    reason.placeholder = 'type a new reason'; reason.hidden = true;
-    reasonSel.addEventListener('change', () => { reason.hidden = reasonSel.value !== '__other__'; });
-    const reasonWrap = el('div'); reasonWrap.append(reasonSel, reason);
-    const lbl3 = el('label', 'Corrections / notes'); lbl3.htmlFor = `corrections-${job.id}`;
-    const corrections = el('textarea'); corrections.id = `corrections-${job.id}`; corrections.maxLength = 1000;
-    corrections.placeholder = 'what should be corrected (optional)';
-    const lbl4 = el('label', 'By'); lbl4.htmlFor = `by-${job.id}`;
-    const by = el('input'); by.id = `by-${job.id}`; by.maxLength = 80; by.placeholder = 'your name';
-    by.value = reviewBy || '';
-    const actions = el('div'); actions.className = 'actions';
-    const submit = el('button', 'Submit review'); submit.type = 'submit';
-    const msg = el('span'); msg.className = 'status-msg';
-    actions.append(submit, msg);
-    form.append(lbl1, sel, lbl2, reasonWrap, lbl3, corrections, lbl4, by, actions);
-    form.addEventListener('input', () => { box.dataset.dirty = '1'; });
-    form.addEventListener('change', () => { box.dataset.dirty = '1'; });
-    form.addEventListener('submit', async (ev) => {
-      ev.preventDefault();
-      reviewBy = by.value.trim();
-      const reasonValue = reasonSel.value === '__other__' ? reason.value.trim() : reasonSel.value;
-      if (!reasonValue) { msg.textContent = 'choose a reason or pick Other… and type one'; return; }
-      submit.disabled = true; msg.textContent = 'saving…';
-      try {
-        await api(`/api/jobs/${encodeURIComponent(job.id)}/review`, {
-          method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
-          body: JSON.stringify({ rating: sel.value, reason: reasonValue, corrections: corrections.value, by: by.value }),
-        });
-        box.dataset.dirty = ''; msg.textContent = 'saved';
-        await refresh();
-      } catch (error) { msg.textContent = 'error: ' + error.message; submit.disabled = false; }
-    });
-    box.append(form);
-  }
-
-  if (job.status === 'succeeded') {
-    const accepts = (job.request || {}).acceptance;
-    if (accepts) {
-      const line = el('p', `✔ accepted by ${accepts.reader} — ${accepts.evidence} (${accepts.at})`);
-      line.className = 'flag-line'; line.style.borderLeftColor = 'var(--accent)'; line.style.color = 'var(--ink)';
-      box.append(line);
-    }
-    const accDetails = document.createElement('details'); accDetails.className = 'accept-box';
-    const accSummary = el('summary', accepts ? 'Accept again' : 'Accept this generation (reader token)');
-    accDetails.append(accSummary);
-    const accForm = document.createElement('form');
-    accForm.addEventListener('input', () => { box.dataset.dirty = '1'; });
-    accForm.addEventListener('change', () => { box.dataset.dirty = '1'; });
-    const accToken = el('input'); accToken.type = 'password'; accToken.autocomplete = 'off';
-    accToken.placeholder = 'Reader token (Authorization: Bearer …)'; accToken.required = true;
-    const accEvidence = el('textarea'); accEvidence.placeholder = 'What you read (the evidence: views, numbers, grader record)…';
-    accEvidence.maxLength = 2000; accEvidence.required = true;
-    const accButton = el('button', 'Record acceptance'); accButton.type = 'submit';
-    accForm.append(accToken, accEvidence, accButton);
-    accForm.addEventListener('submit', async (event) => {
-      event.preventDefault(); accButton.disabled = true;
-      try {
-        await api(`/api/jobs/${encodeURIComponent(job.id)}/accept`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest',
-                     'Authorization': 'Bearer ' + accToken.value.trim() },
-          body: JSON.stringify({ evidence: accEvidence.value }),
-        });
-        box.dataset.dirty = '';
-        await refresh();
-      } catch (error) {
-        accButton.disabled = false;
-        accEvidence.setCustomValidity(String(error.message || error)); accEvidence.reportValidity();
-      }
-    });
-    accDetails.append(accForm); box.append(accDetails);
-  }
-  return box;
-}
+const setText = (id, value) => { const node = $(id); if (node) node.textContent = value; };
 
 let reviewBy = '';
-const cards = new Map();   // job id -> {sig, node}
-function jobSignature(job, reasons) {
-  return JSON.stringify([job.id, job.status, job.filename, job.description, job.control, job.views, job.atlas,
-    job.created_at, job.seed, job.seed_pinned, job.seed_requested, job.postflight, job.grade, job.files,
-    job.request, job.review, job.successor, job.attempts, job.moss_prompt, job.moss_neg, job.moss_source,
-    job.moss_generator, job.flag, reasons]);
+let currentRevision = $('surface').dataset.revision;
+let pendingRevision = null;
+let swapping = false;
+let swapQueued = false;
+
+// The server renders the fragment; the browser only swaps it on a revision change.
+// Never clobber a form someone is typing in (same guard as before, now around the swap).
+function fragmentProtected() {
+  const jobsEl = $('jobs');
+  if (!jobsEl) return false;
+  if (jobsEl.contains(document.activeElement)) return true;
+  return Array.from(jobsEl.querySelectorAll('.job')).some((card) => card.dataset.dirty === '1');
 }
 
-let refreshActive = false;
-let refreshQueued = false;
-async function refresh() {
-  // One refresh at a time: a slow API must never stack a new poll on every 4 s tick.
-  if (refreshActive) { refreshQueued = true; return; }
-  refreshActive = true;
+async function swapFragment() {
+  if (document.hidden) return;
+  if (fragmentProtected()) return;
+  if (swapping) { swapQueued = true; return; }
+  swapping = true;
   try {
-  try {
-    const health = await api('/api/health');
-    setText('repo-head', health.repo_head);
-    setText('binary', health.binary_present ? 'present' : 'missing');
-    setText('worker', health.worker_alive ? 'alive' : 'stopped');
-    setText('job-counts', Object.entries(health.jobs).map(([k, v]) => `${k} ${v}`).join(' · '));
-    setText('mode', health.mock ? 'mock executor (no model)' : 'real pipeline');
-  } catch (error) { setText('notice', error.message); }
-  try {
-    const data = await api('/api/reviews');
-    const queue = data.queue || [];
-    const reasons = data.reasons || [];
-    const shadowFirst = new Set(data.shadow_first || []);
-    const jobsEl = $('jobs');
-    $('summary').textContent = `${queue.length} finished runs · newest first · ${shadowFirst.size} shadow candidates · ${(data.reviews || []).length} reviews recorded`;
-    if (!queue.length) {
-      cards.clear(); jobsEl.replaceChildren(el('p', 'No finished runs yet.'));
-      return;
+    const response = await fetch('/fragment/jobs', {headers: {'Accept': 'text/html'}, cache: 'no-store'});
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const html = await response.text();
+    $('runs-fragment').innerHTML = html;
+    const etag = (response.headers.get('ETag') || '').replace(/"/g, '');
+    if (etag) currentRevision = etag;
+    pendingRevision = null;
+    for (const input of document.querySelectorAll('#jobs input[name="by"]')) {
+      if (!input.value && reviewBy) input.value = reviewBy;
     }
-    const desired = [];
-    for (const job of queue) {
-      const sig = jobSignature(job, reasons);
-      const existing = cards.get(job.id);
-      // Do not rebuild a card while its review/accept form is focused or dirty (typing is safe).
-      const protectedCard = existing && (existing.node.contains(document.activeElement) || existing.node.dataset.dirty === '1');
-      let entry = existing;
-      if (!existing || (existing.sig !== sig && !protectedCard)) {
-        const node = renderCard(job, shadowFirst, reasons);
-        entry = {sig, node};
-        cards.set(job.id, entry);
-      }
-      desired.push(entry.node);
-    }
-    const keep = new Set(desired);
-    for (const child of Array.from(jobsEl.children)) if (!keep.has(child)) child.remove();
-    desired.forEach((node, idx) => {
-      const current = jobsEl.children[idx];
-      if (current !== node) jobsEl.insertBefore(node, current || null);
-    });
-    for (const id of Array.from(cards.keys())) if (!queue.some(j => j.id === id)) cards.delete(id);
-  } catch (error) { $('summary').textContent = 'could not read /api/reviews: ' + error.message; }
+  } catch (error) {
+    setText('summary', 'could not refresh runs: ' + error.message);
   } finally {
-    refreshActive = false;
-    if (refreshQueued) { refreshQueued = false; setTimeout(refresh, 0); }
+    swapping = false;
+    if (swapQueued) { swapQueued = false; setTimeout(swapFragment, 0); }
   }
 }
+
+const events = new EventSource('/api/events?since=' + encodeURIComponent(currentRevision));
+events.addEventListener('revision', (event) => {
+  if (!event.data || event.data === currentRevision) return;
+  pendingRevision = event.data;
+  if (!document.hidden) swapFragment();
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && pendingRevision) swapFragment();
+});
+document.addEventListener('focusout', () => {
+  setTimeout(() => { if (pendingRevision) swapFragment(); }, 0);
+});
+
+$('runs-fragment').addEventListener('input', (event) => {
+  const card = event.target.closest('.job');
+  if (card) card.dataset.dirty = '1';
+  if (event.target.name === 'by') reviewBy = event.target.value.trim();
+});
+$('runs-fragment').addEventListener('change', (event) => {
+  const card = event.target.closest('.job');
+  if (card) card.dataset.dirty = '1';
+  if (event.target.matches('select[name="reason"]')) {
+    const other = event.target.parentElement.querySelector('input[name="reason_other"]');
+    if (other) other.hidden = event.target.value !== '__other__';
+  }
+});
+$('runs-fragment').addEventListener('submit', async (event) => {
+  const form = event.target.closest('form');
+  if (!form) return;
+  const card = form.closest('.job');
+  const jobId = card && card.dataset.job;
+  if (!jobId) return;
+  event.preventDefault();
+  if (form.classList.contains('review-form')) {
+    const sel = form.querySelector('select[name="rating"]');
+    const reasonSel = form.querySelector('select[name="reason"]');
+    const reasonOther = form.querySelector('input[name="reason_other"]');
+    const corrections = form.querySelector('textarea[name="corrections"]');
+    const by = form.querySelector('input[name="by"]');
+    const submit = form.querySelector('button[type="submit"]');
+    const msg = form.querySelector('.status-msg');
+    const reasonValue = reasonSel.value === '__other__' ? reasonOther.value.trim() : reasonSel.value;
+    if (!reasonValue) { msg.textContent = 'choose a reason or pick Other… and type one'; return; }
+    reviewBy = by.value.trim();
+    submit.disabled = true; msg.textContent = 'saving…';
+    try {
+      await api(`/api/jobs/${encodeURIComponent(jobId)}/review`, {
+        method: 'POST', headers: {'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'},
+        body: JSON.stringify({rating: sel.value, reason: reasonValue, corrections: corrections.value, by: by.value}),
+      });
+      card.dataset.dirty = '';
+      msg.textContent = 'saved';
+      if (card.contains(document.activeElement)) document.activeElement.blur();
+      pendingRevision = 'saved';
+      await swapFragment();
+    } catch (error) { msg.textContent = 'error: ' + error.message; submit.disabled = false; }
+    return;
+  }
+  if (form.classList.contains('accept-form')) {
+    const token = form.querySelector('input[name="token"]');
+    const evidence = form.querySelector('textarea[name="evidence"]');
+    const submit = form.querySelector('button[type="submit"]');
+    submit.disabled = true;
+    try {
+      await api(`/api/jobs/${encodeURIComponent(jobId)}/accept`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest',
+                  'Authorization': 'Bearer ' + token.value.trim()},
+        body: JSON.stringify({evidence: evidence.value}),
+      });
+      card.dataset.dirty = '';
+      if (card.contains(document.activeElement)) document.activeElement.blur();
+      pendingRevision = 'saved';
+      await swapFragment();
+    } catch (error) {
+      submit.disabled = false;
+      evidence.setCustomValidity(String(error.message || error)); evidence.reportValidity();
+    }
+  }
+});
 
 $('bake-form').addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -422,16 +278,12 @@ $('bake-form').addEventListener('submit', async (event) => {
         views: Number($('views').value), atlas: Number($('atlas').value), data_b64: data})
     });
     setText('notice', `Queued ${job.id}. It will appear below when finished.`);
-    await refresh();
+    pendingRevision = 'queued';
+    await swapFragment();
   } catch (error) { setText('notice', error.message); }
   finally { button.disabled = false; }
 });
-$('refresh').addEventListener('click', refresh);
-refresh();
-setTimeout(function poll() {
-  if (!document.hidden) refresh();
-  setTimeout(poll, 4000);
-}, 4000);
+$('refresh').addEventListener('click', () => { pendingRevision = 'manual'; swapFragment(); });
 </script>
 </body>
 </html>

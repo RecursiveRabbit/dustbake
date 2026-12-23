@@ -1393,6 +1393,10 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(status, 202)
         self.assertEqual(job["moss_enrich_override"], "parts")
         self.wait(job["id"])
+        status, cam_job = self.json_request("/api/jobs", "POST", dict(base, moss_enrich="camera"), origin=self.base)
+        self.assertEqual(status, 202)
+        self.assertEqual(cam_job["moss_enrich_override"], "camera")
+        self.wait(cam_job["id"])
         _, view = self.json_request(f"/api/jobs/{job['id']}")
         self.assertEqual(view["moss_enrich_override"], "parts")
         saved_popen = dd.subprocess.Popen; saved_bin = dd.DUSTBAKE_BIN

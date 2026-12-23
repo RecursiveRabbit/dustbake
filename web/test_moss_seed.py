@@ -53,6 +53,26 @@ class MossSeedTest(unittest.TestCase):
             self.assertEqual(prompt3, m.POS)
             self.assertEqual(source3, "moss_depth.POS")
 
+    def test_camera_projection_prompt_variant_is_opt_in(self):
+        m = load_moss_one()
+        prompt, source = m.moss_prompt_text("a worn grey fabric office chair", {}, mode="camera")
+        self.assertEqual(prompt, m.PROMPT_TEMPLATE_CAMERA % "a worn grey fabric office chair")
+        self.assertIn("Orthographic camera projections of one low poly game asset", prompt)
+        self.assertIn("low poly", prompt)
+        self.assertNotIn("detailed", prompt)
+        self.assertIn("Asset Description: a worn grey fabric office chair", prompt)
+        self.assertEqual(source, "moss_one.py:camera_template")
+        via_env, src_env = m.moss_prompt_text("a chair", {"MOSS_ENRICH": "camera"})
+        self.assertEqual((via_env, src_env), (m.PROMPT_TEMPLATE_CAMERA % "a chair", "moss_one.py:camera_template"))
+        # default stays the settled template
+        default, _ = m.moss_prompt_text("a chair", {})
+        self.assertEqual(default, m.PROMPT_TEMPLATE % "a chair")
+        self.assertIn("Multiple angles of a detailed textured game asset", default)
+        # a full prompt is passed through untouched; empty description still falls back to POS
+        full = m.PROMPT_TEMPLATE_CAMERA % "a chair"
+        self.assertEqual(m.moss_prompt_text(full, {}, mode="camera"), (full, "moss_one.py"))
+        self.assertEqual(m.moss_prompt_text("", {}, mode="camera")[0], m.POS)
+
     def test_graph_uses_optional_neg_override_and_defaults_unchanged(self):
         m = load_moss_one()
         g_default = m.graph("depth.png")

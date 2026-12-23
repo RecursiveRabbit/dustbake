@@ -30,12 +30,13 @@ from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 import asset_facts
 import failure_classifier
 import grading
+import render
 import repairs
 import ticketing
 
@@ -50,6 +51,9 @@ MOSS_PREFLIGHT_TTL = 60.0
 # and immediate invalidation on store writes; this TTL only bounds records changed by an
 # unknown path. It must outlive the 4 s page poll or every poll pays a cold rebuild.
 SNAPSHOT_TTL_S = float(os.environ.get("DUSTBAKE_SNAPSHOT_TTL", "10.0"))
+# SSE keepalive (comment line) and the single shared revision watcher interval.
+SSE_KEEPALIVE_S = float(os.environ.get("DUSTBAKE_SSE_KEEPALIVE", "15.0"))
+REVISION_WATCH_S = float(os.environ.get("DUSTBAKE_REVISION_WATCH_S", "1.0"))
 BLEND_PY = os.environ.get("DUSTBAKE_BPY", "/home/sexton/blender/venv/bin/python")
 SCULTA_BIN = os.environ.get("DUSTBAKE_SCULTA", "/home/sexton/dustbake-api/bin/sculta")
 MAX_JSON = 70 * 1024 * 1024
@@ -272,12 +276,20 @@ class JobStore:
 
     def _init_cache(self) -> None:
         self._cache_lock = threading.RLock()
+        self._rev_cond = threading.Condition(self._cache_lock)
         self._cache: dict | None = None
+        # Monotonic revision of the view: +1 on every store write and on every
+        # status-signature change seen from disk. Pages, fragments and the SSE
+        # stream are keyed by it.
+        self._revision = 0
+        self._revision_watcher: threading.Thread | None = None
 
     def invalidate(self) -> None:
-        """Drop the read snapshot; the next reader rebuilds it."""
+        """Drop the read snapshot; the next reader rebuilds it. Any write is a revision."""
         with self._cache_lock:
             self._cache = None
+            self._revision += 1
+            self._rev_cond.notify_all()
 
     def _status_signature(self):
         """Cheap change detector: per job, the mtimes+sizes of its status record and the two
@@ -326,6 +338,11 @@ class JobStore:
         if (cache is not None and cache["signature"] == sig
                 and (time.monotonic() - cache["at"]) < SNAPSHOT_TTL_S):
             return cache
+        if cache is not None and cache["signature"] != sig:
+            # a status/ticket/grade record changed from outside the store (worker,
+            # ticketing, grading): that is a new revision like any write.
+            self._revision += 1
+            self._rev_cond.notify_all()
         raw = []
         for entry_sig in sig:
             path = self.root / entry_sig[0] / "status.json"
@@ -349,6 +366,47 @@ class JobStore:
                  "reviews": reviews, "reasons": _group_reasons(reviews), "files": {}}
         self._cache = cache
         return cache
+
+    def revision(self) -> int:
+        """Current monotonic revision (also refreshes the snapshot if the signature moved)."""
+        with self._cache_lock:
+            self._snapshot_locked()
+            return self._revision
+
+    def _ensure_revision_watcher(self) -> None:
+        """One watcher per store: it turns external status-file changes into condition
+        notifications so N SSE tabs wait on a condition instead of each scanning the dir."""
+        with self._cache_lock:
+            if self._revision_watcher is not None:
+                return
+            watcher = threading.Thread(target=self._revision_watch,
+                                       name="dustbake-revision-watch", daemon=True)
+            self._revision_watcher = watcher
+            watcher.start()
+
+    def _revision_watch(self) -> None:
+        while True:
+            try:
+                with self._cache_lock:
+                    before = self._revision
+                    self._snapshot_locked()
+                    if self._revision != before:
+                        self._rev_cond.notify_all()
+            except Exception:
+                pass
+            time.sleep(REVISION_WATCH_S)
+
+    def wait_for_revision(self, since: int, timeout: float = 15.0) -> int:
+        """Block until the revision differs from `since` (or timeout); returns the revision."""
+        self._ensure_revision_watcher()
+        with self._rev_cond:
+            deadline = time.monotonic() + timeout
+            while self._revision == since:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._rev_cond.wait(remaining)
+            return self._revision
 
     def _snapshot_files_locked(self, snap: dict, job_id: str) -> list[str]:
         fmap = snap.setdefault("files", {})
@@ -1152,26 +1210,40 @@ class JobStore:
             snap = self._snapshot_locked()
             return self._snapshot_files_locked(snap, job_id)
 
+    def _review_payload_locked(self, snap: dict, first: list[str]) -> dict:
+        jobs = [job for job in snap["jobs"]
+                if job.get("status") in ("succeeded", "failed")]
+        jobs.sort(key=lambda job: ((job.get("created_at") or ""), job.get("id") or ""),
+                  reverse=True)
+        queue = []
+        for job in jobs:
+            row = dict(job)
+            row["files"] = self._snapshot_files_locked(snap, row.get("id") or "")
+            queue.append(row)
+        return {"reviews": [dict(row) for row in snap["reviews"]],
+                "reasons": [dict(group) for group in snap["reasons"]],
+                "shadow_first": first, "queue": queue}
+
+    def view_snapshot(self, first_ids: list[str] | None = None) -> dict:
+        """The rendered-page data and its revision from ONE snapshot acquisition.
+
+        The revision is read under the same lock as the data, so a render cache keyed
+        by it can never pair a newer payload with an older revision."""
+        first = [str(x) for x in (first_ids or [])]
+        with self._cache_lock:
+            snap = self._snapshot_locked()
+            payload = self._review_payload_locked(snap, first)
+            payload["revision"] = self._revision
+            return payload
+
     def review_page(self, first_ids: list[str] | None = None) -> dict:
         """The whole /api/reviews payload from ONE snapshot acquisition.
 
         queue, file lists, reviews and reasons all come from the same lock hold, so a poll
         does one signature scan and never re-enters the snapshot per row."""
-        first = [str(x) for x in (first_ids or [])]
-        with self._cache_lock:
-            snap = self._snapshot_locked()
-            jobs = [job for job in snap["jobs"]
-                    if job.get("status") in ("succeeded", "failed")]
-            jobs.sort(key=lambda job: ((job.get("created_at") or ""), job.get("id") or ""),
-                      reverse=True)
-            queue = []
-            for job in jobs:
-                row = dict(job)
-                row["files"] = self._snapshot_files_locked(snap, row.get("id") or "")
-                queue.append(row)
-            return {"reviews": [dict(row) for row in snap["reviews"]],
-                    "reasons": [dict(group) for group in snap["reasons"]],
-                    "shadow_first": first, "queue": queue}
+        payload = self.view_snapshot(first_ids)
+        payload.pop("revision", None)
+        return payload
 
     def file_path(self, job_id: str, name: str) -> Path | None:
         self._read(job_id)
@@ -1468,8 +1540,55 @@ def repo_head() -> str:
         return "unknown"
 
 
+def health_payload(store: JobStore) -> dict:
+    """The /api/health object; shared by the JSON route and the server-rendered page."""
+    jobs = store.list()
+    counts = {state: sum(job["status"] == state for job in jobs)
+              for state in ("queued", "running", "succeeded", "failed")}
+    gen_ok, gen_detail = (True, "mock") if store.mock else moss_preflight()
+    checked_at = datetime.fromtimestamp(_preflight["at"], ZoneInfo("America/Detroit")).isoformat(timespec="seconds") \
+        if _preflight.get("at") else None
+    checked_age = round(time.time() - _preflight["at"], 1) if _preflight.get("at") else None
+    return {
+        "service": "dustbake-dashboard", "time": now(), "mock": store.mock,
+        "repo": str(REPO), "repo_head": repo_head(), "binary_present": os.path.isfile(DUSTBAKE_BIN),
+        "binary": binary_fingerprint(),
+        "generator": {"host": COMFY_HOST, "moss_nodes_ok": gen_ok, "detail": gen_detail,
+                      "checked_at": checked_at, "checked_age_s": checked_age,
+                      **demand_state()},
+        "jobs": counts, "worker_alive": store._worker.is_alive(),
+        "tickets": ticketing.health(store),
+    }
+
+
 def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | None = None):
     readers_path = Path(readers_file) if readers_file else None
+
+    # Rendered page/fragment bytes cached per (revision, template key): an unchanged
+    # revision never re-renders (identical bytes for the test), and a shell-only edit
+    # to index.html still takes effect without a service restart.
+    render_lock = threading.Lock()
+    render_cache: dict = {"key": None, "page": None, "fragment": None,
+                          "page_gz": None, "fragment_gz": None}
+
+    def rendered() -> dict:
+        payload = store.view_snapshot(review_shadow_ids())
+        rev = payload["revision"]
+        key = (rev, tuple(render.template_key() or []))
+        with render_lock:
+            if render_cache["key"] == key and render_cache["page"] is not None:
+                return dict(render_cache)
+        payload["health"] = health_payload(store)
+        page = render.render_page(payload).encode("utf-8")
+        fragment = render.render_jobs_fragment(payload).encode("utf-8")
+        fresh = {"key": key, "revision": rev, "etag": '"%s"' % rev,
+                 "page": page, "fragment": fragment,
+                 "page_gz": gzip.compress(page), "fragment_gz": gzip.compress(fragment)}
+        with render_lock:
+            if render_cache["key"] is not None and render_cache.get("revision", -1) > rev:
+                return dict(render_cache)   # a newer render won the race
+            render_cache.update(fresh)
+            return dict(render_cache)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "DustbakeDashboard/0.1"
@@ -1477,12 +1596,13 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
         def log_message(self, fmt: str, *args) -> None:
             sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
-        def _headers(self, content_type="application/json; charset=utf-8") -> None:
+        def _headers(self, content_type="application/json; charset=utf-8",
+                     cache_control="no-store") -> None:
             self.send_header("Content-Type", content_type)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache_control)
             # `blob:` is required, and the reason is measured rather than assumed: a GLB that
             # EMBEDS its textures hands them to the loader as blob: URLs, and three's GLTFLoader
             # fetches them. Without it the console says
@@ -1526,6 +1646,85 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(value)
+
+        def _etag_matches(self, etag: str) -> bool:
+            header = self.headers.get("If-None-Match") or ""
+            for part in header.split(","):
+                token = part.strip()
+                if not token:
+                    continue
+                if token == "*":
+                    return True
+                if token.startswith("W/"):
+                    token = token[2:].strip()
+                if token == etag or token.strip('"') == etag.strip('"'):
+                    return True
+            return False
+
+        def _rendered(self, body: bytes, gzip_body: bytes, etag: str,
+                      content_type="text/html; charset=utf-8") -> None:
+            """Serve cached rendered HTML with ETag/304 and gzip when accepted."""
+            if self._etag_matches(etag):
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self._headers(content_type, cache_control="no-cache")
+                self.send_header("ETag", etag)
+                self.send_header("Vary", "Accept-Encoding")
+                self.end_headers()
+                return
+            use_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+            payload = gzip_body if use_gzip else body
+            self.send_response(HTTPStatus.OK)
+            self._headers(content_type, cache_control="no-cache")
+            self.send_header("ETag", etag)
+            self.send_header("Vary", "Accept-Encoding")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+
+        def _events(self) -> None:
+            """GET /api/events: one SSE stream per open tab.
+
+            The server sends `event: revision` with `data: <rev>` only when the
+            store revision changes (shared watcher; no per-tab queue data). A
+            `since=<rev>` query makes the stream catch up immediately when the
+            page was rendered just before the stream connected."""
+            query = parse_qs(urlsplit(self.path).query)
+            since_raw = (query.get("since") or [None])[0]
+            since = None
+            if since_raw is not None:
+                try:
+                    since = int(since_raw)
+                except (TypeError, ValueError):
+                    since = None
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.close_connection = True
+            if self.command == "HEAD":
+                return
+            try:
+                rev = store.revision()
+                if since is not None and since != rev:
+                    self.wfile.write(("event: revision\ndata: %s\n\n" % rev).encode("utf-8"))
+                    self.wfile.flush()
+                last = rev
+                while True:
+                    nxt = store.wait_for_revision(last, timeout=SSE_KEEPALIVE_S)
+                    if nxt != last:
+                        last = nxt
+                        self.wfile.write(("event: revision\ndata: %s\n\n" % last).encode("utf-8"))
+                        self.wfile.flush()
+                    else:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
 
         def _static(self, relative: str) -> None:
             """Serve the viewer's own assets from web/static, and nothing else.
@@ -1617,9 +1816,15 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
             if not self._host_ok():
                 return self._json({"error": "host not allowed"}, HTTPStatus.FORBIDDEN)
             path = unquote(urlsplit(self.path).path)
-            if path in ("/", "/index.html"):
-                page = REPO / "web" / "index.html"
-                return self._bytes(page.read_bytes(), "text/html; charset=utf-8")
+            if path in ("/", "/index.html", "/review", "/review.html"):
+                # merged work-surface page: server-rendered from the snapshot, ETag/304
+                cache = rendered()
+                return self._rendered(cache["page"], cache["page_gz"], cache["etag"])
+            if path in ("/fragment/jobs", "/fragment/review"):
+                cache = rendered()
+                return self._rendered(cache["fragment"], cache["fragment_gz"], cache["etag"])
+            if path == "/api/events":
+                return self._events()
             if path in ("/viewer", "/viewer.html"):
                 page = REPO / "web" / "viewer.html"
                 if not page.is_file():
@@ -1628,23 +1833,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
             if path.startswith("/static/"):
                 return self._static(path[len("/static/"):])
             if path == "/api/health":
-                jobs = store.list()
-                counts = {state: sum(job["status"] == state for job in jobs)
-                          for state in ("queued", "running", "succeeded", "failed")}
-                gen_ok, gen_detail = (True, "mock") if store.mock else moss_preflight()
-                _checked_at = datetime.fromtimestamp(_preflight["at"], ZoneInfo("America/Detroit")).isoformat(timespec="seconds") \
-                    if _preflight.get("at") else None
-                _checked_age = round(time.time() - _preflight["at"], 1) if _preflight.get("at") else None
-                return self._json({
-                    "service": "dustbake-dashboard", "time": now(), "mock": store.mock,
-                    "repo": str(REPO), "repo_head": repo_head(), "binary_present": os.path.isfile(DUSTBAKE_BIN),
-                    "binary": binary_fingerprint(),
-                    "generator": {"host": COMFY_HOST, "moss_nodes_ok": gen_ok, "detail": gen_detail,
-                                  "checked_at": _checked_at, "checked_age_s": _checked_age,
-                                  **demand_state()},
-                    "jobs": counts, "worker_alive": store._worker.is_alive(),
-                    "tickets": ticketing.health(store),
-                })
+                return self._json(health_payload(store))
             if path == "/api/info":
                 return self._json({
                     "project": "Dustbake",
@@ -1661,6 +1850,8 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                             "POST /api/jobs/<id>/claim + reader token (claim an unowned job)",
                             "POST /api/jobs/<id>/supersede {\"successor\": \"<job id>\", \"evidence\": \"...\"} + requester/delegate token (#1174)",
                             "GET /api/flags", "GET /api/reviews", "GET /review",
+                            "GET /fragment/jobs (server-rendered runs fragment, ETag/304)",
+                            "GET /api/events (SSE revision stream)",
                             "POST /api/jobs/<id>/review {\"rating\": \"accept\"|\"reject\", \"reason\": \"...\", \"corrections\": \"...\", \"by\": \"...\"}",
                             "GET /api/open", "GET /renders", "GET /open",
                             "GET /api/jobs/<id>/failure", "POST /repair {\"job\": \"<run id>\"}",
@@ -1684,10 +1875,6 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 page = REPO / "web" / "renders.html"
                 if not page.is_file():
                     return self._json({"error": "renders.html is not installed"}, HTTPStatus.NOT_FOUND)
-                return self._bytes(page.read_bytes(), "text/html; charset=utf-8")
-            if path in ("/review", "/review.html"):
-                # merged work-surface page: /review is an alias of /#runs (one renderer)
-                page = REPO / "web" / "index.html"
                 return self._bytes(page.read_bytes(), "text/html; charset=utf-8")
             if path == "/api/reviews":
                 return self._json(store.review_page(review_shadow_ids()))

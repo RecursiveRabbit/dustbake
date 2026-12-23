@@ -1,5 +1,6 @@
 import base64
 import gzip
+import http.client
 import json
 import os
 import tempfile
@@ -57,6 +58,16 @@ class DashboardTest(unittest.TestCase):
     def json_request(self, path, method="GET", value=None, origin=None, headers=None):
         status, body = self.request(path, method, value, origin, headers)
         return status, json.loads(body)
+
+    def get_with_headers(self, path, headers=None):
+        request = urllib.request.Request(self.base + path)
+        for key, val in (headers or {}).items():
+            request.add_header(key, val)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, response.headers, response.read()
+        except urllib.error.HTTPError as error:
+            return error.code, error.headers, error.read()
 
     def wait(self, job_id, wanted="succeeded"):
         for _ in range(100):
@@ -153,9 +164,10 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"params.get('src') || (JOB ?", body)
         self.assertIn(b"/files/model_textured.glb", body)
+        jid = self._new_mock_job("viewer link fixture")
         status, page = self.request("/review.html")
         self.assertEqual(status, 200)
-        self.assertIn(b"viewer.html?id=", page)
+        self.assertIn(("viewer.html?id=%s" % jid).encode(), page)
 
     def test_viewer_zoom_out_is_not_capped_to_a_finite_distance(self):
         """#1233: a 672 m LastToll is on the viewer; zoom-out must not clamp at 200 and
@@ -169,18 +181,19 @@ class DashboardTest(unittest.TestCase):
 
     def test_review_viewer_and_spin_links_open_in_a_new_tab(self):
         """#1233: opening the viewer or spin gif must not lose the review page position."""
+        jid = self._new_mock_job("new-tab fixture")
         status, body = self.request("/review.html")
         self.assertEqual(status, 200)
-        self.assertIn(b"viewer.target = '_blank'", body)
-        self.assertIn(b"spin.target = '_blank'", body)
+        self.assertIn(b'<a href="/viewer.html?id=' + jid.encode() + b'" target="_blank" rel="noopener">', body)
+        self.assertIn(b'href="/api/jobs/' + jid.encode() + b'/files/spin.gif" target="_blank" rel="noopener"', body)
 
     def test_home_card_keeps_file_downloads_after_the_runs_review_merge(self):
         """Evans 2026-12-20: individual GLB downloads disappeared in the merge."""
+        jid = self._new_mock_job("file downloads fixture")
         status, body = self.request("/index.html")
         self.assertEqual(status, 200)
         self.assertIn(b"files: ", body)
-        self.assertIn(b"const a = el('a', name); a.href = fileUrl(job, name);", body)
-        self.assertIn(b"for (const name of ordered)", body)
+        self.assertIn(b'href="/api/jobs/' + jid.encode() + b'/files/model_textured.glb"', body)
         self.assertIn(b"GET  /api/jobs/&lt;id&gt;/files/&lt;name&gt;", body)
 
     def test_static_route_refuses_traversal_and_unknown_types(self):
@@ -879,7 +892,9 @@ class DashboardTest(unittest.TestCase):
         qrow = next(r for r in reviews["queue"] if r["id"] == jid)
         self.assertEqual(qrow["successor"], succ)
         self.assertEqual(qrow["request"]["state"], "updated")
-        self.assertIn("successor", (Path(__file__).resolve().parent / "index.html").read_text())
+        _, page = self.request("/")
+        self.assertIn(b"successor", page)
+        self.assertIn(b'href="#job-' + succ.encode() + b'"', page)
         # accept + non-empty corrections is still an accept: notes only, no flag, no failed state
         job2 = self.store.create("tiny.glb", "a worn office chair", 4, 512, b"glb")
         self.wait(job2["id"])
@@ -1110,21 +1125,25 @@ class DashboardTest(unittest.TestCase):
         self.assertIn(b"reason-other-", body)
 
     def test_index_nav_links_to_the_merged_runs_review_anchor(self):
+        """One merged, server-rendered work surface; /review is the same page."""
+        jid = self._new_mock_job("nav fixture")
+        (self.store.root / jid / "out" / "moss.png").write_bytes(b"\x89PNG\r\n\x1a\n")
         status, body = self.request("/")
         self.assertEqual(status, 200)
         self.assertIn(b'href="#runs"', body)
         self.assertIn(b'runs / review', body.lower())
-        # one merged renderer: no old compact renderJob / separate review.html renderer
+        # one merged renderer: server emits the cards; no old client renderer
         self.assertNotIn(b"renderJob", body)
-        self.assertIn(b"function renderCard", body)
-        self.assertIn(b"review-form", body)
-        self.assertIn(b"reason-other-", body)
+        self.assertNotIn(b"function renderCard", body)
+        self.assertIn(b'<article class="job" id="job-' + jid.encode() + b'"', body)
+        self.assertIn(b'class="review-form"', body)
+        self.assertIn(b'class="accept-form"', body)
+        self.assertIn(b"reason-other-" + jid.encode(), body)
         self.assertIn(b"moss.png", body)
-        # both forms (review + accept) set the dirty guard and clear it on success
-        self.assertGreaterEqual(body.count(b"box.dataset.dirty = '1'"), 2)
-        self.assertGreaterEqual(body.count(b"box.dataset.dirty = ''"), 2)
-        self.assertIn(b"accForm.addEventListener('input', () => { box.dataset.dirty = '1'; })", body)
-        self.assertIn(b"accForm.addEventListener('change', () => { box.dataset.dirty = '1'; })", body)
+        self.assertIn(b"depth.png", body)
+        # both forms carry the dirty guard and clear it on success
+        self.assertGreaterEqual(body.count(b"card.dataset.dirty = '1'"), 1)
+        self.assertGreaterEqual(body.count(b"card.dataset.dirty = ''"), 2)
         self.assertIn(b"viewer.html?id=", body)
         # /review is an alias serving the same page
         st2, body2 = self.request("/review")
@@ -1132,13 +1151,6 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(body, body2)
 
     def test_review_page_is_served_and_queue_is_newest_first(self):
-        for path in ("/review", "/review.html"):
-            status, body = self.request(path)
-            self.assertEqual(status, 200, path)
-            self.assertIn(b"review", body.lower())
-            self.assertIn(b"moss.png", body)
-            self.assertIn(b"depth.png", body)
-            self.assertIn(b"MOSS prompt", body)
         # fixture jobs: a shadow candidate, another failed job, another succeeded job
         shadow_id = json.loads((Path(__file__).resolve().parent / "review_shadow.json").read_text())[0]
         def write(jid, status, created):
@@ -1151,9 +1163,21 @@ class DashboardTest(unittest.TestCase):
             if status == "failed":
                 doc["error"] = "sculta: compile failed (exit 1)"
             (job_dir / "status.json").write_text(json.dumps(doc))
+            (job_dir / "out" / "moss.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            (job_dir / "out" / "depth.png").write_bytes(b"\x89PNG\r\n\x1a\n")
         write(shadow_id, "succeeded", "2026-12-15T10:00:00-05:00")
         write("dddd11112222", "failed", "2026-12-15T11:00:00-05:00")
         write("eeee11112222", "succeeded", "2026-12-15T12:00:00-05:00")
+        for path in ("/review", "/review.html"):
+            status, body = self.request(path)
+            self.assertEqual(status, 200, path)
+            self.assertIn(b"review", body.lower())
+            self.assertIn(b"moss.png", body)
+            self.assertIn(b"depth.png", body)
+            self.assertIn(b"MOSS prompt", body)
+            # server-rendered cards are newest first
+            positions = [body.index(x.encode()) for x in ("eeee11112222", "dddd11112222", shadow_id)]
+            self.assertEqual(positions, sorted(positions), path)
         _, data = self.json_request("/api/reviews")
         self.assertEqual(data["shadow_first"][0], shadow_id)
         ids = [row["id"] for row in data["queue"]]
@@ -1569,11 +1593,194 @@ class DashboardTest(unittest.TestCase):
         self.assertIsNone(urllib.request.urlopen(self.base + "/api/reviews", timeout=5).headers.get("Content-Encoding"))
 
     def test_index_polling_never_stacks_and_skips_hidden_tabs(self):
+        """th-qdm: no 4 s poll and no client JSON renderer; one SSE stream pushes revisions."""
         status, body = self.request("/index.html")
         self.assertEqual(status, 200)
-        self.assertIn(b"if (refreshActive) { refreshQueued = true; return; }", body)
+        self.assertIn(b"new EventSource('/api/events", body)
         self.assertIn(b"document.hidden", body)
-        self.assertNotIn(b"setInterval(refresh, 4000)", body)
+        self.assertNotIn(b"setInterval", body)
+        self.assertNotIn(b"/api/reviews", body.split(b"<script>", 1)[1])
+        self.assertNotIn(b"jobsEl.replaceChildren", body)
+        self.assertNotIn(b"renderCard", body)
+        self.assertIn(b"fetch('/fragment/jobs'", body)
+
+    # --- th-qdm: server-rendered snapshot + SSE revisions -------------------------------
+
+    def test_server_rendered_page_contains_queue_cards_and_escapes_text(self):
+        """(a) GET / returns the rendered rows for a fixture store; user text is escaped."""
+        jid = self._new_mock_job('<b>chair</b> & "quotes"')
+        status, headers, body = self.get_with_headers("/")
+        self.assertEqual(status, 200)
+        text = body.decode("utf-8")
+        self.assertIn("text/html", headers.get("Content-Type", ""))
+        self.assertIn('data-revision="', text)
+        self.assertIn('id="summary"', text)
+        self.assertIn("1 finished runs", text)
+        self.assertIn('<article class="job" id="job-%s" data-job="%s">' % (jid, jid), text)
+        self.assertIn("run: succeeded", text)
+        self.assertIn("&amp; &quot;quotes&quot;", text)
+        self.assertNotIn("<b>chair</b>", text)
+        self.assertIn('id="worker">alive<', text)
+        self.assertIn('id="mode">mock executor (no model)<', text)
+        self.assertIn('class="review-form"', text)
+        self.assertIn('class="accept-form"', text)
+
+    def test_rendered_page_etag_304_and_gzip(self):
+        """(b) ETag/304 with If-None-Match; a write bumps the ETag; gzip when accepted."""
+        jid = self._new_mock_job("etag fixture")
+        status, headers, body = self.get_with_headers("/")
+        self.assertEqual(status, 200)
+        etag = headers.get("ETag")
+        self.assertRegex(etag or "", r'^"\d+"$')
+        status304, _, empty = self.get_with_headers("/", {"If-None-Match": etag})
+        self.assertEqual(status304, 304)
+        self.assertEqual(empty, b"")
+        status_gz, headers_gz, gz = self.get_with_headers("/", {"Accept-Encoding": "gzip"})
+        self.assertEqual(status_gz, 200)
+        self.assertEqual(headers_gz.get("Content-Encoding"), "gzip")
+        self.assertEqual(gzip.decompress(gz), body)
+        st, _ = self.json_request(f"/api/jobs/{jid}/review", "POST",
+                                  {"rating": "accept", "reason": "ok", "by": "evans"}, origin=self.base)
+        self.assertEqual(st, 201)
+        status2, headers2, body2 = self.get_with_headers("/", {"If-None-Match": etag})
+        self.assertEqual(status2, 200)
+        self.assertNotEqual(headers2.get("ETag"), etag)
+        self.assertIn(b"last review: accept by evans", body2)
+
+    def test_unchanged_revision_serves_identical_bytes_without_rerender_or_sse_event(self):
+        """(c) unchanged signature -> identical bytes, zero re-render, no SSE event."""
+        import render
+        self._new_mock_job("unchanged fixture")
+        calls = {"n": 0}
+        original = render.render_page
+        def counted(snapshot):
+            calls["n"] += 1
+            return original(snapshot)
+        render.render_page = counted
+        try:
+            st1, _, body1 = self.get_with_headers("/")
+            st2, _, body2 = self.get_with_headers("/")
+            st3, _, frag1 = self.get_with_headers("/fragment/jobs")
+            st4, _, frag2 = self.get_with_headers("/fragment/jobs")
+            self.assertEqual((st1, st2, st3, st4), (200, 200, 200, 200))
+            self.assertEqual(body1, body2)
+            self.assertEqual(frag1, frag2)
+            self.assertEqual(calls["n"], 1, "unchanged revision must not re-render the page")
+        finally:
+            render.render_page = original
+        rev = self.store.revision()
+        self.assertEqual(self.store.wait_for_revision(rev, timeout=0.4), rev)
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=1.0)
+        try:
+            conn.request("GET", "/api/events?since=%d" % rev)
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.assertIn("text/event-stream", resp.getheader("Content-Type") or "")
+            try:
+                line = resp.fp.readline()
+            except (TimeoutError, OSError):
+                line = b""
+            self.assertEqual(line, b"", "unchanged revision must not emit an SSE event")
+        finally:
+            conn.close()
+
+    def test_a_write_bumps_revision_and_sse_emits_one_event(self):
+        """(d) a write bumps the revision and the SSE stream emits exactly one event."""
+        jid = self._new_mock_job("sse fixture")
+        rev0 = self.store.revision()
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3.0)
+        try:
+            conn.request("GET", "/api/events?since=%d" % rev0)
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            status, _ = self.json_request(f"/api/jobs/{jid}/review", "POST",
+                                          {"rating": "accept", "reason": "Fine", "by": "evans"},
+                                          origin=self.base)
+            self.assertEqual(status, 201)
+            lines = []
+            while True:
+                line = resp.fp.readline()
+                self.assertTrue(line, "SSE stream closed before the revision event")
+                lines.append(line)
+                if line in (b"\n", b"\r\n"):
+                    break
+            event_text = b"".join(lines)
+            self.assertIn(b"event: revision", event_text)
+            data_lines = [line for line in lines if line.startswith(b"data:")]
+            self.assertEqual(len(data_lines), 1)
+            rev1 = int(data_lines[0].split(b":", 1)[1].strip())
+            self.assertGreater(rev1, rev0)
+            if conn.sock:
+                conn.sock.settimeout(0.8)
+            try:
+                extra = resp.fp.readline()
+            except (TimeoutError, OSError):
+                extra = b""
+            self.assertEqual(extra, b"", "unchanged revision must not emit a second event")
+        finally:
+            conn.close()
+
+    def test_revision_is_monotonic_across_store_writes_and_disk_changes(self):
+        """Store revision = status signature + writes, monotonic."""
+        rev0 = self.store.revision()
+        self.assertEqual(self.store.revision(), rev0)
+        job_dir = self.store.root / "ffff11112222"
+        (job_dir / "out").mkdir(parents=True)
+        (job_dir / "status.json").write_text(json.dumps({
+            "id": "ffff11112222", "filename": "m.glb", "description": "direct", "views": 4,
+            "atlas": 512, "status": "succeeded", "created_at": "2026-12-22T10:00:00-05:00",
+            "started_at": None, "finished_at": None, "exit_code": 0, "error": None, "files": []}))
+        rev1 = self.store.revision()
+        self.assertGreater(rev1, rev0)
+        self.store.add_review("ffff11112222", "accept", "ok", "", "evans")
+        rev2 = self.store.revision()
+        self.assertGreater(rev2, rev1)
+
+    def test_fragment_route_etag_304(self):
+        """(e) /fragment/jobs serves the rendered fragment with the page ETag/304 rule."""
+        jid = self._new_mock_job("fragment fixture")
+        status, headers, body = self.get_with_headers("/fragment/jobs")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", headers.get("Content-Type", ""))
+        self.assertIn(b'<p class="muted" id="summary">', body)
+        self.assertIn(b'<article class="job" id="job-' + jid.encode() + b'"', body)
+        self.assertNotIn(b"<html", body.lower())
+        self.assertNotIn(b"<!doctype", body.lower())
+        etag = headers.get("ETag")
+        self.assertTrue(etag)
+        status304, _, empty = self.get_with_headers("/fragment/jobs", {"If-None-Match": etag})
+        self.assertEqual(status304, 304)
+        self.assertEqual(empty, b"")
+        status_r, headers_r, body_r = self.get_with_headers("/fragment/review")
+        self.assertEqual(status_r, 200)
+        self.assertEqual(body_r, body)
+        self.assertEqual(headers_r.get("ETag"), etag)
+
+    def test_json_api_intact_and_browser_never_polls_json(self):
+        """(f) /api/jobs POST and the JSON reads stay; the page script has no JSON poll."""
+        payload = base64.b64encode(b"glb").decode()
+        status, job = self.json_request("/api/jobs", "POST", {
+            "filename": "tiny.glb", "description": "api intact", "views": 4, "atlas": 512,
+            "data_b64": payload}, origin=self.base)
+        self.assertEqual(status, 202)
+        self.wait(job["id"])
+        _, listing = self.json_request("/api/jobs")
+        self.assertIn(job["id"], [row["id"] for row in listing["jobs"]])
+        _, reviews = self.json_request("/api/reviews")
+        self.assertTrue({"reviews", "reasons", "shadow_first", "queue"} <= set(reviews))
+        _, health = self.json_request("/api/health")
+        self.assertEqual(health["service"], "dustbake-dashboard")
+        status, page = self.request("/index.html")
+        self.assertEqual(status, 200)
+        script = page.split(b"<script>", 1)[1]
+        self.assertNotIn(b"/api/reviews", script)
+        self.assertNotIn(b"/api/health", script)
+        self.assertNotIn(b"setInterval", script)
+        self.assertIn(b"new EventSource('/api/events", script)
+        self.assertIn(b"fetch('/fragment/jobs'", script)
+        st, fragment = self.request("/fragment/jobs")
+        self.assertEqual(st, 200)
+        self.assertIn(job["id"].encode(), fragment)
 
     def test_concurrent_preflight_checks_share_one_probe(self):
         import dustbake_dashboard as dd

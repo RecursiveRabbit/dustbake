@@ -9,6 +9,14 @@ resulting atlas, GLB, depth sheet, spin and run log.
 
 - A mobile-friendly page to upload a `.glb` or `.sculta`, describe the material, choose
   views/atlas, watch queued/running/succeeded/failed jobs, and download outputs.
+- **Server-rendered work surface (th-qdm):** `GET /` (and `/review`, `/index.html`) is built in
+  Python from the store snapshot (`web/render.py`) and served with gzip + `ETag: "<revision>"`;
+  `If-None-Match` returns `304`. `GET /fragment/jobs` (alias `/fragment/review`) is the rendered
+  summary + cards with the same ETag/304 rule. Browsers open one `GET /api/events` SSE stream;
+  the server pushes `event: revision` / `data: <rev>` only when the monotonic revision changes
+  (store write or status-signature change), and the page swaps the fragment. No per-tab JSON
+  polling or client-side card rendering. All `/api/*` JSON routes below are unchanged for
+  automation.
 - `GET /api/health` — repo head, binary presence, mock mode, worker liveness, job counts.
 - `GET /api/info` — project metadata and the endpoint inventory.
 - `GET /api/jobs` — newest-first job records.

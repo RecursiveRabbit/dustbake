@@ -502,8 +502,8 @@ class JobStore:
             if not isinstance(moss_enrich, str):
                 raise ValueError("moss_enrich must be a string")
             moss_enrich = moss_enrich.strip().lower()
-            if moss_enrich not in ("off", "clause", "parts", "neutral_pos"):
-                raise ValueError("moss_enrich must be off, clause, parts or neutral_pos")
+            if moss_enrich not in ("off", "clause", "parts", "neutral_pos", "camera"):
+                raise ValueError("moss_enrich must be off, clause, parts, neutral_pos or camera")
         if views not in (4, 8, 16):
             raise ValueError("Views must be 4, 8 or 16")
         if atlas not in (512, 1024, 2048):

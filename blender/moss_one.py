@@ -29,6 +29,30 @@ PROMPT_TEMPLATE = (
     "Asset Description: %s"
 )
 
+# A/B variant (Evans 2026-12-23, "low poly" not "detailed"): describe the sheet as
+# orthographic camera projections from the per-panel camera poses Moss actually receives
+# in the bbox metadata, instead of the vague "multiple angles". Selected only by
+# MOSS_ENRICH=camera (per-job moss_enrich); the settled default stays PROMPT_TEMPLATE.
+PROMPT_TEMPLATE_CAMERA = (
+    "Materials Available:\n"
+    "Wood\n"
+    "Metal\n"
+    "Ceramic\n"
+    "Tile\n"
+    "Painted Surfaces\n"
+    "Polymer\n"
+    "Glass\n"
+    "Fabric\n\n"
+    "Orthographic camera projections of one low poly game asset from specified camera poses, "
+    "laid out on a flat black background, one panel per camera view. Each panel's camera pose "
+    "is given by its bounding-box metadata (azimuth_deg, elevation_deg, view_direction in the "
+    "asset's Y-up coordinate frame). The asset has distinct parts defined by the geometry and "
+    "each part of the asset has been textured with an available material to convincingly "
+    "portray a real world object. All panels show the same geometry, materials and colours "
+    "from that camera's viewpoint at the same scale.\n\n"
+    "Asset Description: %s"
+)
+
 # A bare object description ("a worn office chair") has no material for MOSS to draw:
 # on 2026-12-20 the same depth sheet and seed produced flat grey stone for the bare
 # description, wood/fabric/metal for a concrete material clause, and little change for
@@ -105,7 +129,7 @@ NEUTRAL_POS = (
     "natural colour variation, visible wear along edges and seams, subtle shading and surface grain, "
     "flat even lighting, plain neutral background"
 )
-MOSS_ENRICH_MODES = ("off", "clause", "parts", "neutral_pos")
+MOSS_ENRICH_MODES = ("off", "clause", "parts", "neutral_pos", "camera")
 
 
 def expand_object_description(description, environ=None):
@@ -229,6 +253,10 @@ def moss_prompt_text(description, environ=None, mode=None):
         if text.startswith("Preview of unlit textured game asset") or text.startswith("Materials Available:"):
             return text, "moss_one.py"
         return PROMPT_TEMPLATE % text, "moss_one.py:template"
+    if mode == "camera":
+        if text.startswith("Preview of unlit textured game asset") or text.startswith("Materials Available:"):
+            return text, "moss_one.py"
+        return PROMPT_TEMPLATE_CAMERA % text, "moss_one.py:camera_template"
     prefix = env.get("MOSS_PREFIX", DEFAULT_PREFIX)
     if text.startswith("Preview of unlit textured game asset"):
         return text, "moss_one.py"

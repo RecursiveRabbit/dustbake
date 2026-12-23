@@ -84,11 +84,17 @@ def _accessor(doc, binchunk, idx):
 
 
 def _raster(islands, W, H):
-    """Mask of texels covered by UV triangles; input Nx3x2 uv in [0,1]."""
+    """Mask of texels covered by UV triangles; input Nx3x2 uv in [0,1].
+
+    glTF TEXCOORD_0 v runs top-down: v=0 is the top image row, so the row is v*H.
+    (The bake writes the atlas with that convention and views.rs samples ty = v*a;
+    the old (1-v) flip was the same mistake th-1er fixed in views.rs, and with a
+    half-atlas UV layout it read the unpainted half as islands — th-8b7 / c66c239ba9db.)
+    """
     mask = np.zeros((H, W), dtype=bool)
     for tri in islands:
         xs = tri[:, 0] * W
-        ys = (1.0 - tri[:, 1]) * H
+        ys = tri[:, 1] * H
         x0, x1 = int(np.floor(xs.min())), int(np.ceil(xs.max()))
         y0, y1 = int(np.floor(ys.min())), int(np.ceil(ys.max()))
         x0 = max(x0, 0)

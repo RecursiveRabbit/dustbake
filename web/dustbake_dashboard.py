@@ -373,6 +373,15 @@ class JobStore:
             self._snapshot_locked()
             return self._revision
 
+    def revision_cached(self) -> int:
+        """The last known revision without scanning the runs dir.
+
+        Store writes bump it immediately (invalidate); the shared watcher keeps it
+        current for changes made from outside the store. Used on the render cache
+        hit path so 30 tabs swapping after one SSE event do not each re-scan."""
+        with self._cache_lock:
+            return self._revision
+
     def _ensure_revision_watcher(self) -> None:
         """One watcher per store: it turns external status-file changes into condition
         notifications so N SSE tabs wait on a condition instead of each scanning the dir."""
@@ -1566,29 +1575,54 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
 
     # Rendered page/fragment bytes cached per (revision, template key): an unchanged
     # revision never re-renders (identical bytes for the test), and a shell-only edit
-    # to index.html still takes effect without a service restart.
-    render_lock = threading.Lock()
+    # to index.html still takes effect without a service restart. Renders are
+    # single-flight: when a revision changes, all tabs waking on the SSE event wait
+    # for the one render instead of each rebuilding the 200-job payload.
+    render_cond = threading.Condition(threading.Lock())
     render_cache: dict = {"key": None, "page": None, "fragment": None,
-                          "page_gz": None, "fragment_gz": None}
+                          "page_gz": None, "fragment_gz": None,
+                          "revision": None, "rendering": False}
 
     def rendered() -> dict:
-        payload = store.view_snapshot(review_shadow_ids())
-        rev = payload["revision"]
-        key = (rev, tuple(render.template_key() or []))
-        with render_lock:
-            if render_cache["key"] == key and render_cache["page"] is not None:
-                return dict(render_cache)
-        payload["health"] = health_payload(store)
-        page = render.render_page(payload).encode("utf-8")
-        fragment = render.render_jobs_fragment(payload).encode("utf-8")
-        fresh = {"key": key, "revision": rev, "etag": '"%s"' % rev,
-                 "page": page, "fragment": fragment,
-                 "page_gz": gzip.compress(page), "fragment_gz": gzip.compress(fragment)}
-        with render_lock:
-            if render_cache["key"] is not None and render_cache.get("revision", -1) > rev:
-                return dict(render_cache)   # a newer render won the race
-            render_cache.update(fresh)
-            return dict(render_cache)
+        store._ensure_revision_watcher()
+        with render_cond:
+            while True:
+                rev = store.revision_cached()
+                key = (rev, tuple(render.template_key() or []))
+                if render_cache["key"] == key and render_cache["page"] is not None:
+                    return dict(render_cache)
+                if not render_cache["rendering"]:
+                    render_cache["rendering"] = True
+                    break
+                render_cond.wait(timeout=5.0)
+        try:
+            payload = store.view_snapshot(review_shadow_ids())
+            rev = payload["revision"]
+            key = (rev, tuple(render.template_key() or []))
+            with render_cond:
+                if render_cache["key"] == key and render_cache["page"] is not None:
+                    result = dict(render_cache)
+                    render_cache["rendering"] = False
+                    render_cond.notify_all()
+                    return result
+            payload["health"] = health_payload(store)
+            page = render.render_page(payload).encode("utf-8")
+            fragment = render.render_jobs_fragment(payload).encode("utf-8")
+            fresh = {"key": key, "revision": rev, "etag": '"%s"' % rev,
+                     "page": page, "fragment": fragment,
+                     "page_gz": gzip.compress(page), "fragment_gz": gzip.compress(fragment)}
+            with render_cond:
+                if render_cache["revision"] is None or rev >= render_cache["revision"]:
+                    render_cache.update(fresh)
+                result = dict(render_cache)
+                render_cache["rendering"] = False
+                render_cond.notify_all()
+                return result
+        except Exception:
+            with render_cond:
+                render_cache["rendering"] = False
+                render_cond.notify_all()
+            raise
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "DustbakeDashboard/0.1"

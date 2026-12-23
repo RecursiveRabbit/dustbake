@@ -400,12 +400,16 @@ single-sheet `bake` path is unchanged and byte-identical on the container regres
 - **Full-budget catalog.** Templates fill exactly 2048x2048 (4,194,304 px); there is no
   smaller-budget preference: `4x4-512` (16 views), `2x2-1024`, `1x1-2048`,
   `hero1024-corner+12x512`, `hero1024-center+12x512`, `2x1024+8x512`. Every template is
-  evaluated and the highest-objective feasible plan wins. `cams.json` carries per-view
-  `rect: [x,y,w,h]`; `views`/`bake`/`postflight` read rects (legacy manifests without
-  rects keep the uniform grid).
+  evaluated and the best plan wins by **objective net of a per-camera cost**
+  (`VIEW_COST_FRAC = 0.01` × the all-directions reference objective per view), so adding
+  a camera must buy a real coverage gain; without the cost, sub-1% gains escalated simple
+  objects to 13–16 cameras (th-31t). `cams.json` carries per-view `rect: [x,y,w,h]`;
+  `views`/`bake`/`postflight` read rects (legacy manifests without rects keep the uniform
+  grid).
 - **Verification.** Rerasterise every slot at its real tile size, simulate coherent
-  winners and interior owner fallback, and require: no loss of baseline seen/good; all
-  group coverage floors met; every significant seam-risk face (>=90% visible, baseline
-  single-camera good 90–95%, >=1% samples) reaches >=95% single good with zero interior
-  owner fallback. `run.json.view_plan` records template, views/rects, certainty
-  distribution, baseline/plan stats, group-floor counts, and every layout's verdict.
+  winners and interior owner fallback, and require: seen/good within 1% of the golden-4
+  512 baseline (`BASELINE_SLACK = 0.01`); all group coverage floors met; every
+  significant seam-risk face (>=90% visible, baseline single-camera good 90–95%, >=1%
+  samples) reaches >=95% single good with zero interior owner fallback.
+  `run.json.view_plan` records template, views/rects, certainty distribution,
+  baseline/plan stats, group-floor counts, and every layout's verdict.

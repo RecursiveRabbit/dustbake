@@ -34,6 +34,14 @@ pub const OBJECTIVE_SAMPLE_W: f64 = 0.4;
 pub const OBJECTIVE_GROUP_W: f64 = 0.6;
 /// Small retention weight for the four golden directions (ties and near-ties).
 pub const GOLDEN_BONUS: f64 = 0.005;
+/// Camera count is a cost: taking one more camera must buy at least this
+/// fraction of the reference objective (all candidate directions) to pay for
+/// itself. Without it, tiny (<1%) coverage gains escalate 4-view objects to
+/// 13-16 cameras (th-31t review reject "too many cameras").
+pub const VIEW_COST_FRAC: f64 = 0.01;
+/// Feasibility may not fall more than this fraction below the golden-4
+/// baseline seen/good counts; the objective (and group floors) do the rest.
+pub const BASELINE_SLACK: f64 = 0.01;
 /// Strong reward for closing a per-group coverage-floor shortfall (dominates
 /// ordinary certainty gains so no visible face is left behind).
 pub const GROUP_PENALTY: f64 = 20.0;
@@ -1010,10 +1018,23 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
     baseline.group_targets = bt;
     baseline.group_targets_ok = bok;
 
-    // Evaluate every full-budget template; pick the highest objective feasible plan.
+    // Reference objective: all candidate directions at the largest tile class.
+    // Per-camera cost is a fraction of this, so the penalty scales with object
+    // size instead of being an absolute constant.
+    let ref_plan: Vec<(usize, usize)> = (0..cache.dirs.len())
+        .map(|d| (d, cache.class_sizes.len() - 1)).collect();
+    let f_ref = objective_arrays(&cache, &ref_plan).3.abs().max(1.0);
+    let view_cost = VIEW_COST_FRAC * f_ref;
+    let seen_floor = (baseline.seen as f64 * (1.0 - BASELINE_SLACK)) as usize;
+    let good_floor = (baseline.good as f64 * (1.0 - BASELINE_SLACK)) as usize;
+
+    // Evaluate every full-budget template; pick the best objective *net of
+    // per-camera cost* among feasible plans.
     let mut tried: Vec<TemplateReport> = Vec::new();
     let mut best_feasible: Option<Plan> = None;
+    let mut best_feasible_score = f64::NEG_INFINITY;
     let mut best_fallback: Option<Plan> = None;
+    let mut best_fallback_score = f64::NEG_INFINITY;
     for tmpl in &cat {
         if tmpl.slots.len() < forced_ids.len() {
             tried.push(TemplateReport {
@@ -1103,8 +1124,8 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
         stats.protected = protected.len();
         stats.protected_ok = prot_ok;
         let mut reasons: Vec<String> = Vec::new();
-        if stats.seen < baseline.seen { reasons.push(format!("seen {} < baseline {}", stats.seen, baseline.seen)); }
-        if stats.good < baseline.good { reasons.push(format!("good {} < baseline {}", stats.good, baseline.good)); }
+        if stats.seen < seen_floor { reasons.push(format!("seen {} < baseline floor {} (baseline {})", stats.seen, seen_floor, baseline.seen)); }
+        if stats.good < good_floor { reasons.push(format!("good {} < baseline floor {} (baseline {})", stats.good, good_floor, baseline.good)); }
         if gok < gt {
             let show: Vec<String> = g_reasons.iter().take(4).cloned().collect();
             reasons.push(format!("group floors {}/{}: {}", gok, gt, show.join("; ")));
@@ -1123,11 +1144,14 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
             reason: if feasible { "meets target".into() } else { reasons.join("; ") },
             stats: stats.clone(),
         });
+        let net = f - view_cost * tmpl.slots.len() as f64;
         if feasible {
-            if best_feasible.as_ref().map_or(true, |p| f > p.objective + 1e-12) {
+            if net > best_feasible_score + 1e-12 {
+                best_feasible_score = net;
                 best_feasible = Some(plan);
             }
-        } else if best_fallback.as_ref().map_or(true, |p| f > p.objective + 1e-12) {
+        } else if net > best_fallback_score + 1e-12 {
+            best_fallback_score = net;
             best_fallback = Some(plan);
         }
     }
@@ -1194,6 +1218,49 @@ mod tests {
             (s.p[0] * 1e4) as i64, (s.p[1] * 1e4) as i64, (s.p[2] * 1e4) as i64)).collect();
         ka.sort(); kb.sort();
         assert_eq!(ka, kb, "sample positions must not depend on triangle order");
+    }
+
+    #[test]
+    fn simple_box_does_not_oversubscribe_cameras() {
+        // A plain box used to get escalated to 13-16 cameras for a <1% objective
+        // gain; camera count is a cost now (th-31t "too many cameras").
+        let mut positions = Vec::new();
+        let mut uvs = Vec::new();
+        let mut normals = Vec::new();
+        let mut indices = Vec::new();
+        let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+            ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            ([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]),
+            ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+            ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ];
+        for (fi, (n, u, v)) in faces.iter().enumerate() {
+            let base = (fi * 4) as u32;
+            let cu = fi / 3; let cv = fi % 3;
+            for (k, (su, sv)) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].iter().enumerate() {
+                let p = [n[0] + u[0] * su + v[0] * sv,
+                         n[1] + u[1] * su + v[1] * sv,
+                         n[2] + u[2] * su + v[2] * sv];
+                positions.push(p);
+                normals.push(*n);
+                uvs.push([(cu as f32 + 0.5 * (*su + 1.0)) / 3.0, (cv as f32 + 0.5 * (*sv + 1.0)) / 3.0]);
+                let _ = k;
+            }
+            indices.push([base, base + 1, base + 2]);
+            indices.push([base, base + 2, base + 3]);
+        }
+        let mesh = Mesh { name: "box".into(), positions, uvs, normals, indices };
+        let meshes = vec![mesh];
+        let bbox = fit::robust_bbox(&meshes);
+        let opt = optimize(&meshes, &bbox, 512, 1.2, &[]);
+        let plan = &opt.plan;
+        assert!(plan.views.len() <= 8,
+                "simple box got {} views: {:?}", plan.views.len(), opt.tried);
+        assert_eq!(plan.stats.group_targets_ok, plan.stats.group_targets);
+        println!("BOX PLAN {} views {} stats {:?}", plan.template, plan.views.len(), plan.stats);
+        for t in &opt.tried { println!("BOX TRY {} {}v obj {:.4} feasible {} reason {}", t.name, t.views, t.objective, t.feasible, t.reason); }
     }
 
     #[test]

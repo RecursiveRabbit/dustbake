@@ -13,13 +13,14 @@ THE SHAPE (carrier-independent, agreed on #1218):
   * ONE bead per failed GENERATION — the ROOT job (a repair run carries `repair_of`; the
     root is found by following those pointers). A repeat failure or a new attempt APPENDS
     a comment to the same bead; a repair attempt is a link inside it, never a second bead.
-  * created with assignee from DUSTBAKE_TICKET_ASSIGNEE (EMPTY since 2026-12-15 16:50, nime on
-    #1218: assignment begins only after Vela's identity/access acceptance — the bead is filed
-    UNASSIGNED meanwhile and no wake goes), labelled `kevu`, external-ref `dustbake:<job id>`.
+  * created with assignee from DUSTBAKE_TICKET_ASSIGNEE (the service's systemd drop-in sets
+    `vela`, 2026-12-24 #1301: Evans — Dustbake-originated tickets route to Vela, who owns
+    Dustbake maintenance (#1300); bomu reviews/designs.  Without the env the default is empty
+    = unassigned), labelled `kevu`, external-ref `dustbake:<job id>`.
     "tagging Kevu" is the label and the @kevu line in the body.  Review-reason beads and
-    their comments carry an @bomu mention: beads-wake only wakes on
-    assigned/reassigned/reopened/mentioned, and Evans' reject is a direct message to bomu
-    (existing reason ticket -> comment + @bomu; new reason -> new ticket + @bomu).
+    their comments carry an @vela mention: beads-wake only wakes on
+    assigned/reassigned/reopened/mentioned, and a reject is a direct message to Vela
+    (existing reason ticket -> comment + @vela; new reason -> new ticket + @vela).
   * the description carries: job id, the requester's description verbatim, classifier
     class, the failure sentence as the classifier reads it (error field -> postflight
     failures -> out/run.log, even when `error` is null), postflight numbers, the grade
@@ -47,9 +48,9 @@ Config (environment; the defaults work on z620):
   DUSTBAKE_BEADS_TOKEN_FILE          the service's own serve-token line (default /mnt/storage/beads/dustbake.token)
   DUSTBAKE_BEADS_HOSTPORT            host:port the token is bound to (default 100.64.0.1:18902)
   DUSTBAKE_BEADS_ACTOR               caller-asserted actor (default dustbake)
-  DUSTBAKE_TICKET_ASSIGNEE           (empty = unassigned; set to the desk-named handle)
+  DUSTBAKE_TICKET_ASSIGNEE           (empty = unassigned; the drop-in sets vela, #1301)
   DUSTBAKE_TICKET_MENTION            @handle carried by review-reason beads/comments
-                                     (default: @<assignee> if set, else @bomu)
+                                     (default: @<assignee> if set, else @vela)
   DUSTBAKE_TICKET_LABELS             kevu
   DUSTBAKE_PUBLIC_URL                the service's own door for links (default http://100.64.0.1:18900)
 
@@ -76,7 +77,7 @@ DEFAULT_TOKEN_FILE = "/mnt/storage/beads/dustbake.token"
 DEFAULT_HOSTPORT = "100.64.0.1:18902"
 DEFAULT_ACTOR = "dustbake"
 DEFAULT_ASSIGNEE = ""   # 2026-12-15 16:50 (#1218, nime): no handle until Vela accepts #1230
-DEFAULT_MENTION = "@bomu"   # 2026-12-24 Evans: a review reject is a direct message to bomu
+DEFAULT_MENTION = "@vela"   # 2026-12-24 #1301 Evans: a review reject → Vela (was @bomu)
 DEFAULT_LABELS = "kevu"
 DEFAULT_PUBLIC_URL = "http://100.64.0.1:18900"
 EXTERNAL_REF_PREFIX = "dustbake:"

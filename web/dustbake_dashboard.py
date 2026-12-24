@@ -1938,6 +1938,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                     "generators": {"established": "MOSS", "candidate": "Qwen-Image 2.1 + Fun-ControlNet-Union"},
                     "docs": ["README.md", "PIPELINE.md", "NOTES.md", "generators/README.md"],
                     "api": ["GET /api/health", "GET /api/info", "GET /api/jobs", "POST /api/jobs",
+                            "POST /api/jobs optional views_forced: [\"AZ/EL\" | \"top\"|\"bottom\"|\"front\"|\"back\"] (each pinned to the hero rung, max 16)",
                             "POST /grade {\"job\": \"<run id>\"}",
                             "POST /api/jobs/<id>/flag {\"whats_wrong\": \"...\", \"by\": \"...\"}",
                             "POST /api/jobs/<id>/accept {\"evidence\": \"...\"} + Authorization: Bearer <reader token>",

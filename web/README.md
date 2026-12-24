@@ -22,6 +22,12 @@ resulting atlas, GLB, depth sheet, spin and run log.
 - `GET /api/jobs` — newest-first job records.
 - `POST /api/jobs` — accepts JSON `{filename, description, views, atlas, data_b64}` and
   returns `202` plus a job id. Models are limited to 32 MiB and filenames to a safe form.
+  Optional fields: `control`, `seed_requested`, `moss_prefix`, `moss_neg`, `moss_enrich`
+  (`off`/`clause`/`parts`/`neutral_pos`/`camera`), and **`views_forced`** — a list of
+  `AZ/EL` degree strings (e.g. `["0/90"]`) or shorthands `top` (0/90), `bottom` (0/-90),
+  `front` (0/0), `back` (180/0); AZ is normalised to [0,360), EL must be in [-90,90], max 16
+  (deduped). Each forced shot is locked into the view planner and pinned to the **hero**
+  ladder rung; the planner fills the remaining panels and never drops a forced shot.
 - `GET /api/jobs/<id>`, `/files`, `/files/<name>`, and `/log` — status and safe output reads.
 - `POST /api/jobs/<id>/flag` — accepts JSON `{whats_wrong, by?}` and returns `201`: the user's
   verdict on a generation, stored **beside** the record in `<runs>/<id>/flag.json` (append-only,
@@ -193,6 +199,11 @@ b64=$(base64 -w0 knob.sculta)
 curl -s -X POST "$HOST/api/jobs" -H 'Content-Type: application/json' \
   -H 'X-Requested-With: XMLHttpRequest' \
   -d "{\"filename\":\"knob.sculta\",\"description\":\"a machined brass control knob\",\"views\":8,\"atlas\":512,\"data_b64\":\"$b64\"}"
+
+# Forced hero shot (top-down, shorthand or AZ/EL)
+curl -s -X POST "$HOST/api/jobs" -H 'Content-Type: application/json' \
+  -H 'X-Requested-With: XMLHttpRequest' \
+  -d "{\"filename\":\"knob.sculta\",\"description\":\"a machined brass control knob\",\"views\":8,\"atlas\":512,\"views_forced\":[\"top\"],\"data_b64\":\"$b64\"}"
 
 # Blend
 b64=$(base64 -w0 ship_box.blend)

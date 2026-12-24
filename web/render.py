@@ -18,7 +18,6 @@ _TEMPLATE_PATH = Path(__file__).resolve().parent / "index.html"
 _TEMPLATE_CACHE = {"key": None, "value": ""}
 
 STATE_TEXT = {
-    "repair_queue": "in repair queue",
     "needs_work": "needs pipeline/prompt/source work",
     "re_running": "re-running",
     "updated": "updated / succeeded",

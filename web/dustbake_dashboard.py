@@ -37,7 +37,6 @@ import asset_facts
 import failure_classifier
 import grading
 import render
-import repairs
 import ticketing
 
 REPO = Path(os.environ.get("DUSTBAKE_REPO", Path(__file__).resolve().parents[1])).resolve()
@@ -456,8 +455,6 @@ class JobStore:
                            note="resumed after a service restart; the run is restarted")
                 self._queue.put(job["id"])
                 atomic_json(path, job)
-                # a restart-interrupted run is class C (#1175): attempt the ONE repair now
-                self._auto_repair(job["id"])
 
     def create(self, filename: str, description: str, views: int, atlas: int, payload: bytes, extra: dict | None = None,
                requested_by: str | None = None, control: str | None = None,
@@ -1033,10 +1030,9 @@ class JobStore:
     def _request_state(self, job: dict, lineage: dict | None = None) -> dict:
         """The request's derived state across its attempt chain (status + flags + acceptance).
 
-        No terminal `failed`: a postflight failure or a review reject puts the request in
-        `repair_queue` (a successor attempt is due/queued); at the attempt cap it reads
-        `needs_work` (the ticket asks for pipeline/prompt/source work). A successor that
-        succeeded reads `updated` on the request until acceptance; acceptance stays the
+        No automatic rerun: a postflight failure, review reject or failed run leaves the
+        request in `needs_work` (the ticket asks for pipeline/prompt/source repair). A
+        successor that succeeded reads `updated` until acceptance; acceptance stays the
         reader-token act (`achieved`).
         """
         job_id = job.get("id", "")
@@ -1045,7 +1041,6 @@ class JobStore:
         latest = lin.get("latest") or job
         latest_id = latest.get("id", job_id)
         attempts = lin.get("attempts", max(1, len(members)))
-        cap = repairs.attempt_cap()
         requester = self.requester_of(job_id, job)
         if not requester:
             for member in members:
@@ -1104,8 +1099,7 @@ class JobStore:
                 owner, next_action = "service", "wait for the successor attempt"
         elif latest_status == "succeeded":
             if rejected:
-                at_cap = attempts >= cap
-                state = "needs_work" if at_cap else "repair_queue"
+                state = "needs_work"
                 is_open, owner = True, "desk"
                 if last_flag and flagged_after:
                     reason = "user report: " + (last_flag.get("whats_wrong") or "")
@@ -1113,15 +1107,12 @@ class JobStore:
                     reason = "review reject: " + ((last_review.get("reason") or last_review.get("corrections") or "")[:200])
                 else:
                     reason = "user report: no reason recorded"
-                next_action = ("ticket open: pipeline/prompt/source work" if at_cap
-                               else "queue a new attempt on the current pipeline and prompt")
+                next_action = "ticket open: repair the source or pipeline"
             elif not pf_ok:
-                at_cap = attempts >= cap
-                state = "needs_work" if at_cap else "repair_queue"
+                state = "needs_work"
                 is_open, owner = True, "desk"
                 reason = "latest attempt postflight failed: " + "; ".join(latest.get("postflight", {}).get("failures") or [])
-                next_action = ("ticket open: pipeline/prompt/source work" if at_cap
-                               else "queue a new attempt on the current pipeline and prompt")
+                next_action = "ticket open: repair the source or pipeline"
             elif last_accept:
                 state, is_open = "achieved", False
                 reason = "accepted by " + str(last_accept.get("reader"))
@@ -1136,24 +1127,15 @@ class JobStore:
                 reason = "generated; no acceptance read yet"
                 owner, next_action = requester or "requester", "read the artifact and accept or flag it"
         elif latest_status == "failed":
-            needs_work = attempts >= cap
-            if not needs_work and latest.get("repair_of"):
-                try:
-                    cls = failure_classifier.classify(self.root / latest_id).get("class")
-                except Exception:
-                    cls = None
-                if cls in repairs.NON_MECHANICAL:
-                    needs_work = True
-            state = "needs_work" if needs_work else "repair_queue"
+            state = "needs_work"
             is_open, owner = True, "desk"
             if last_flag and flagged_after:
                 reason = "user report: " + (last_flag.get("whats_wrong") or "")
             elif last_review and last_review.get("rating") == "reject":
                 reason = "review reject: " + ((last_review.get("reason") or "")[:200])
             else:
-                reason = latest.get("error") or "attempt failed; queued for a new attempt"
-            next_action = ("ticket open: pipeline/prompt/source work" if needs_work
-                           else "queue a new attempt on the current pipeline and prompt")
+                reason = latest.get("error") or "attempt failed"
+            next_action = "ticket open: repair the source or pipeline"
         else:
             state, is_open, reason, owner, next_action = (
                 str(latest_status), True, "state %r has no lifecycle mapping" % latest_status, "desk", "inspect")
@@ -1164,7 +1146,7 @@ class JobStore:
                 "next_action": next_action, "updated_at": updated, "acceptance": last_accept,
                 "requester": requester, "flag_count": len(flags_job),
                 "superseded_by": (last_sup.get("successor") if superseded else None),
-                "successor": lin.get("successor"), "attempts": attempts, "attempt_cap": cap,
+                "successor": lin.get("successor"), "attempts": attempts,
                 "latest_attempt": latest_id, "request_root": lin.get("root")}
 
     def _decorate(self, job: dict, lineage: dict | None = None, rows: dict | None = None) -> dict:
@@ -1321,11 +1303,9 @@ class JobStore:
                              finished_at=now(), files=self.files(job_id))
                 if code != 0:
                     self._record_failure_sentence(job_id)
-                    self._auto_repair(job_id)
             except Exception as exc:  # the error belongs on the job, never on the service
                 self._update(job_id, status="failed", error=f"{type(exc).__name__}: {exc}",
                              finished_at=now(), files=self.files(job_id))
-                self._auto_repair(job_id)
             finally:
                 self._queue.task_done()
 
@@ -1373,22 +1353,6 @@ class JobStore:
         self._update(job_id, status="queued", pid=None, moss_attempts=n,
                      note="moss attempt %d failed; requeued in %ds" % (n, delay))
         return delay
-
-    def _auto_repair(self, job_id: str) -> None:
-        """Automatic new attempt after a failed run (#1175; #1233 ruling 2026-12-20).
-
-        Every failed generation gets a new attempt on the current pipeline and prompt,
-        bounded by repairs.attempt_cap() per request; repairs.attempt itself refuses at
-        the cap or on a repeated non-mechanical (D/E/G) class, naming why. The original
-        record is not rewritten: the attempt is the NEW run's record, linked via repair_of.
-        """
-        if os.environ.get("DUSTBAKE_AUTO_REPAIR", "1") == "0":
-            return
-        try:
-            repairs.attempt(self, job_id, trigger="auto")
-        except Exception:
-            # an automatic attempt must never take the drain down; the run's record stands
-            pass
 
     def _run_mock(self, job: dict) -> int:
         job_dir = self.root / job["id"]
@@ -1909,7 +1873,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                             "GET /api/events (SSE revision stream)",
                             "POST /api/jobs/<id>/review {\"rating\": \"accept\"|\"reject\", \"reason\": \"...\", \"corrections\": \"...\", \"by\": \"...\"}",
                             "GET /api/open", "GET /renders", "GET /open",
-                            "GET /api/jobs/<id>/failure", "POST /repair {\"job\": \"<run id>\"}",
+                            "GET /api/jobs/<id>/failure",
                             "GET /api/jobs/<id>/grade",
                             "GET /api/jobs/<id>", "GET /api/jobs/<id>/files", "GET /api/jobs/<id>/files/<name>",
                             "GET /api/jobs/<id>/log"],
@@ -2006,29 +1970,6 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                     return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
             return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
-        def _repair(self) -> None:
-            """POST /repair {"job": "<run id>"} -> what was attempted (ticket #1175).
-
-            A repair is a NEW run with a pointer (repair_of) to the run it tried
-            to fix; the original record is never rewritten.  A class with no
-            mechanical repair answers 200 with attempted:false and a reason.
-            """
-            try:
-                value = self._read_json()
-            except (ValueError, json.JSONDecodeError) as exc:
-                return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
-            job_id = str(value.get("job", "")).strip()
-            if not SAFE_JOB_ID.fullmatch(job_id):
-                return self._json({"error": "POST /repair takes {\"job\": \"<run id>\"}"}, HTTPStatus.BAD_REQUEST)
-            run_dir = store.root / job_id
-            if not (run_dir / "status.json").is_file():
-                return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
-            try:
-                return self._json(repairs.attempt(store, job_id))
-            except Exception as exc:
-                return self._json({"error": "repair failed: %s: %s" % (type(exc).__name__, exc)},
-                                  HTTPStatus.INTERNAL_SERVER_ERROR)
-
         def _grade(self) -> None:
             """POST /grade {"job": "<run id>"} -> one record (ticket #1161).
 
@@ -2098,13 +2039,6 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except OSError:
                 return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
-            if stored.get("rating") == "reject":
-                # ruling 2026-12-20: a review reject queues a new attempt automatically
-                try:
-                    stored["rerun"] = repairs.attempt(store, job_id, trigger="review-reject")
-                except Exception as exc:
-                    stored["rerun"] = {"attempted": False, "new_job": None,
-                                       "reason": "rerun error: %s: %s" % (type(exc).__name__, exc)}
             return self._json(stored, HTTPStatus.CREATED)
 
         def _accept(self, job_id: str) -> None:
@@ -2248,8 +2182,6 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
             path = urlsplit(self.path).path
             if path == "/grade":
                 return self._grade()
-            if path == "/repair":
-                return self._repair()
             flag_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/flag", path)
             if flag_match:
                 return self._flag(flag_match.group(1))

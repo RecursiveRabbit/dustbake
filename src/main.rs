@@ -1134,6 +1134,7 @@ fn main() -> Result<()> {
             // one quad, UVs 0..1, four coloured quadrants in the sheet
             let quad = geom::Mesh {
                 name: "quad".into(),
+                low_priority: false,
                 positions: vec![[-0.5,0.0,-0.5],[0.5,0.0,-0.5],[0.5,0.0,0.5],[-0.5,0.0,0.5]],
                 uvs: vec![[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,1.0]],
                 normals: vec![[0.0,1.0,0.0];4],

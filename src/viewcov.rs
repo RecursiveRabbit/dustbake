@@ -78,6 +78,14 @@ pub const GROUP_MIN_FRAC: usize = 200; // 1 / GROUP_MIN_FRAC of samples
 pub const SHEET_ALIGN: usize = 64;
 /// Golden ratio: adjacent ladder sides shrink by ~phi.
 pub const PHI: f32 = 1.618_034;
+/// Multiplier for input geometry tagged low-priority (th-01o): such faces keep
+/// colour coverage and can still get a small tile, but their sample/group
+/// weights drop so they cannot win the hero or carry coverage floors.
+pub const LOW_PRIORITY_WEIGHT: f32 = 0.1;
+/// A candidate direction whose visible surface weight is at least this share
+/// low-priority is kept at the smallest ladder rung: it still delivers colour
+/// coverage for the tagged faces, but can never buy or fill its way to hero.
+pub const LOW_PRIORITY_DIR_SHARE: f32 = 0.9;
 
 #[derive(Clone)]
 pub struct Sample {
@@ -90,6 +98,18 @@ pub struct Sample {
     pub weight: f32,
     /// true when all four UV neighbours belong to the same group (not a face edge)
     pub interior: bool,
+    /// true when the input mesh was tagged low-priority (th-01o)
+    pub low_priority: bool,
+}
+
+impl Sample {
+    /// Objective weight: physical surface weight, times LOW_PRIORITY_WEIGHT
+    /// for tagged geometry. Density (world area per texel) stays physical so
+    /// the q term is unchanged; only the planner's preference drops.
+    #[inline]
+    pub fn obj_weight(&self) -> f32 {
+        if self.low_priority { self.weight * LOW_PRIORITY_WEIGHT } else { self.weight }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -320,6 +340,7 @@ pub fn samples(meshes: &[Mesh], atlas: usize) -> (Vec<Sample>, usize) {
     let mut tri_samples: Vec<usize> = Vec::new();
     let mut tri_area: Vec<f32> = Vec::new();
     let mut tri_group: Vec<usize> = Vec::new();
+    let mut tri_low: Vec<bool> = Vec::new();
     let mut base = 0usize;
     let mut global_tri = 0usize;
     for m in meshes {
@@ -341,6 +362,7 @@ pub fn samples(meshes: &[Mesh], atlas: usize) -> (Vec<Sample>, usize) {
             tri_area.push(area3);
             tri_samples.push(0);
             tri_group.push(groups.get(base + ti).copied().unwrap_or(0) as usize);
+            tri_low.push(m.low_priority);
             tri_key[global_tri].1 = cen.map(|x| x as f64);
             // rasterize this face in UV space
             let auv = [uv0[0] * a, uv0[1] * a];
@@ -409,13 +431,14 @@ pub fn samples(meshes: &[Mesh], atlas: usize) -> (Vec<Sample>, usize) {
         if o < 0 { continue; }
         let ti = o as usize;
         let n = tri_samples[ti].max(1) as f32;
+        let low_priority = tri_low.get(ti).copied().unwrap_or(false);
         let weight = tri_area[ti] / n;
         let (x, y) = (idx % atlas, idx / atlas);
         let g = tri_group[ti];
         let interior = x > 0 && y > 0 && x + 1 < atlas && y + 1 < atlas
             && ggrid[idx - 1] == g && ggrid[idx + 1] == g
             && ggrid[idx - atlas] == g && ggrid[idx + atlas] == g;
-        out.push(Sample { x, y, p: pos[idx], n: nor[idx], group: g, weight, interior });
+        out.push(Sample { x, y, p: pos[idx], n: nor[idx], group: g, weight, interior, low_priority });
     }
     (out, ngroups)
 }
@@ -589,6 +612,10 @@ struct Cache {
     samples: Vec<Sample>,
     ngroups: usize,
     group_w: Vec<f32>,
+    group_obj_w: Vec<f32>,
+    group_low: Vec<bool>,
+    /// dir_low_share[di] = share of visible surface weight tagged low-priority
+    dir_low_share: Vec<f32>,
     /// per direction: sparse (sample index, visible cos*255) pairs
     base: Vec<Vec<(u32, u8)>>,
     /// H[dir][group] = area-weighted fraction of the group seen at cos >= 0.5
@@ -618,9 +645,14 @@ fn build_cache(meshes: &[Mesh], bbox: &Bbox, margin: f32, samples: &[Sample], ng
         .collect();
     let n = samples.len();
     let mut group_w = vec![0.0f32; ngroups];
+    let mut group_low = vec![false; ngroups];
     for s in samples {
         group_w[s.group] += s.weight;
+        if s.low_priority { group_low[s.group] = true; }
     }
+    let group_obj_w: Vec<f32> = (0..ngroups).map(|g| {
+        if group_low[g] { group_w[g] * LOW_PRIORITY_WEIGHT } else { group_w[g] }
+    }).collect();
     let nlev = levels.len();
     let mut base: Vec<Vec<(u32, u8)>> = Vec::with_capacity(dirs.len());
     // Pass 1: geometric visibility of each sample from each candidate direction.
@@ -751,11 +783,21 @@ fn build_cache(meshes: &[Mesh], bbox: &Bbox, margin: f32, samples: &[Sample], ng
     let mut target_h = vec![0.0f32; ngroups];
     for g in 0..ngroups {
         let ach = h_ach[g];
-        target_h[g] = if ach >= 0.10 && group_n[g] >= min_group_n {
+        target_h[g] = if !group_low[g] && ach >= 0.10 && group_n[g] >= min_group_n {
             (0.90 * ach).min(0.95)
         } else { 0.0 };
     }
-    Cache { dirs, samples: samples.to_vec(), ngroups, group_w, base, h, full, full_any,
+    let dir_low_share: Vec<f32> = base.iter().map(|b| {
+        let (mut all, mut low) = (0.0f64, 0.0f64);
+        for &(si, _) in b {
+            let s = &samples[si as usize];
+            all += s.weight as f64;
+            if s.low_priority { low += s.weight as f64; }
+        }
+        if all > 0.0 { (low / all) as f32 } else { 0.0 }
+    }).collect();
+    Cache { dirs, samples: samples.to_vec(), ngroups, group_w, group_obj_w, group_low, dir_low_share,
+            base, h, full, full_any,
             a, k: kfull, rects, levels: levels.to_vec(), h_ach, target_h, res_scale, sample_scale: 1.0 }
 }
 
@@ -783,10 +825,10 @@ fn objective_arrays(cache: &Cache, plan: &[(usize, usize)]) -> (Vec<f32>, Vec<f3
     let mut f = 0.0f64;
     let sc = cache.sample_scale;
     for i in 0..n {
-        f += OBJECTIVE_SAMPLE_W * cache.samples[i].weight as f64 * sc * bq[i] as f64;
+        f += OBJECTIVE_SAMPLE_W * cache.samples[i].obj_weight() as f64 * sc * bq[i] as f64;
     }
     for g in 0..cache.ngroups {
-        let wg = cache.group_w[g] as f64 * sc;
+        let wg = cache.group_obj_w[g] as f64 * sc;
         f += OBJECTIVE_GROUP_W * wg * ba[g] as f64;
         let short = (cache.target_h[g] - bh[g]).max(0.0) as f64;
         f -= GROUP_PENALTY * wg * short;
@@ -804,13 +846,13 @@ fn marginal(cache: &Cache, cand: (usize, usize), bq: &[f32], ba: &[f32], bh: &[f
         let idx = si as usize;
         let v = q8_of(&cache.samples[idx], c8, kk, cache.res_scale) as f32 / 255.0;
         if v > bq[idx] {
-            gain += OBJECTIVE_SAMPLE_W * cache.samples[idx].weight as f64 * sc * (v - bq[idx]) as f64;
+            gain += OBJECTIVE_SAMPLE_W * cache.samples[idx].obj_weight() as f64 * sc * (v - bq[idx]) as f64;
         }
     }
     let av = &cache.a[cand.0][cand.1];
     for g in 0..cache.ngroups {
         if av[g] > ba[g] {
-            gain += OBJECTIVE_GROUP_W * cache.group_w[g] as f64 * sc * (av[g] - ba[g]) as f64;
+            gain += OBJECTIVE_GROUP_W * cache.group_obj_w[g] as f64 * sc * (av[g] - ba[g]) as f64;
         }
     }
     let hv = &cache.h[cand.0];
@@ -820,7 +862,7 @@ fn marginal(cache: &Cache, cand: (usize, usize), bq: &[f32], ba: &[f32], bh: &[f
         let new_bh = bh[g].max(hv[g]);
         let old_def = (t - bh[g]).max(0.0) as f64;
         let new_def = (t - new_bh).max(0.0) as f64;
-        gain += GROUP_PENALTY * cache.group_w[g] as f64 * sc * (old_def - new_def);
+        gain += GROUP_PENALTY * cache.group_obj_w[g] as f64 * sc * (old_def - new_def);
     }
     if cache.dirs[cand.0].golden { gain += GOLDEN_BONUS; }
     gain
@@ -870,6 +912,9 @@ fn allocate_levels(cache: &Cache, dirs: &[usize], pinned_n: usize, forced_n: usi
             }
             levs[vi] = best_lev;
         }
+    }
+    for vi in pinned_n..dirs.len() {
+        if cache.dir_low_share[dirs[vi]] >= LOW_PRIORITY_DIR_SHARE { levs[vi] = last; }
     }
     let area_of = |vi: usize, lev: usize| -> usize {
         let (w, h) = cache.rects[dirs[vi]][lev];
@@ -953,6 +998,7 @@ fn allocate_levels(cache: &Cache, dirs: &[usize], pinned_n: usize, forced_n: usi
             let cur = levs[vi];
             if cur == 0 { continue; }
             let d = dirs[vi];
+            if cache.dir_low_share[d] >= LOW_PRIORITY_DIR_SHARE { continue; }
             let (ow, oh) = cache.rects[d][cur];
             let area_o = ow * oh;
             let kcur = cache.k[d][cur];
@@ -972,7 +1018,7 @@ fn allocate_levels(cache: &Cache, dirs: &[usize], pinned_n: usize, forced_n: usi
                 let qn = q8_of(&cache.samples[idx], c8, kcand, cache.res_scale) as f32 / 255.0;
                 let dc = (qc - ex).max(0.0) - (qn - ex).max(0.0);
                 if dc != 0.0 {
-                    df -= OBJECTIVE_SAMPLE_W * cache.samples[idx].weight as f64 * sc * dc as f64;
+                    df -= OBJECTIVE_SAMPLE_W * cache.samples[idx].obj_weight() as f64 * sc * dc as f64;
                 }
             }
             let acur = &cache.a[d][cur];
@@ -982,7 +1028,7 @@ fn allocate_levels(cache: &Cache, dirs: &[usize], pinned_n: usize, forced_n: usi
                 let cur_v = acur[g].max(ex);
                 let new_v = acand[g].max(ex);
                 if new_v > cur_v {
-                    df += OBJECTIVE_GROUP_W * cache.group_w[g] as f64 * sc * (new_v - cur_v) as f64;
+                    df += OBJECTIVE_GROUP_W * cache.group_obj_w[g] as f64 * sc * (new_v - cur_v) as f64;
                 }
             }
             if df <= 1e-12 { continue; }
@@ -1058,6 +1104,7 @@ fn pack_levels(cache: &Cache, dirs: &[usize], levs: &mut [usize], pinned_n: usiz
             if vi < pinned_n { continue; }
             let cur = levs[vi];
             if cur == 0 { continue; }
+            if cache.dir_low_share[dirs[vi]] >= LOW_PRIORITY_DIR_SHARE { continue; }
             let cur_area = {
                 let (w, h) = cache.rects[dirs[vi]][cur];
                 w * h
@@ -1156,8 +1203,10 @@ fn protected_groups(samples: &[Sample], ngroups: usize, baseline: &[(Vec<u8>, bo
     }
     let total: usize = size.iter().sum();
     let min_size = (total / 100).max(1000);
+    let mut group_low = vec![false; ngroups];
+    for s in samples { if s.low_priority { group_low[s.group] = true; } }
     let prot: Vec<usize> = (0..ngroups).filter(|&g| {
-        if size[g] < min_size { return false; }
+        if group_low[g] || size[g] < min_size { return false; }
         let vf = vis[g] as f64 / size[g] as f64;
         let sf = single[g] as f64 / size[g] as f64;
         vf >= 0.90 && sf >= 0.90 && sf < 0.95
@@ -1358,10 +1407,10 @@ fn reference_objective(cache: &Cache) -> f64 {
     let sc = cache.sample_scale;
     let mut f = 0.0f64;
     for i in 0..n {
-        f += OBJECTIVE_SAMPLE_W * cache.samples[i].weight as f64 * sc * bq[i] as f64;
+        f += OBJECTIVE_SAMPLE_W * cache.samples[i].obj_weight() as f64 * sc * bq[i] as f64;
     }
     for g in 0..ng {
-        let wg = cache.group_w[g] as f64 * sc;
+        let wg = cache.group_obj_w[g] as f64 * sc;
         f += OBJECTIVE_GROUP_W * wg * ba[g] as f64;
         let short = (cache.target_h[g] - bh[g]).max(0.0) as f64;
         f -= GROUP_PENALTY * wg * short;
@@ -1655,7 +1704,7 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
     let mut gw = vec![0.0f32; ngroups];
     for smp in &opt_samples { gw[smp.group] += smp.weight; }
     let mut poor: Vec<usize> = (0..ngroups)
-        .filter(|&g| gw[g] > 0.0 && (!cache0.full_any[g]
+        .filter(|&g| gw[g] > 0.0 && !cache0.group_low[g] && (!cache0.full_any[g]
             || (cache0.h_ach[g] >= 0.05 && cache0.h_ach[g] < 0.70)))
         .collect();
     poor.sort_by(|&a, &b| gw[b].total_cmp(&gw[a]).then(a.cmp(&b)));
@@ -1945,6 +1994,7 @@ mod tests {
     fn full_visibility_requires_every_interior_sample_seen() {
         let mk = |x: usize, interior: bool| Sample {
             x, y: 0, p: [0.0; 3], n: [0.0, 0.0, 1.0], group: 0, weight: 1.0, interior,
+            low_priority: false,
         };
         let samples = vec![mk(0, false), mk(1, true), mk(2, true)];
         let full_mask = vec![1u8, 1, 1];
@@ -1987,7 +2037,7 @@ mod tests {
             indices.push([base, base + 1, base + 2]);
             indices.push([base, base + 2, base + 3]);
         }
-        Mesh { name: "box".into(), positions, uvs, normals, indices }
+        Mesh { name: "box".into(), low_priority: false, positions, uvs, normals, indices }
     }
 
     #[test]
@@ -2133,7 +2183,7 @@ mod tests {
         let normals = vec![[0.0, 0.0, 1.0]; 4].into_iter()
             .chain(vec![[0.0, 0.0, -1.0]; 4]).collect();
         let indices = vec![[0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6]];
-        let mesh = Mesh { name: "panel".into(), positions, uvs, normals, indices };
+        let mesh = Mesh { name: "panel".into(), low_priority: false, positions, uvs, normals, indices };
         let meshes = vec![mesh];
         let bbox = fit::robust_bbox(&meshes);
         let opt = optimize(&meshes, &bbox, 256, 1.2, &[]);
@@ -2350,7 +2400,7 @@ mod tests {
         for &(c, h) in boxes {
             push_box_cells(&mut pos, &mut uvs, &mut normals, &mut idx, c, h, &mut cells);
         }
-        Mesh { name: name.into(), positions: pos, uvs, normals, indices: idx }
+        Mesh { name: name.into(), low_priority: false, positions: pos, uvs, normals, indices: idx }
     }
 
     fn torus_mesh(name: &str, rmaj: f32, rtube: f32, seg: usize, sides: usize) -> Mesh {
@@ -2386,7 +2436,7 @@ mod tests {
                 }
             }
         }
-        Mesh { name: name.into(), positions: pos, uvs, normals: Vec::new(), indices: idx }
+        Mesh { name: name.into(), low_priority: false, positions: pos, uvs, normals: Vec::new(), indices: idx }
     }
 
     fn cylinder_mesh(name: &str, radius: f32, height: f32, seg: usize) -> Mesh {
@@ -2441,7 +2491,125 @@ mod tests {
                 if (n[1] > 0.0) != want_up { idx.push([tri[0], tri[2], tri[1]]); } else { idx.push(tri); }
             }
         }
-        Mesh { name: name.into(), positions: pos, uvs, normals: Vec::new(), indices: idx }
+        Mesh { name: name.into(), low_priority: false, positions: pos, uvs, normals: Vec::new(), indices: idx }
+    }
+
+    /// Knob-like frustum split into side, top and underside meshes so the
+    /// underside can carry the low-priority tag independently (th-01o).
+    /// Bottom cap is wider than the top so, untagged, it naturally competes
+    /// for the hero panel.
+    fn knob_parts(tag_underside: bool) -> Vec<Mesh> {
+        let (rb, rt, height, seg) = (1.0f32, 0.45f32, 0.7f32, 24usize);
+        let hy = height * 0.5;
+        let mut side = Mesh { name: "knob-side".into(), low_priority: false,
+            positions: Vec::new(), uvs: Vec::new(), normals: Vec::new(), indices: Vec::new() };
+        for i in 0..=seg {
+            let th = std::f32::consts::TAU * i as f32 / seg as f32;
+            let (cx, cz) = (th.cos(), th.sin());
+            for (j, y, r) in [(0usize, -hy, rb), (1, hy, rt)] {
+                side.positions.push([r * cx, y, r * cz]);
+                side.uvs.push([i as f32 / seg as f32, j as f32 * 0.12]);
+            }
+        }
+        for i in 0..seg {
+            let a = (i * 2) as u32; let b = (i * 2 + 1) as u32;
+            let c = ((i + 1) * 2 + 1) as u32; let d = ((i + 1) * 2) as u32;
+            for tri in [[a, b, c], [a, c, d]] {
+                let p0 = side.positions[tri[0] as usize]; let p1 = side.positions[tri[1] as usize]; let p2 = side.positions[tri[2] as usize];
+                let e1 = [p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2]];
+                let e2 = [p2[0]-p0[0], p2[1]-p0[1], p2[2]-p0[2]];
+                let n = [e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0]];
+                let cen = [(p0[0]+p1[0]+p2[0])/3.0, (p0[1]+p1[1]+p2[1])/3.0, (p0[2]+p1[2]+p2[2])/3.0];
+                if n[0]*cen[0] + n[2]*cen[2] < 0.0 { side.indices.push([tri[0], tri[2], tri[1]]); } else { side.indices.push(tri); }
+            }
+        }
+        let cap = |name: &str, top: bool, r: f32, uvbase: f32, low: bool| -> Mesh {
+            let y = if top { hy } else { -hy };
+            let mut m = Mesh { name: name.into(), low_priority: low,
+                positions: Vec::new(), uvs: Vec::new(), normals: Vec::new(), indices: Vec::new() };
+            let ci = 0u32;
+            m.positions.push([0.0, y, 0.0]);
+            m.uvs.push([0.25, uvbase + 0.25]);
+            for i in 0..seg {
+                let th = std::f32::consts::TAU * i as f32 / seg as f32;
+                m.positions.push([r * th.cos(), y, r * th.sin()]);
+                m.uvs.push([0.25 + 0.25 * th.cos(), uvbase + 0.25 + 0.25 * th.sin()]);
+            }
+            for i in 0..seg {
+                let a = ci;
+                let b = ci + 1 + i as u32;
+                let c = ci + 1 + ((i + 1) % seg) as u32;
+                let tri = [a, b, c];
+                let p0 = m.positions[tri[0] as usize]; let p1 = m.positions[tri[1] as usize]; let p2 = m.positions[tri[2] as usize];
+                let e1 = [p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2]];
+                let e2 = [p2[0]-p0[0], p2[1]-p0[1], p2[2]-p0[2]];
+                let n = [e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0]];
+                if (n[1] > 0.0) != top { m.indices.push([tri[0], tri[2], tri[1]]); } else { m.indices.push(tri); }
+            }
+            m
+        };
+        vec![
+            side,
+            cap("knob-top", true, rt, 0.5, false),
+            cap("knob-underside", false, rb, 0.0, tag_underside),
+        ]
+    }
+
+    fn hero_view(plan: &Plan) -> &PlanView {
+        plan.views.iter().max_by(|a, b| (a.rect.w * a.rect.h).cmp(&(b.rect.w * b.rect.h))).unwrap()
+    }
+
+    #[test]
+    fn low_priority_measures_underside_without_letting_it_win_the_hero() {
+        // th-01o: a tagged underside keeps colour coverage and weight 0.1,
+        // loses its coverage floor, and cannot take the hero rung.
+        let untagged = knob_parts(false);
+        let tagged = knob_parts(true);
+        let bbox = fit::robust_bbox(&untagged);
+        let (s_un, _) = samples(&untagged, 128);
+        let (s_tg, _) = samples(&tagged, 128);
+        let is_under = |s: &Sample| s.p[1] < 0.0 && s.n[1] < -0.5;
+        let n_un = s_un.iter().filter(|s| is_under(s)).count();
+        let n_tg = s_tg.iter().filter(|s| is_under(s)).count();
+        assert!(n_un > 0 && n_tg > 0, "underside must own samples");
+        assert!(s_un.iter().filter(|s| is_under(s)).all(|s| !s.low_priority));
+        assert!(s_tg.iter().filter(|s| is_under(s)).all(|s| s.low_priority));
+        // physical weight (density) is unchanged; only the objective weight drops
+        let w_un: f32 = s_un.iter().filter(|s| is_under(s)).map(|s| s.obj_weight()).sum();
+        let w_tg: f32 = s_tg.iter().filter(|s| is_under(s)).map(|s| s.obj_weight()).sum();
+        let phys_un: f32 = s_un.iter().filter(|s| is_under(s)).map(|s| s.weight).sum();
+        let phys_tg: f32 = s_tg.iter().filter(|s| is_under(s)).map(|s| s.weight).sum();
+        let ratio = w_tg / w_un;
+        assert!((phys_tg / phys_un - 1.0).abs() < 0.02, "physical weight changed: {phys_tg} vs {phys_un}");
+        assert!((ratio - LOW_PRIORITY_WEIGHT).abs() < 0.02,
+                "underside objective weight ratio {ratio:.3}, want {LOW_PRIORITY_WEIGHT}");
+
+        let opt_un = optimize(&untagged, &bbox, 512, 1.2, &[]);
+        let opt_tg = optimize(&tagged, &bbox, 512, 1.2, &[]);
+        let hero_un = hero_view(&opt_un.plan);
+        let hero_tg = hero_view(&opt_tg.plan);
+        assert!(hero_un.el < -20.0,
+                "fixture sanity: untagged underside should win hero, got AZ {:.0} EL {:.0}",
+                hero_un.az, hero_un.el);
+        assert!(hero_tg.el > -20.0,
+                "tagged underside still won hero: AZ {:.0} EL {:.0} {}x{}",
+                hero_tg.az, hero_tg.el, hero_tg.rect.w, hero_tg.rect.h);
+        let under_tg = opt_tg.plan.views.iter()
+            .find(|v| v.el < -20.0).expect("tagged underside should still get a colour tile");
+        assert!(under_tg.rect.w < HERO_SIDE && under_tg.rect.h < HERO_SIDE,
+                "tagged underside tile {}x{} is at hero size", under_tg.rect.w, under_tg.rect.h);
+        // Low-priority groups carry no coverage floor, so the tagged plan has
+        // strictly fewer floor targets (the underside's floor is dropped) and
+        // still meets every remaining floor.
+        assert!(opt_tg.plan.stats.group_targets < opt_un.plan.stats.group_targets,
+                "tagged floors {} vs untagged {}",
+                opt_tg.plan.stats.group_targets, opt_un.plan.stats.group_targets);
+        assert_eq!(opt_tg.plan.stats.group_targets_ok, opt_tg.plan.stats.group_targets,
+                   "tagged plan floors: {:?}", opt_tg.tried);
+        assert!(opt_tg.tried.iter().any(|t| t.feasible), "tagged plan infeasible: {:?}", opt_tg.tried);
+        // Worth keeping the panel on record: tagged underside still gets some
+        // sample coverage in the plan (it was not deleted from the object).
+        assert!(opt_tg.plan.stats.seen > 0);
     }
 
     fn combine(name: &str, parts: Vec<Mesh>) -> Mesh {
@@ -2453,7 +2621,7 @@ mod tests {
             normals.extend_from_slice(&m.normals);
             for t in &m.indices { idx.push([t[0] + base, t[1] + base, t[2] + base]); }
         }
-        Mesh { name: name.into(), positions: pos, uvs, normals, indices: idx }
+        Mesh { name: name.into(), low_priority: false, positions: pos, uvs, normals, indices: idx }
     }
 
     fn fixture_meshes(which: &str) -> Vec<Mesh> {

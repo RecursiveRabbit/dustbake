@@ -1072,6 +1072,7 @@ mod tests {
     fn quad_mesh() -> Mesh {
         Mesh {
             name: "quad".into(),
+            low_priority: false,
             positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
             uvs: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
             normals: vec![[0., 0., 1.]; 4],
@@ -1200,6 +1201,7 @@ mod tests {
         // must discard A on that face and give the whole face camera B's green.
         let m = Mesh {
             name: "occluded_quad".into(),
+            low_priority: false,
             positions: vec![
                 [0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.],
                 [0., 0., 1.], [0.5, 0., 1.], [0.5, 1., 1.], [0., 1., 1.],
@@ -1347,6 +1349,7 @@ mod tests {
     fn coplanar_triangles_share_a_group_and_bent_ones_do_not() {
         let m = Mesh {
             name: "quad".into(),
+            low_priority: false,
             positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 1.]],
             uvs: vec![[0., 0.]; 5],
             normals: vec![[0., 0., 1.]; 5],

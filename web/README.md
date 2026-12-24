@@ -28,6 +28,8 @@ resulting atlas, GLB, depth sheet, spin and run log.
   `front` (0/0), `back` (180/0); AZ is normalised to [0,360), EL must be in [-90,90], max 16
   (deduped). Each forced shot is locked into the view planner and pinned to the **hero**
   ladder rung; the planner fills the remaining panels and never drops a forced shot.
+  Low-priority input geometry (`dustbake_lowprio*` material or `lowprio*` node/mesh name)
+  is weighted 0.1 in the planner and carries no coverage floor; see **Accepted inputs**.
 - `GET /api/jobs/<id>`, `/files`, `/files/<name>`, and `/log` — status and safe output reads.
 - `POST /api/jobs/<id>/flag` — accepts JSON `{whats_wrong, by?}` and returns `201`: the user's
   verdict on a generation, stored **beside** the record in `<runs>/<id>/flag.json` (append-only,
@@ -157,6 +159,19 @@ unit binds the tailnet address, so there is no public door and no LAN exposure.
 
 Every job keeps the file exactly as submitted under `source/`, and the conversion, when there
 is one, is written into `out/run.log` before the pipeline starts.
+
+**Low-priority faces/parts (th-01o).** A `.glb` can mark geometry the camera should not
+chase — an underside, back panel or interior face — with a naming convention in the input
+glTF: a **material** whose name starts with `dustbake_lowprio` (e.g. `dustbake_lowprio`,
+`dustbake_lowprio_underside`), or a **node or mesh** name starting with `lowprio` or
+`dustbake_lowprio` (case-insensitive, `-` and `_` equivalent). Tagged geometry keeps its
+physical surface weight so the q/density term is honest, but its sample and group objective
+weights are multiplied by `LOW_PRIORITY_WEIGHT = 0.1` and its coplanar groups get **no
+coverage floor**. Directions that see only low-priority geometry (>=90% of visible weight,
+`LOW_PRIORITY_DIR_SHARE`) are held at the smallest ladder rung (256 px) and skipped by
+upgrade/plateau-fill: it still receives colour coverage on a small tile, but it cannot win
+the hero rung or force a floor. `views_forced` can still pin a tagged side to the hero if
+a specific shot is wanted.
 
 ### Generator preflight
 

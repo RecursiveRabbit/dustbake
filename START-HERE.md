@@ -44,6 +44,12 @@ Three things matter in that command:
   `run.json.view_plan` / `cams.json`.
 - **`--comfy`** must point at the MOSS host. The built-in default is sanitised to localhost and
   will fail on this pod.
+- **Low-priority parts** (e.g. an underside that keeps winning the hero panel): tag the
+  geometry in the input GLB with a material named `dustbake_lowprio` (or prefixed with it),
+  or a node/mesh name prefixed `lowprio` or `dustbake_lowprio` (case-insensitive). Tagged
+  faces keep colour coverage and a small tile but are weighted 0.1 in the view planner and
+  carry no coverage floor. To pin a specific hero instead, use `views_forced` (API) /
+  `--view AZ/EL` (`run`).
 
 ## 4. What you should get
 

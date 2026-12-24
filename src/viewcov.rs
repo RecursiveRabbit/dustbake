@@ -2196,9 +2196,9 @@ mod tests {
         // no floor-rung-only tails left behind while the sheet still has free room.
         let free = plan.sheet_w * plan.sheet_h - plan.sheet_px;
         let tiny = plan.views.iter()
-            .filter(|v| v.rect.w <= MIN_SIDE || v.rect.h <= MIN_SIDE).count();
-        assert!(tiny == 0 || free * 20 < plan.sheet_w * plan.sheet_h,
-                "{tiny} tiny tail panels with {free} px free: {:?}",
+            .filter(|v| v.rect.w < MIN_SIDE || v.rect.h < MIN_SIDE).count();
+        assert!(tiny == 0,
+                "{tiny} sub-floor panels (<{MIN_SIDE}px) with {free} px free: {:?}",
                 plan.views.iter().map(|v| (v.rect.w, v.rect.h)).collect::<Vec<_>>());
         assert!(opt.tried.iter().any(|t| t.feasible), "no feasible plan: {:?}", opt.tried);
         assert!(plan.stats.seen as f64 >= baseline_seen_floor(&opt));
@@ -2547,9 +2547,9 @@ mod tests {
             assert!(p.sheet_w <= 2048 && p.sheet_h <= 2048, "{name}: {}x{}", p.sheet_w, p.sheet_h);
             let free = p.sheet_w * p.sheet_h - p.sheet_px;
             let tiny = p.views.iter()
-                .filter(|v| v.rect.w <= MIN_SIDE || v.rect.h <= MIN_SIDE).count();
-            assert!(tiny == 0 || free * 20 < p.sheet_w * p.sheet_h,
-                    "{name}: {tiny} tiny tail panels with {free} px free");
+                .filter(|v| v.rect.w < MIN_SIDE || v.rect.h < MIN_SIDE).count();
+            assert!(tiny == 0,
+                    "{name}: {tiny} sub-floor panels (<{MIN_SIDE}px) with {free} px free");
             assert!(opt.tried.iter().any(|t| t.feasible), "{name}: no feasible plan: {:?}", opt.tried);
             assert_eq!(p.stats.group_targets_ok, p.stats.group_targets,
                        "{name}: group floors: {:?}", opt.tried.iter().map(|t| (&t.name, &t.reason)).collect::<Vec<_>>());

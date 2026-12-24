@@ -267,8 +267,12 @@ class TicketingTest(unittest.TestCase):
         self.assertEqual(bead["title"], "review reason: Boring")
         self.assertEqual(bead["external_ref"], "dustbake:review-reason:boring")
         self.assertEqual(bead["labels"], ["kevu"])
+        # Evans 2026-12-24: a review reject is a direct message to bomu — @bomu on the
+        # new reason ticket and on each comment (beads-wake wakes on mentioned)
+        self.assertIn("@bomu", bead["description"])
         texts = [c["text"] for c in self.client.comments if c["bead"] == bead["id"]]
         self.assertEqual(len(texts), 1)
+        self.assertTrue(texts[0].startswith("@bomu"), texts[0][:60])
         self.assertIn("aaaa11112222", texts[0])
         self.assertIn("keep the cushion shape" if False else "the seat is melted", texts[0])
         self.assertIn("/review#job-aaaa11112222", texts[0])
@@ -279,6 +283,7 @@ class TicketingTest(unittest.TestCase):
         self.assertEqual(len(self.client.created), 1)
         texts = [c["text"] for c in self.client.comments if c["bead"] == bead["id"]]
         self.assertEqual(len(texts), 2)
+        self.assertTrue(texts[1].startswith("@bomu"), texts[1][:60])
         self.assertIn("bbbb11112222", texts[1])
         self.assertIn("flat grey", texts[1])
         # a new reason -> a new bead
@@ -287,6 +292,7 @@ class TicketingTest(unittest.TestCase):
         self.assertEqual(len(self.client.created), 2)
         self.assertEqual(self.client.created[1]["title"], "review reason: Dial Block")
         self.assertEqual(self.client.created[1]["external_ref"], "dustbake:review-reason:dial block")
+        self.assertIn("@bomu", self.client.created[1]["description"])
         # sweep again is a no-op (no duplicate comments/beads)
         n = len(self.client.comments)
         self.sweep()

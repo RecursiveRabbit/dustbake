@@ -8,10 +8,28 @@ Status: 2026-12-11. Verified end to end on sculta models and MOSS sheets.
 
 One command:
 
-    dustbake run model.glb out/ --desc "a worn red gaming chair" --views 16 --atlas 1024
+    dustbake run model.glb out/ --desc "a worn red gaming chair" --views 16 --atlas 2048
 
 A `.sculta` argument compiles first (`npx @sculta/cli render --scene -o`); a `.glb`
 argument is copied. `OUT` is positional — there is no `--out` flag. Everything downstream reads the same manifest the renderer wrote.
+
+### Master bake and export resolution (th-bn4)
+
+The bake **master is always 2048×2048**: `texels`, projection, the coherent vote,
+fill and fallback all run at 2048, sampling the MOSS sheet at its own resolution
+without shrinking it first. `atlas.png` and the diagnostic maps (`_observability`,
+`_counts`, `_coverage`, `_fallback`) are written at 2048.
+
+`--atlas N` on `run` is the **export/embed resolution**, never a bake size. When
+`N < 2048`, `bake --export-atlas N` writes `atlas_<N>.png` (e.g. `atlas_512.png`,
+`atlas_1024.png`) beside the master using an sRGB-aware area (box) filter in linear
+light — never a second bake. `model_textured.glb` embeds the 2048 master unless
+`DUSTBAKE_TEXTURE_CAP=N` caps the embedded texture (the exported copy is written
+even if you did not ask for it). `run.json` records `bake_atlas: 2048`,
+`output_atlas: N` and `embed_atlas`; the job status carries `bake_atlas` and
+`output_atlas`. Pixel-distance defaults in bake (blend edge width, fallback radius)
+are expressed in 512-texel UV units and scale with the atlas, so a 2048 master
+downsampled to 512 keeps the same edge blend as a direct 512 bake.
 
 ## Invariants
 
@@ -123,6 +141,9 @@ aesthetic judgement, and both fail loudly.
     DUSTBAKE_SAMPLES=samples.csv   per (texel, camera) records
     DUSTBAKE_CAMS=cams.json        camera manifest from views/bake
     DUSTBAKE_FILL=n                fill passes (default 6; large values flood the atlas)
+    DUSTBAKE_TEXTURE_CAP=n         cap the GLB's embedded texture (default: master 2048)
+    DUSTBAKE_BLEND_R=n             edge blend width in 512-texel UV units (scales with atlas)
+    DUSTBAKE_FALLBACK_RADIUS=n     fallback neighbour radius in 512-texel UV units
     DUSTBAKE_PAD=k                 ortho padding (default 1.08 of the object's largest extent)
     DUSTBAKE_ELEV=lo,hi            elevation range (must match the generator)
     DUSTBAKE_KEY_TOL / DUSTBAKE_NORM / DUSTBAKE_NOREG   ablations
@@ -152,14 +173,17 @@ Wall clock ~140 s, of which MOSS is ~110 s. The log prints, in order:
     views: 16 cameras, N parts, object X m, sheet 2048x2048 -> out/<name>/depth.png
     moss: got out/<name>/moss.png 108.3 s
     coverage: N direct texels (35-45%), max 9 votes
-    bake: M texels, atlas 1024^2 -> out/<name>/atlas.png
+    export: atlas 1024^2 (box, linear light) -> out/<name>/atlas_1024.png
+    bake: M texels, atlas 2048^2 -> out/<name>/atlas.png
     FINISH: wrote out/<name>/model_textured.glb
     FINISH_DONE
     gif 48 frames -> out/<name>/spin.gif
     run: done
 
 Nine files should exist: `depth.png`, `cams.json`, `moss.png`, `atlas.png`,
-`model_textured.glb`, `view_045/135/225/315.png`, `spin.gif`.
+`model_textured.glb`, `view_045/135/225/315.png`, `spin.gif`. When `--atlas` is
+below 2048 the downsampled `atlas_<N>.png` is there too (not a tenth pipeline
+output, an export copy of `atlas.png`).
 
 The atlas should be **painted ≈ 1.00** (fill runs to convergence). A few percent of
 very dark texels is deliberate shadow or soot, not a hole.

@@ -1870,6 +1870,30 @@ class DashboardTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_master_export_atlas_sizes_are_recorded_and_export_copies_downloadable(self):
+        """th-bn4: the bake master is 2048 and the requested atlas is the export size.
+        run.json carries both; status records them; atlas_<N>.png copies are output files."""
+        import dustbake_dashboard as dd
+        self.assertTrue(dd.is_output_name("atlas.png"))
+        self.assertTrue(dd.is_output_name("atlas_512.png"))
+        self.assertTrue(dd.is_output_name("atlas_1024.png"))
+        self.assertFalse(dd.is_output_name("atlas_evil.png"))
+        job = self.store.create("tiny.glb", "a tiny chair", 4, 512, b"glb")
+        out = self.store.root / job["id"] / "out"
+        (out / "run.json").write_text(json.dumps(
+            {"bake_atlas": 2048, "output_atlas": 512, "atlas": str(out / "atlas.png")}),
+            encoding="utf-8")
+        self.store._record_atlas_sizes(job["id"], out)
+        recorded = self.store._read(job["id"])
+        self.assertEqual(recorded.get("bake_atlas"), 2048)
+        self.assertEqual(recorded.get("output_atlas"), 512)
+        # defaults: POST without an explicit atlas requests the 2048 master export
+        status, body = self.json_request("/api/jobs", "POST", {
+            "filename": "tiny.glb", "description": "a tiny chair", "views": 4,
+            "data_b64": base64.b64encode(b"glb").decode()})
+        self.assertEqual(status, 202, body)
+        self.assertEqual(body["atlas"], 2048)
+
 
 if __name__ == "__main__":
     unittest.main()

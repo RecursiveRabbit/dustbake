@@ -374,9 +374,10 @@ impl Bake {
                 }
                 if boundary { d[i] = 0; q.push_back(i); }
             }
+            let edge_cap = ((32.0 * a as f32 / 512.0) as u16).max(1);
             while let Some(i) = q.pop_front() {
                 let di = d[i];
-                if di >= 32 { continue; }
+                if di >= edge_cap { continue; }
                 let x = i % a; let y = i / a; let g = group_of[i];
                 for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
                     let nx = x as i32 + dx; let ny = y as i32 + dy;
@@ -495,7 +496,10 @@ impl Bake {
                     }
                     Some(acc)
                 };
-                let r: f32 = std::env::var("DUSTBAKE_BLEND_R").ok().and_then(|v| v.parse().ok()).unwrap_or(6.0);
+                // Pixel-distance knobs are defined in 512-texel UV units and scale with
+                // the bake resolution so a 2048 master downsampled to 512 keeps the same
+                // edge blend width (th-bn4: master bake).
+                let r: f32 = std::env::var("DUSTBAKE_BLEND_R").ok().and_then(|v| v.parse().ok()).unwrap_or(6.0 * a as f32 / 512.0);
                 let i = t.y as usize * a + t.x as usize;
                 let h = ((edge_dist[i] as f32) / r).clamp(0.0, 1.0);
                 let h = h * h * (3.0 - 2.0 * h);
@@ -582,7 +586,7 @@ impl Bake {
             // grain: the hash noise was a visible salt-and-pepper splotch on any large
             // unknown island.
             let rad = std::env::var("DUSTBAKE_FALLBACK_RADIUS").ok()
-                .and_then(|v| v.parse().ok()).unwrap_or(8usize);
+                .and_then(|v| v.parse().ok()).unwrap_or((8.0 * a as f32 / 512.0).round() as usize);
             let darken = std::env::var("DUSTBAKE_FALLBACK_DARKEN").ok()
                 .and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.55);
             let mut order: Vec<(usize, f32)> = Vec::new();

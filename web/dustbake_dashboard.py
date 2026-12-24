@@ -124,7 +124,9 @@ OUTPUT_NAMES = {
 }
 # Per-camera renders are named for their bearing, so they cannot be a literal list. Three digits
 # and a fixed prefix/suffix: an output name cannot escape the job's own out/ directory through this.
-OUTPUT_PATTERNS = (re.compile(r"^view_\d{3}\.png$"), re.compile(r"^thumb_\d{3}\.jpg$"))
+OUTPUT_PATTERNS = (re.compile(r"^view_\d{3}\.png$"), re.compile(r"^thumb_\d{3}\.jpg$"),
+                   # downsampled export copies of the 2048 master atlas (th-bn4)
+                   re.compile(r"^atlas_\d+\.png$"))
 
 
 def is_output_name(name: str) -> bool:
@@ -599,6 +601,23 @@ class JobStore:
                 changes["moss_source"] = pdoc["source"]
             if isinstance(pdoc.get("generator"), dict):
                 changes["moss_generator"] = pdoc["generator"]
+        if changes:
+            self._update(job_id, **changes)
+
+    def _record_atlas_sizes(self, job_id: str, out: Path) -> None:
+        """Persist the master/export atlas sizes the run recorded (th-bn4): run.json's
+        bake_atlas (always 2048) and output_atlas (the requested export size)."""
+        try:
+            doc = json.loads((out / "run.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return
+        if not isinstance(doc, dict):
+            return
+        changes = {}
+        for key in ("bake_atlas", "output_atlas"):
+            value = doc.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                changes[key] = value
         if changes:
             self._update(job_id, **changes)
 
@@ -1452,6 +1471,7 @@ class JobStore:
                     log.flush()
                 code = process.wait(timeout=1800)
                 self._record_moss_seed(job["id"], out)
+                self._record_atlas_sizes(job["id"], out)
                 if code == 0:
                     depth_size = png_dimensions(out / "depth.png")
                     moss_size = png_dimensions(out / "moss.png")
@@ -1485,6 +1505,7 @@ class JobStore:
                 os.killpg(process.pid, signal.SIGTERM)
                 process.wait(timeout=15)
                 self._record_moss_seed(job["id"], out)
+                self._record_atlas_sizes(job["id"], out)
                 raise
 
 
@@ -2258,7 +2279,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                     return self._json({"error": "invalid reader token (Authorization: Bearer)"},
                                       HTTPStatus.UNAUTHORIZED)
                 job = store.create(str(value.get("filename", "")), str(value.get("description", "")),
-                                   int(value.get("views", 16)), int(value.get("atlas", 1024)), payload,
+                                   int(value.get("views", 16)), int(value.get("atlas", 2048)), payload,
                                    requested_by=reader, control=str(value.get("control") or ""),
                                    seed_requested=value.get("seed_requested"),
                                    moss_prefix=value.get("moss_prefix"),

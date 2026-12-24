@@ -59,7 +59,10 @@ enum Cmd {
         sheet: PathBuf,
         out: PathBuf,
         #[arg(long, default_value_t = 8)] views: usize,
-        #[arg(long, default_value_t = 1024)] atlas: usize,
+        #[arg(long, default_value_t = 2048)] atlas: usize,
+        /// Also write a downsampled copy at this size beside OUT (atlas_<N>.png);
+        /// repeatable. Downsampling is an sRGB-aware area (box) filter.
+        #[arg(long = "export-atlas")] export_atlas: Vec<usize>,
         #[arg(long, default_value_t = 4)] cols: usize,
         #[arg(long, default_value = "ring")] layout: String,
         #[arg(long, default_value_t = 35.0)] elev: f32,
@@ -79,6 +82,8 @@ enum Cmd {
         groups: PathBuf,
         out: PathBuf,
         #[arg(long, default_value_t = 2048)] atlas: usize,
+        /// Also write a downsampled copy at this size beside OUT (atlas_<N>.png); repeatable.
+        #[arg(long = "export-atlas")] export_atlas: Vec<usize>,
         #[arg(long, default_value = "0,0,0")] key: String,
         #[arg(long, default_value_t = 0.08)] key_tol: f32,
         #[arg(long, default_value = "median")] vote: String,
@@ -132,7 +137,9 @@ enum Cmd {
         #[arg(long)] desc: String,
         out: PathBuf,
         #[arg(long, default_value_t = 8)] views: usize,
-        #[arg(long, default_value_t = 1024)] atlas: usize,
+        /// Export/embed atlas size. The bake master is always 2048x2048;
+        /// a smaller value writes a downsampled atlas_<N>.png beside atlas.png.
+        #[arg(long, default_value_t = 2048)] atlas: usize,
         #[arg(long)] graph: Option<PathBuf>,
         #[arg(long, default_value = "http://127.0.0.1:8188")] comfy: String,
         /// Pin an important camera angle as AZ/EL (repeatable); the solver fills the rest.
@@ -148,6 +155,18 @@ enum Cmd {
 /// #1172/#1148), so `run` derives the MOSS resolution from this one grid.
 const RUN_COLS: usize = 4;
 const RUN_TILE: usize = 512;
+/// Master atlas resolution (th-bn4). The bake always runs at this size — texels,
+/// vote, fill and the observability maps — and samples the MOSS sheet without
+/// shrinking it first. `run --atlas` is the export/embed size: a downsampled
+/// atlas_<N>.png is written from this master, never baked directly.
+const MASTER_ATLAS: usize = 2048;
+
+/// Size of the texture packed into model_textured.glb: the master unless an
+/// explicit cap (DUSTBAKE_TEXTURE_CAP) below it applies. Caps above the master
+/// never upsample.
+fn embed_atlas_size(cap: usize) -> usize {
+    if cap > 0 && cap < MASTER_ATLAS { cap } else { MASTER_ATLAS }
+}
 
 fn sheet_resolution(views: usize, cols: usize, tile: usize) -> String {
     let rows = (views + cols - 1) / cols;
@@ -254,8 +273,71 @@ fn save_gray(path: &PathBuf, px: &[u8], w: usize, h: usize) -> Result<()> {
     image::save_buffer(path, px, w as u32, h as u32, image::ColorType::L8).context("save png")
 }
 
+fn srgb_to_linear(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+fn linear_to_srgb(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// Downsample an RGB8 atlas from `src_n`^2 to `dst_n`^2 with an area (box) filter
+/// in linear light (sRGB decoded, averaged, re-encoded). Exact area weights for
+/// integer ratios (2048->1024, 2048->512); fractional overlap for the rest. A naive
+/// sRGB-space average darkens: 50/50 black+white -> 188, not 128.
+fn downsample_srgb_box(src: &[u8], src_n: usize, dst_n: usize) -> Vec<u8> {
+    assert!(dst_n <= src_n && dst_n > 0 && src.len() >= src_n * src_n * 3);
+    let mut lin = vec![[0.0f32; 3]; src_n * src_n];
+    for i in 0..src_n * src_n {
+        for k in 0..3 {
+            lin[i][k] = srgb_to_linear(src[i * 3 + k] as f32 / 255.0);
+        }
+    }
+    // 1-D footprint for one destination pixel: (source index, weight)
+    let span = |d: usize| -> Vec<(usize, f32)> {
+        let s0 = d as f32 * src_n as f32 / dst_n as f32;
+        let s1 = (d + 1) as f32 * src_n as f32 / dst_n as f32;
+        let mut v = Vec::new();
+        for si in s0.floor() as usize..=((s1.ceil() as usize).saturating_sub(1)) {
+            if si >= src_n { break; }
+            let lo = s0.max(si as f32);
+            let hi = s1.min((si + 1) as f32);
+            if hi > lo { v.push((si, hi - lo)); }
+        }
+        v
+    };
+    let axis: Vec<Vec<(usize, f32)>> = (0..dst_n).map(span).collect();
+    let mut out = vec![0u8; dst_n * dst_n * 3];
+    for dy in 0..dst_n {
+        let yw = &axis[dy];
+        let wy: f32 = yw.iter().map(|(_, w)| *w).sum();
+        for dx in 0..dst_n {
+            let xw = &axis[dx];
+            let wx: f32 = xw.iter().map(|(_, w)| *w).sum();
+            let mut acc = [0.0f32; 3];
+            for &(sy, ywt) in yw {
+                for &(sx, xwt) in xw {
+                    let w = ywt * xwt;
+                    let c = lin[sy * src_n + sx];
+                    acc[0] += c[0] * w; acc[1] += c[1] * w; acc[2] += c[2] * w;
+                }
+            }
+            let o = (dy * dst_n + dx) * 3;
+            for k in 0..3 {
+                let v = acc[k] / (wx * wy);
+                out[o + k] = (linear_to_srgb(v) * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Write the master atlas (and its diagnostic maps) at `atlas`^2, plus a
+/// downsampled `<stem>_<n>.png` for each requested export size below the master.
 fn finish_atlas(atlas: usize, report: bake::BakeReport, covered: usize, out: &PathBuf,
-                jitter: f32, mottle: f32, dither: u32, style: &str) -> Result<()> {
+                jitter: f32, mottle: f32, dither: u32, style: &str, exports: &[usize]) -> Result<()> {
     let mut at = report.atlas;
     {
         let a = atlas;
@@ -360,6 +442,21 @@ fn finish_atlas(atlas: usize, report: bake::BakeReport, covered: usize, out: &Pa
     }
     image::save_buffer(&out, &buf, atlas as u32, atlas as u32, image::ColorType::Rgb8)?;
 
+    // Export sizes: downsampled copies of the finished master, never a second bake.
+    let stem = out.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "atlas".into());
+    let mut seen_exports: Vec<usize> = Vec::new();
+    for &n in exports {
+        if n == atlas || seen_exports.contains(&n) { continue; }
+        if n > atlas {
+            eprintln!("export atlas {n} > master {atlas}: not upsampling; keeping the master size");
+            continue;
+        }
+        let small = downsample_srgb_box(&buf, atlas, n);
+        let p = out.with_file_name(format!("{stem}_{n}.png"));
+        image::save_buffer(&p, &small, n as u32, n as u32, image::ColorType::Rgb8)?;
+        println!("export: atlas {n}^2 (box, linear light) -> {}", p.display());
+        seen_exports.push(n);
+    }
     println!("bake: {} texels, atlas {atlas}^2 -> {}", covered, out.display());
     Ok(())
 }
@@ -504,7 +601,7 @@ fn main() -> Result<()> {
             save_gray(&out, &px, w, h)?;
             println!("views: {n} cameras, {parts} parts, object {size:.3} m, sheet {w}x{h} -> {}", out.display());
         }
-        Cmd::Bake { glb, sheet, out, views: n, atlas, cols, layout, elev, key, key_tol, vote, jitter, mottle, dither, style, region_best } => {
+        Cmd::Bake { glb, sheet, out, views: n, atlas, export_atlas, cols, layout, elev, key, key_tol, vote, jitter, mottle, dither, style, region_best } => {
             let meshes = geom::load(&glb)?;
             let mut manifest_rects: Option<Vec<bake::Rect>> = None;
             let cs: Vec<views::Camera> = match std::env::var("DUSTBAKE_MANIFEST") {
@@ -572,9 +669,9 @@ fn main() -> Result<()> {
             };
             let tx = bake::texels(&meshes, atlas);
             let report = b.run_report(&tx);
-            finish_atlas(atlas, report, tx.iter().count(), &out, jitter, mottle, dither, &style)?;
+            finish_atlas(atlas, report, tx.iter().count(), &out, jitter, mottle, dither, &style, &export_atlas)?;
         }
-        Cmd::BakeGroups { glb, groups, out, atlas, key, key_tol, vote, region_best, jitter, mottle, dither, style } => {
+        Cmd::BakeGroups { glb, groups, out, atlas, export_atlas, key, key_tol, vote, region_best, jitter, mottle, dither, style } => {
             let meshes = geom::load(&glb)?;
             let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&groups)
                 .with_context(|| format!("read groups manifest {}", groups.display()))?)?;
@@ -647,7 +744,7 @@ fn main() -> Result<()> {
             };
             let tx = bake::texels(&meshes, atlas);
             let report = b.run_report(&tx);
-            finish_atlas(atlas, report, tx.iter().count(), &out, jitter, mottle, dither, &style)?;
+            finish_atlas(atlas, report, tx.iter().count(), &out, jitter, mottle, dither, &style, &export_atlas)?;
         }
         Cmd::Check { glb, atlas, sheet, out, views: n, cols, layout, elev, key, key_tol, tile } => {
             let (cs, _size, _, _rects) = cams(&glb, n, &layout, elev)?;
@@ -1063,7 +1160,9 @@ fn main() -> Result<()> {
             if !forced.is_empty() {
                 println!("run: forced views {:?}", forced);
             }
-            let opt = viewcov::optimize(&meshes, &bbox, atlas, pad, &forced);
+            // Plan for the 2048 master bake, not the export size: the master is what
+            // the bake actually fills and what the GLB embeds by default (th-bn4).
+            let opt = viewcov::optimize(&meshes, &bbox, MASTER_ATLAS, pad, &forced);
             let plan = &opt.plan;
             let chosen: Vec<views::Camera> = plan.views.iter().map(|v| v.cam).collect();
             let rects: Vec<bake::Rect> = plan.views.iter().map(|v| v.rect).collect();
@@ -1130,14 +1229,28 @@ fn main() -> Result<()> {
             }
             if !ok { return Err(anyhow::anyhow!("moss generation failed after {retries} attempts")); }
 
+            let export_atlas = if atlas > MASTER_ATLAS {
+                eprintln!("run: --atlas {atlas} exceeds the {MASTER_ATLAS} master; the bake never upsamples (export stays {MASTER_ATLAS})");
+                MASTER_ATLAS
+            } else { atlas };
+            // Optional hard cap on the embedded GLB texture (th-bn4): the master is still
+            // baked at 2048; only the texture packed into model_textured.glb is smaller.
+            let embed_cap: usize = std::env::var("DUSTBAKE_TEXTURE_CAP").ok()
+                .and_then(|v| v.parse().ok()).unwrap_or(0);
+            let embed_atlas = embed_atlas_size(embed_cap);
+            let mut export_sizes = vec![export_atlas];
+            if embed_atlas < MASTER_ATLAS && embed_atlas != export_atlas { export_sizes.push(embed_atlas); }
             let atlasp = out.join("atlas.png");
-            let st = std::process::Command::new(&exe)
-                .args(["bake"]).arg(&model).arg(&moss).arg(&atlasp)
+            let mut bake_cmd = std::process::Command::new(&exe);
+            bake_cmd.args(["bake"]).arg(&model).arg(&moss).arg(&atlasp)
                 .args(["--views", &n_views.to_string(), "--layout", "golden",
-                       "--cols", &RUN_COLS.to_string(), "--atlas", &atlas.to_string(),
-                       "--vote", "blend"])
-                .env("DUSTBAKE_MANIFEST", &cams).status()?;
+                       "--cols", &RUN_COLS.to_string(),
+                       "--atlas", &MASTER_ATLAS.to_string(),
+                       "--vote", "blend"]);
+            for n in &export_sizes { bake_cmd.args(["--export-atlas", &n.to_string()]); }
+            let st = bake_cmd.env("DUSTBAKE_MANIFEST", &cams).status()?;
             if !st.success() { return Err(anyhow::anyhow!("bake failed")); }
+            println!("run: atlas master {MASTER_ATLAS}^2 -> output {export_atlas}^2, GLB embeds {embed_atlas}^2");
 
             // layered document: consensus + one full atlas per camera, for hand repair
             if std::env::var("DUSTBAKE_LAYERS").ok().as_deref() != Some("0") {
@@ -1151,8 +1264,10 @@ fn main() -> Result<()> {
             }
 
             // finish: textured GLB, four 3/4 stills, turntable
+            let finish_atlas = if embed_atlas < MASTER_ATLAS { format!("atlas_{embed_atlas}.png") } else { "atlas.png".to_string() };
             let st = std::process::Command::new("bx")
                 .arg("-c").arg(format!("import os; os.environ['DIR']='{}'; exec(open('pipeline/finish.py').read())", out.display()))
+                .env("FINISH_ATLAS", &finish_atlas)
                 .status().context("bx finish.py")?;
             if !st.success() { eprintln!("run: finish step failed (stills/gif missing)"); }
             let _ = std::process::Command::new("python3").args(["tools/make_gif.py"]).arg(&out).status();
@@ -1184,6 +1299,8 @@ fn main() -> Result<()> {
                 "model": model.display().to_string(), "depth": depth.display().to_string(),
                 "cameras": cams.display().to_string(), "moss": moss.display().to_string(),
                 "atlas": atlasp.display().to_string(), "prompt": desc,
+                "bake_atlas": MASTER_ATLAS, "output_atlas": export_atlas,
+                "embed_atlas": embed_atlas,
                 "views": n_views, "views_requested": n,
             });
             let stat_json = |st: &viewcov::PlanStats| serde_json::json!({
@@ -1278,6 +1395,71 @@ mod tests {
         let legacy = cams_json_string(&cs[..1], None);
         let lv: serde_json::Value = serde_json::from_str(&legacy).unwrap();
         assert_eq!(parse_rects(&lv), None, "legacy manifests have no rects");
+    }
+
+    #[test]
+    fn run_atlas_is_the_export_size_and_defaults_to_the_master() {
+        // th-bn4: the master bake is always 2048; --atlas on run is the export size.
+        let cli = Cli::try_parse_from([
+            "dustbake", "run", "model.glb", "out/", "--desc", "a chair",
+        ]).expect("run with defaults parses");
+        match cli.cmd {
+            Cmd::Run { atlas, .. } => assert_eq!(atlas, MASTER_ATLAS),
+            _ => panic!("wrong subcommand"),
+        }
+        assert_eq!(MASTER_ATLAS, 2048);
+        // GLB embeds the master unless a smaller cap is set; caps never upsample.
+        assert_eq!(embed_atlas_size(0), 2048);
+        assert_eq!(embed_atlas_size(4096), 2048);
+        assert_eq!(embed_atlas_size(512), 512);
+        let cli = Cli::try_parse_from([
+            "dustbake", "run", "model.glb", "out/", "--desc", "a chair", "--atlas", "512",
+        ]).expect("explicit export atlas parses");
+        match cli.cmd {
+            Cmd::Run { atlas, .. } => assert_eq!(atlas, 512),
+            _ => panic!("wrong subcommand"),
+        }
+        // Low-level bake takes repeatable export sizes beside the baked atlas.
+        let cli = Cli::try_parse_from([
+            "dustbake", "bake", "m.glb", "s.png", "out/atlas.png",
+            "--atlas", "2048", "--export-atlas", "1024", "--export-atlas", "512",
+        ]).expect("bake export atlases parse");
+        match cli.cmd {
+            Cmd::Bake { atlas, export_atlas, .. } => {
+                assert_eq!(atlas, 2048);
+                assert_eq!(export_atlas, vec![1024, 512]);
+            }
+            _ => panic!("wrong subcommand"),
+        }
+    }
+
+    #[test]
+    fn downsample_is_srgb_aware_box() {
+        // Uniform colour stays put.
+        let flat = vec![200u8; 8 * 8 * 3];
+        let out = downsample_srgb_box(&flat, 8, 4);
+        assert_eq!(out.len(), 4 * 4 * 3);
+        assert!(out.iter().all(|&v| v == 200), "uniform stays 200");
+        // A 2x2 checker of black/white in 4x4 -> 2x2: every destination pixel
+        // averages 50% linear light -> sRGB 188 (a linear sRGB-space average would
+        // give 128 and darken the asset).
+        let mut src = vec![0u8; 4 * 4 * 3];
+        for y in 0..4 { for x in 0..4 {
+            let v = if (x + y) % 2 == 0 { 255 } else { 0 };
+            let o = (y * 4 + x) * 3;
+            src[o] = v; src[o + 1] = v; src[o + 2] = v;
+        }}
+        let out = downsample_srgb_box(&src, 4, 2);
+        for &v in &out {
+            assert!((v as i32 - 188).abs() <= 1, "50% linear -> sRGB 188, got {v}");
+        }
+        // Non-integer ratio still preserves a flat image and the destination size.
+        let out = downsample_srgb_box(&flat, 8, 3);
+        assert_eq!(out.len(), 3 * 3 * 3);
+        assert!(out.iter().all(|&v| v == 200));
+        // Pure black stays black (no lift from the linear encode).
+        let black = downsample_srgb_box(&vec![0u8; 8 * 8 * 3], 8, 2);
+        assert!(black.iter().all(|&v| v == 0));
     }
 
     #[test]

@@ -20,8 +20,9 @@
 //!
 //! Panel sizing follows marginal coverage (th-kss): each candidate direction is
 //! projected through the mesh bbox for its natural aspect (capped 1:4..4:1);
-//! panel sides follow a golden (phi) ladder from a 1024 hero down to a small
-//! colour-only tail (floor 80 px, 16 px quantisation). Directions are picked
+//! panel sides follow a golden (phi) ladder from a 1024 hero down to a tail
+//! (floor 256 px = 0.25k, 16 px quantisation; th-dfe Evans review "Cameras too
+//! small": no generator render smaller than 0.25k). Directions are picked
 //! greedily by marginal certainty, then pixel area is allocated by marginal
 //! certainty per pixel; rectangles are guillotine-packed, never gridded, and a
 //! flat object may stop at two views. Shortlisted plans are re-verified at
@@ -57,8 +58,11 @@ pub const BUDGET_H: usize = 2048;
 pub const BUDGET_PX: usize = BUDGET_W * BUDGET_H;
 /// Hero panel side (geometric-mean side for non-square panels).
 pub const HERO_SIDE: usize = 1024;
-/// Smallest allowed panel side: the tail tile that only delivers colour.
-pub const MIN_SIDE: usize = 80;
+/// Smallest allowed panel side: 256 px (0.25k). Evans review 2026-12-24 on
+/// job a62297cb8ce5 ("Cameras too small"): "MOSS can't do versions that
+/// small. .25k is the smallest a render is allowed to be. Cap the minimum
+/// size." The tail tile delivers colour only, but never below 0.25k.
+pub const MIN_SIDE: usize = 256;
 /// Panel sides are multiples of this many pixels.
 pub const QUANT: usize = 16;
 /// Panel aspect (w/h) is capped to [1/MAX_ASPECT, MAX_ASPECT].
@@ -156,8 +160,8 @@ pub struct Optimization {
 // ---------------------------------------------------------------- ladder
 
 /// Panel ladder sides (geometric-mean side of a panel), hero first: 1024,
-/// 640, 400, 240, 144, 96, 80 (each ~phi below the last, quantised to 16 px,
-/// floor MIN_SIDE).
+/// 640, 400, 256 (each ~phi below the last, quantised to 16 px, floor
+/// MIN_SIDE = 256 px = 0.25k).
 pub fn ladder() -> Vec<usize> {
     let mut out = vec![HERO_SIDE];
     loop {
@@ -838,14 +842,17 @@ fn better_cand(a: (f64, bool, usize), b: (f64, bool, usize)) -> bool {
 /// the total is kept inside the 2048x2048 budget, then any remaining budget
 /// upgrades the highest marginal-gain-per-pixel step until the objective stops
 /// improving.
-fn allocate_levels(cache: &Cache, dirs: &[usize], pinned_n: usize, gains: &[f64]) -> Vec<usize> {
+fn allocate_levels(cache: &Cache, dirs: &[usize], pinned_n: usize, forced_n: usize,
+                   gains: &[f64]) -> Vec<usize> {
     let nlev = cache.levels.len();
     let last = nlev - 1;
     let mut levs = vec![last; dirs.len()];
-    // Pinned (forced + protected) views start at rung 0 = hero. Below, the
-    // budget shrink loop keeps pinned views at hero as long as any non-pinned
-    // panel can shrink; only when every remaining panel is pinned do the
-    // largest pinned panels step down. A pinned shot is never removed.
+    // Pinned views start at rung 0 = hero: the first `forced_n` are
+    // caller-forced shots, `forced_n..pinned_n` are protected owners. Below,
+    // the budget shrink loop keeps both kinds at hero as long as any non-pinned
+    // panel can shrink; then protected pinned panels step down, and forced
+    // pinned panels step down only when even that cannot fit. A pinned shot is
+    // never removed.
     for vi in 0..pinned_n.min(dirs.len()) { levs[vi] = 0; }
     let mmax = (pinned_n..dirs.len())
         .map(|vi| gains.get(vi).copied().unwrap_or(0.0).max(0.0))
@@ -869,16 +876,22 @@ fn allocate_levels(cache: &Cache, dirs: &[usize], pinned_n: usize, gains: &[f64]
         w * h
     };
     let mut total: usize = (0..dirs.len()).map(|vi| area_of(vi, levs[vi])).sum();
-    // Shrink the largest panels (non-pinned first) until the budget fits.
+    // Shrink the largest panels until the budget fits: non-pinned first, then
+    // protected pinned, then forced pinned only if unavoidable.
+    let tier_of = |vi: usize| -> u8 {
+        if vi >= pinned_n { 0 } else if vi >= forced_n { 1 } else { 2 }
+    };
     while total > BUDGET_PX {
         let mut pick: Option<(usize, usize)> = None;
-        for vi in 0..dirs.len() {
-            if levs[vi] >= last { continue; }
-            if vi < pinned_n && (pinned_n..dirs.len()).any(|v| levs[v] < last) { continue; }
-            let a = area_of(vi, levs[vi]);
-            if pick.map_or(true, |(ba, bv)| a > ba || (a == ba && vi < bv)) {
-                pick = Some((a, vi));
+        for tier in 0..3u8 {
+            for vi in 0..dirs.len() {
+                if levs[vi] >= last || tier_of(vi) != tier { continue; }
+                let a = area_of(vi, levs[vi]);
+                if pick.map_or(true, |(ba, bv)| a > ba || (a == ba && vi < bv)) {
+                    pick = Some((a, vi));
+                }
             }
+            if pick.is_some() { break; }
         }
         match pick {
             Some((_, vi)) => {
@@ -995,8 +1008,8 @@ fn allocate_levels(cache: &Cache, dirs: &[usize], pinned_n: usize, gains: &[f64]
     levs
 }
 
-fn pack_levels(cache: &Cache, dirs: &[usize], levs: &mut [usize], pinned_n: usize)
-    -> Option<(Vec<Rect>, usize, usize)>
+fn pack_levels(cache: &Cache, dirs: &[usize], levs: &mut [usize], pinned_n: usize,
+               forced_n: usize) -> Option<(Vec<Rect>, usize, usize)>
 {
     let nlev = cache.levels.len();
     loop {
@@ -1006,16 +1019,17 @@ fn pack_levels(cache: &Cache, dirs: &[usize], levs: &mut [usize], pinned_n: usiz
             break;
         }
         // Fragmentation: shrink the panel whose one-rung downgrade costs the
-        // least objective (non-pinned first), until the rects pack.
+        // least objective until the rects pack: non-pinned first, then
+        // protected pinned, then forced pinned only if unavoidable.
         let cur_plan: Vec<(usize, usize)> = (0..dirs.len()).map(|i| (dirs[i], levs[i])).collect();
         let fcur = objective_arrays(cache, &cur_plan).3;
+        let tier_of = |vi: usize| -> u8 {
+            if vi >= pinned_n { 0 } else if vi >= forced_n { 1 } else { 2 }
+        };
         let mut pick: Option<(f64, usize)> = None;
-        for pass in 0..2 {
+        for pass in 0..3u8 {
             for vi in 0..dirs.len() {
-                if levs[vi] >= nlev - 1 { continue; }
-                if pass == 0 && vi < pinned_n && dirs.len() > 1
-                    && (pinned_n..dirs.len()).any(|v| levs[v] < nlev - 1) { continue; }
-                if pass == 1 && vi >= pinned_n { continue; }
+                if levs[vi] >= nlev - 1 || tier_of(vi) != pass { continue; }
                 let mut pl = cur_plan.clone();
                 pl[vi] = (dirs[vi], levs[vi] + 1);
                 let loss = fcur - objective_arrays(cache, &pl).3;
@@ -1032,14 +1046,14 @@ fn pack_levels(cache: &Cache, dirs: &[usize], levs: &mut [usize], pinned_n: usiz
         }
     }
     // The repair above can leave a large pool of freed pixels (and views at the
-    // 80 px floor) even while the sheet still has room.  Spend that room on the
+    // floor rung) even while the sheet still has room.  Spend that room on the
     // best objective-per-pixel rung upgrades that keep the rect set packable;
-    // stop when nothing improves.  (th-udp: 13 knurl views stuck at 80x80 with
-    // 38% of the sheet empty.)
+    // stop when nothing improves.  (th-udp: 13 knurl views stuck at the then
+    // 80x80 floor with 38% of the sheet empty.)
     loop {
         let cur_plan: Vec<(usize, usize)> = (0..dirs.len()).map(|i| (dirs[i], levs[i])).collect();
         let fcur = objective_arrays(cache, &cur_plan).3;
-        let mut best: Option<(f64, usize, usize, i64)> = None;
+        let mut best: Option<(f64, i64, usize, usize)> = None;
         for vi in 0..dirs.len() {
             if vi < pinned_n { continue; }
             let cur = levs[vi];
@@ -1059,20 +1073,26 @@ fn pack_levels(cache: &Cache, dirs: &[usize], levs: &mut [usize], pinned_n: usiz
                 if dpx <= 0 { continue; }
                 let np: Vec<(usize, usize)> = (0..dirs.len()).map(|j| (dirs[j], nlevs[j])).collect();
                 let df = objective_arrays(cache, &np).3 - fcur;
-                if df <= 1e-12 { continue; }
-                let score = df / dpx as f64;
+                if df < -1e-12 { continue; }
+                // Objective-plateau (q-saturated) upgrades pay no objective
+                // gain but still buy effective resolution and fill the sheet
+                // (Evans: scale up existing views to fill the page). Rank by
+                // gain per pixel, then prefer the larger area and earlier view.
+                let score = if df > 1e-12 { df / dpx as f64 } else { 0.0 };
                 let better = match best {
                     None => true,
-                    Some((bs, bvi, _, _)) => {
+                    Some((bs, bdp, bvi, _)) => {
                         let tol = 1e-15 * (1.0 + bs.abs().max(score.abs()));
-                        score > bs + tol || ((score - bs).abs() <= tol && vi < bvi)
+                        score > bs + tol
+                            || ((score - bs).abs() <= tol
+                                && (dpx > bdp || (dpx == bdp && vi < bvi)))
                     }
                 };
-                if better { best = Some((score, vi, cand, dpx)); }
+                if better { best = Some((score, dpx, vi, cand)); }
             }
         }
         match best {
-            Some((_, vi, cand, _)) => levs[vi] = cand,
+            Some((_, _, vi, cand)) => levs[vi] = cand,
             None => break,
         }
     }
@@ -1437,12 +1457,13 @@ struct AssessCtx<'a> {
 }
 
 fn assess_plan(ctx: &AssessCtx, dirs: &[usize], levs_in: &[usize], pinned_n: usize,
+               forced_n: usize,
                mask_cache: &mut HashMap<(usize, usize, usize), Vec<u8>>,
                dens_cache: &mut HashMap<(usize, usize, usize), Vec<f32>>)
     -> Result<Assessed, TemplateReport> {
     let k = dirs.len();
     let mut levs = levs_in.to_vec();
-    let Some((rects, sw, sh)) = pack_levels(ctx.cache, dirs, &mut levs, pinned_n) else {
+    let Some((rects, sw, sh)) = pack_levels(ctx.cache, dirs, &mut levs, pinned_n, forced_n) else {
         return Err(TemplateReport {
             name: format!("ladder-{}v", k), sheet_w: 0, sheet_h: 0, px: 0,
             views: k, objective: f64::NEG_INFINITY, feasible: false,
@@ -1558,7 +1579,8 @@ fn local_search_dirs(cache: &Cache, dirs: &mut [usize], levs: &[usize], pinned_n
     cur_f
 }
 
-fn refine_plan(ctx: &AssessCtx, mut a: Assessed, pinned_n: usize, view_cost: f64,
+fn refine_plan(ctx: &AssessCtx, mut a: Assessed, pinned_n: usize, forced_n: usize,
+               view_cost: f64,
                mask_cache: &mut HashMap<(usize, usize, usize), Vec<u8>>,
                dens_cache: &mut HashMap<(usize, usize, usize), Vec<f32>>,
                tried: &mut Vec<TemplateReport>) -> Assessed {
@@ -1567,7 +1589,8 @@ fn refine_plan(ctx: &AssessCtx, mut a: Assessed, pinned_n: usize, view_cost: f64
     let orig = dirs.clone();
     let f_ls = local_search_dirs(ctx.cache, &mut dirs, &a.levs, pinned_n);
     if dirs != orig && f_ls > a.plan.objective + 1e-9 {
-        if let Ok(mut la) = assess_plan(ctx, &dirs, &a.levs, pinned_n, mask_cache, dens_cache) {
+        if let Ok(mut la) = assess_plan(ctx, &dirs, &a.levs, pinned_n, forced_n,
+                                        mask_cache, dens_cache) {
             la.plan.template = format!("{}-ls", la.plan.template);
             la.report.name = la.plan.template.clone();
             tried.push(la.report.clone());
@@ -1802,7 +1825,8 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
         if k == 0 { continue; }
         let dirs = &order[..k];
         let pinned_n = pinned_ids.len().min(k);
-        let levs = allocate_levels(&cache, dirs, pinned_n, &order_gains[..k]);
+        let forced_n = forced_ids.len().min(k);
+        let levs = allocate_levels(&cache, dirs, pinned_n, forced_n, &order_gains[..k]);
         let pairs: Vec<(usize, usize)> = (0..k).map(|i| (dirs[i], levs[i])).collect();
         let f = objective_arrays(&cache, &pairs).3;
         prefix_alloc.push((k, levs, f - view_cost * k as f64));
@@ -1834,7 +1858,8 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
         let Some((_, levs, _)) = prefix_alloc.iter().find(|(kk, _, _)| *kk == k) else { continue; };
         let dirs = &order[..k];
         let pinned_n = pinned_ids.len().min(k);
-        match assess_plan(&ctx, dirs, levs, pinned_n, &mut mask_cache, &mut dens_cache) {
+        let forced_n = forced_ids.len().min(k);
+        match assess_plan(&ctx, dirs, levs, pinned_n, forced_n, &mut mask_cache, &mut dens_cache) {
             Ok(a) => { tried.push(a.report.clone()); assessed.push(a); }
             Err(rep) => tried.push(rep),
         }
@@ -1842,7 +1867,9 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
     for a in assessed {
         let k = a.plan.views.len();
         let pinned_n = pinned_ids.len().min(k);
-        let a = refine_plan(&ctx, a, pinned_n, view_cost, &mut mask_cache, &mut dens_cache, &mut tried);
+        let forced_n = forced_ids.len().min(k);
+        let a = refine_plan(&ctx, a, pinned_n, forced_n, view_cost,
+                            &mut mask_cache, &mut dens_cache, &mut tried);
         update_best(a, &mut best_feasible, &mut best_feasible_score,
                     &mut best_fallback, &mut best_fallback_score);
     }
@@ -1867,11 +1894,13 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
         if evaluated.insert(k) {
             let dirs = &order[..k];
             let pinned_n = pinned_ids.len().min(k);
-            let levs = allocate_levels(&cache, dirs, pinned_n, &order_gains[..k]);
-            match assess_plan(&ctx, dirs, &levs, pinned_n, &mut mask_cache, &mut dens_cache) {
+            let forced_n = forced_ids.len().min(k);
+            let levs = allocate_levels(&cache, dirs, pinned_n, forced_n, &order_gains[..k]);
+            match assess_plan(&ctx, dirs, &levs, pinned_n, forced_n,
+                              &mut mask_cache, &mut dens_cache) {
                 Ok(a) => {
                     tried.push(a.report.clone());
-                    let a = refine_plan(&ctx, a, pinned_n, view_cost,
+                    let a = refine_plan(&ctx, a, pinned_n, forced_n, view_cost,
                                         &mut mask_cache, &mut dens_cache, &mut tried);
                     update_best(a, &mut best_feasible, &mut best_feasible_score,
                                 &mut best_fallback, &mut best_fallback_score);
@@ -1885,8 +1914,9 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
         let k = k_min.min(order.len()).max(1);
         let dirs: Vec<usize> = order.iter().take(k).copied().collect();
         let pinned_n = pinned_ids.len().min(dirs.len());
-        let mut levs = allocate_levels(&cache, &dirs, pinned_n, &order_gains[..k]);
-        let (rects, sw, sh) = pack_levels(&cache, &dirs, &mut levs, pinned_n)
+        let forced_n = forced_ids.len().min(dirs.len());
+        let mut levs = allocate_levels(&cache, &dirs, pinned_n, forced_n, &order_gains[..k]);
+        let (rects, sw, sh) = pack_levels(&cache, &dirs, &mut levs, pinned_n, forced_n)
             .unwrap_or_else(|| {
                 let r = Rect { x: 0, y: 0, w: 512, h: 512 };
                 (vec![r], 512, 512)
@@ -1964,14 +1994,17 @@ mod tests {
     fn ladder_follows_golden_ratio_with_floor_and_quantum() {
         let l = ladder();
         assert_eq!(l[0], HERO_SIDE);
-        assert!(*l.last().unwrap() >= 64 && *l.last().unwrap() <= 96, "floor {:?}", l);
+        assert_eq!(*l.last().unwrap(), MIN_SIDE, "floor rung {:?}", l);
+        // th-dfe "Cameras too small": 0.25k (256 px) is the smallest render allowed.
+        assert!(MIN_SIDE >= 256, "minimum render side below 0.25k: {}", MIN_SIDE);
+        for &side in &l { assert!(side >= 256, "ladder rung below 0.25k: {side} in {:?}", l); }
         for w in l.windows(2) {
             assert!(w[0] > w[1], "descending: {:?}", l);
             assert_eq!(w[0] % QUANT, 0); assert_eq!(w[1] % QUANT, 0);
             let ratio = w[0] as f32 / w[1] as f32;
             if w[1] != MIN_SIDE { assert!((ratio - PHI).abs() < 0.25, "ratio {ratio} in {:?}", l); }
         }
-        assert!(l.len() >= 5 && l.len() <= 10, "ladder len {}", l.len());
+        assert!(l.len() >= 4 && l.len() <= 10, "ladder len {}", l.len());
     }
 
     #[test]
@@ -2160,12 +2193,12 @@ mod tests {
         assert_eq!(plan.sheet_w % SHEET_ALIGN, 0);
         assert_eq!(plan.sheet_h % SHEET_ALIGN, 0);
         // Freed packing pixels must be re-spent on useful rungs (th-udp):
-        // no 80 px-only tails left behind while the sheet still has free room.
+        // no floor-rung-only tails left behind while the sheet still has free room.
         let free = plan.sheet_w * plan.sheet_h - plan.sheet_px;
         let tiny = plan.views.iter()
-            .filter(|v| v.rect.w <= MIN_SIDE || v.rect.h <= MIN_SIDE).count();
-        assert!(tiny == 0 || free * 20 < plan.sheet_w * plan.sheet_h,
-                "{tiny} tiny tail panels with {free} px free: {:?}",
+            .filter(|v| v.rect.w < MIN_SIDE || v.rect.h < MIN_SIDE).count();
+        assert!(tiny == 0,
+                "{tiny} sub-floor panels (<{MIN_SIDE}px) with {free} px free: {:?}",
                 plan.views.iter().map(|v| (v.rect.w, v.rect.h)).collect::<Vec<_>>());
         assert!(opt.tried.iter().any(|t| t.feasible), "no feasible plan: {:?}", opt.tried);
         assert!(plan.stats.seen as f64 >= baseline_seen_floor(&opt));
@@ -2514,9 +2547,9 @@ mod tests {
             assert!(p.sheet_w <= 2048 && p.sheet_h <= 2048, "{name}: {}x{}", p.sheet_w, p.sheet_h);
             let free = p.sheet_w * p.sheet_h - p.sheet_px;
             let tiny = p.views.iter()
-                .filter(|v| v.rect.w <= MIN_SIDE || v.rect.h <= MIN_SIDE).count();
-            assert!(tiny == 0 || free * 20 < p.sheet_w * p.sheet_h,
-                    "{name}: {tiny} tiny tail panels with {free} px free");
+                .filter(|v| v.rect.w < MIN_SIDE || v.rect.h < MIN_SIDE).count();
+            assert!(tiny == 0,
+                    "{name}: {tiny} sub-floor panels (<{MIN_SIDE}px) with {free} px free");
             assert!(opt.tried.iter().any(|t| t.feasible), "{name}: no feasible plan: {:?}", opt.tried);
             assert_eq!(p.stats.group_targets_ok, p.stats.group_targets,
                        "{name}: group floors: {:?}", opt.tried.iter().map(|t| (&t.name, &t.reason)).collect::<Vec<_>>());

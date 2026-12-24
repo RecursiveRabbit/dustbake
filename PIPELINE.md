@@ -445,8 +445,8 @@ ladder (th-kss): panel size follows marginal coverage instead of a grid.
   reporting use the full table.
 - **Aspect-fit panels.** For every candidate direction the mesh's robust bbox is projected
   to the camera's right/up axes; the natural aspect `dx/dy` is clamped to `1:4..4:1` and
-  the panel is quantised to 16 px with both sides at least 80 px (`MIN_SIDE`,
-  `MAX_ASPECT`, `QUANT`). The camera is re-fitted to that aspect with the same margin and
+  the panel is quantised to 16 px with both sides at least 256 px = 0.25k
+  (`MIN_SIDE`, `MAX_ASPECT`, `QUANT`; th-dfe "Cameras too small"). The camera is re-fitted to that aspect with the same margin and
   outline-midpoint centring as `fit::fit_camera`, so a long/skinny object gets a 3:1 or
   4:1 side panel and a near-square end panel instead of a square tile with empty space.
 - **Option score.** For a direction and panel `w x h`: `k = w*h / (frame_w_m *
@@ -469,20 +469,25 @@ ladder (th-kss): panel size follows marginal coverage instead of a grid.
   objective at the hero density (golden directions win ties); a bounded local-swap pass
   reselects each non-pinned direction at its rung and keeps only improvements that still
   pack.
-- **Golden ladder.** Panel sides descend by phi from a 1024 hero: `1024, 640, 400, 240,
-  144, 96, 80` (16 px quantised, `MIN_SIDE = 80`). Panel area follows the marginal
+- **Golden ladder.** Panel sides descend by phi from a 1024 hero: `1024, 640, 400, 256`
+  (16 px quantised, `MIN_SIDE = 256` = 0.25k; no generator render below 0.25k, th-dfe).
+  Panel area follows the marginal
   objective each view bought when it was added, snapped to the nearest ladder rung (a
   view whose new coverage is small gets a colour-only tail tile); any remaining budget is
   spent on the best marginal-gain-per-pixel rung upgrades. Forced caller views and the
-  face-on direction of each protected seam-risk group are pinned at the hero rung.
+  face-on direction of each protected seam-risk group are pinned at the hero rung; when
+  the budget cannot hold every pinned hero, shrink order is non-pinned first, then
+  protected pinned, then forced pinned last (th-a0v).
   Direction/rect lists are a minimum of 2 and at most 16 views (`MIN_VIEWS`, `MAX_VIEWS`);
   a flat double-sided panel stops at two face-on views.
 - **Packing (no grid).** Arbitrary rects are placed largest-area-first by a deterministic
   MaxRects packer into 2048x2048; there is no grid or fixed column/row. If fragmentation
   prevents packing, the single-rung downgrade with the least objective loss is applied
-  until the rects fit; then a pack-aware upgrade pass spends any freed pixels on the best
-  objective-per-pixel rung upgrades that still pack (th-udp), so views are not left as
-  80 px dots while the sheet has room. The depth sheet is padded to a multiple of 64 px (`SHEET_ALIGN`)
+  until the rects fit (same non-pinned → protected pinned → forced pinned order); then a
+  pack-aware upgrade pass spends any freed pixels on the best objective-per-pixel rung
+  upgrades that still pack, including zero-objective-gain (q-saturated) upgrades that buy
+  effective resolution (th-a0v), so views are not left at the floor rung while the sheet
+  has room. The depth sheet is padded to a multiple of 64 px (`SHEET_ALIGN`)
   and `plan.sheet_w/h` is that padded extent; `views` uses the same 64 px padding so
   depth.png, MOSS resolution and `cams.json` rects share one grid. `cams.json` carries
   per-view `rect: [x,y,w,h]` and matching `aspect`; `views`/`bake`/`postflight` read rects
@@ -549,3 +554,11 @@ with free sheet space (sheet fill 80–94%), and girder drops from 12 to 8 camer
 repro on job `03dfa296c813` (`dust9b_knob.glb`, 2,448 coplanar groups / 2,212 sampled):
 was `ladder-16v` (2,588,672 px, 13 × 80 px dots, infeasible 1123/1190 floors); now
 `ladder-12v` (3,953,664 px, 25/25 significant floors, smallest panel 128×160).
+
+**th-dfe update (2026-12-24, MIN_SIDE 80 → 256 px = 0.25k):** Evans rejected job
+`a62297cb8ce5` (`dust_00053_.glb`, 16-view `ladder-16v`) as "Cameras too small":
+"MOSS can't do versions that small. .25k is the smallest a render is allowed to be.
+Cap the minimum size." That plan had 9/16 panels below 256 px (112×80 ×3, 128×80,
+176×112, 112×176, 176×320, 304×192, 208×288). `MIN_SIDE` is now 256 px, so the ladder
+is `1024, 640, 400, 256` and every panel side is ≥ 256 px. The survey tables above
+were measured at the old 80 px floor and are kept as the historical record.

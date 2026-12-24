@@ -1,8 +1,8 @@
 #!/bin/bash
-# submit.sh FILE "DESCRIPTION" [views] [atlas] — POST one job to the Dustbake API.
+# submit.sh FILE "DESCRIPTION" [views] [export-atlas] — POST one job to the Dustbake API (master bakes at 2048).
 set -e
 HOST=http://100.64.0.1:18900
-file="$1"; desc="$2"; views="${3:-8}"; atlas="${4:-512}"
+file="$1"; desc="$2"; views="${3:-8}"; atlas="${4:-2048}"
 tmp=$(mktemp)
 python3 - "$file" "$desc" "$views" "$atlas" "$tmp" <<'PY'
 import base64, json, os, sys

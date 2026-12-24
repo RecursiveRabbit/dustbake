@@ -464,6 +464,19 @@ ladder (th-kss): panel size follows marginal coverage instead of a grid.
   coverage, but do not make a bounded 16-camera plan infeasible. Poorly covered groups
   (`achievable_H < 0.70`) get a 25-direction offset search (±20°/±40° az/el) around their
   normal, and the best view is added to the candidate set.
+- **Low-priority input tags (th-01o).** Geometry tagged in the input GLB — material name
+  starting `dustbake_lowprio`, or node/mesh name starting `lowprio`/`dustbake_lowprio`
+  (case-insensitive) — is loaded with `Mesh.low_priority`. Samples keep their physical
+  world-area weight (so the density/q term is unchanged), but the objective's sample weight
+  `w[t]` and group weight `W[g]` are multiplied by `LOW_PRIORITY_WEIGHT = 0.1`, the group
+  gets **no coverage floor** (`target_h = 0`) and is excluded from protected-face pinning
+  and the poorly-covered offset search. A candidate direction whose visible surface weight
+  is >=90% low-priority (`LOW_PRIORITY_DIR_SHARE`) is held at the smallest ladder rung
+  (`MIN_SIDE`, currently 256 px) and skipped by the budget upgrade and plateau-fill passes:
+  tagged faces still get colour coverage on a small tile, but cannot win the hero rung or
+  be scaled up to fill the sheet. An explicit `views_forced` shot still wins (it is pinned).
+  Measured on a frustum knob fixture: untagged underside is a 1024x1024 hero; tagged, it is
+  capped to the 256 px tile while the top stays 1024x1024 and floors drop 26 -> 25.
 - **Objective.** `F(S) = 0.4 * sum_t w[t] max_S q[t,o] + 0.6 * sum_g W[g] max_S A[g,o]
   + golden retention - group-floor penalty`. Directions are chosen greedily by marginal
   objective at the hero density (golden directions win ties); a bounded local-swap pass

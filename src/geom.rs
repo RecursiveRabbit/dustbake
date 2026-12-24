@@ -5,6 +5,9 @@ use gltf::mesh::Mode;
 #[derive(Clone, Debug, Default)]
 pub struct Mesh {
     pub name: String,
+    /// Marked low-priority by input naming: material `dustbake_lowprio*`
+    /// or node/mesh name `lowprio*`/`dustbake_lowprio*` (case-insensitive).
+    pub low_priority: bool,
     pub positions: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
     pub normals: Vec<[f32; 3]>,
@@ -32,6 +35,14 @@ impl Mesh {
     }
 }
 
+/// Input convention for low-priority geometry (th-01o): a glTF material
+/// named `dustbake_lowprio` (or prefixed with it), or a node/mesh name
+/// prefixed `lowprio` or `dustbake_lowprio` (case-insensitive, `-`/`_` equal).
+pub fn is_low_priority_name(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase().replace('-', "_");
+    n.starts_with("dustbake_lowprio") || n.starts_with("lowprio")
+}
+
 fn xform(p: [f32; 3], m: &[[f32; 4]; 4]) -> [f32; 3] {
     [
         m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
@@ -46,6 +57,8 @@ pub fn load(path: &std::path::Path) -> Result<Vec<Mesh>> {
     for node in doc.nodes() {
         let m: [[f32; 4]; 4] = node.transform().matrix();
         if let Some(mesh) = node.mesh() {
+            let node_low = node.name().map(is_low_priority_name).unwrap_or(false);
+            let mesh_low = mesh.name().map(is_low_priority_name).unwrap_or(false);
             for prim in mesh.primitives() {
                 if prim.mode() != Mode::Triangles {
                     continue;
@@ -77,8 +90,10 @@ pub fn load(path: &std::path::Path) -> Result<Vec<Mesh>> {
                     None => (0..positions.len() as u32).collect::<Vec<u32>>().chunks(3).map(|c| [c[0], c[1], c[2]]).collect(),
                 };
                 indices.retain(|t| (t[0] as usize) < positions.len() && (t[1] as usize) < positions.len() && (t[2] as usize) < positions.len());
+                let mat_low = prim.material().name().map(is_low_priority_name).unwrap_or(false);
                 out.push(Mesh {
                     name: mesh.name().unwrap_or("part").to_string(),
+                    low_priority: node_low || mesh_low || mat_low,
                     positions,
                     uvs,
                     normals,
@@ -197,4 +212,20 @@ pub fn robust_bounds(meshes: &[Mesh]) -> ([f32; 3], [f32; 3]) {
     }
     if kept < 8 { return bounds(meshes); }
     (mn, mx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_low_priority_name;
+
+    #[test]
+    fn low_priority_names_follow_the_input_convention() {
+        for n in ["dustbake_lowprio", "dustbake_lowprio_gloss", "DUSTBAKE-LOWPRIO",
+                  "lowprio", "lowprio_underside", "LowPrio-bottom"] {
+            assert!(is_low_priority_name(n), "{n} should tag low priority");
+        }
+        for n in ["brass", "knob_underside", "low", "priority", "dustbake_low"] {
+            assert!(!is_low_priority_name(n), "{n} must not tag low priority");
+        }
+    }
 }

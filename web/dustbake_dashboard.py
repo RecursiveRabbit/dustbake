@@ -1938,6 +1938,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                     "pipeline": ["model", "depth views + camera manifest", "texture generator", "median bake", "GLB + atlas"],
                     "generators": {"established": "MOSS", "candidate": "Qwen-Image 2.1 + Fun-ControlNet-Union"},
                     "docs": ["README.md", "PIPELINE.md", "NOTES.md", "generators/README.md"],
+                    "input_tags": {"low_priority": "glTF material name dustbake_lowprio* or node/mesh name lowprio*/dustbake_lowprio* (case-insensitive): objective weight 0.1, no coverage floor, low-priority-only directions capped at the 256 px tile and cannot win the hero rung (th-01o)"},
                     "api": ["GET /api/health", "GET /api/info", "GET /api/jobs", "POST /api/jobs",
                             "POST /api/jobs optional views_forced: [\"AZ/EL\" | \"top\"|\"bottom\"|\"front\"|\"back\"] (each pinned to the hero rung, max 16)",
                             "POST /grade {\"job\": \"<run id>\"}",

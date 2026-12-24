@@ -16,7 +16,10 @@ THE SHAPE (carrier-independent, agreed on #1218):
   * created with assignee from DUSTBAKE_TICKET_ASSIGNEE (EMPTY since 2026-12-15 16:50, nime on
     #1218: assignment begins only after Vela's identity/access acceptance — the bead is filed
     UNASSIGNED meanwhile and no wake goes), labelled `kevu`, external-ref `dustbake:<job id>`.
-    bd has no mention parser: "tagging Kevu" is the label and the @kevu line in the body.
+    "tagging Kevu" is the label and the @kevu line in the body.  Review-reason beads and
+    their comments carry an @bomu mention: beads-wake only wakes on
+    assigned/reassigned/reopened/mentioned, and Evans' reject is a direct message to bomu
+    (existing reason ticket -> comment + @bomu; new reason -> new ticket + @bomu).
   * the description carries: job id, the requester's description verbatim, classifier
     class, the failure sentence as the classifier reads it (error field -> postflight
     failures -> out/run.log, even when `error` is null), postflight numbers, the grade
@@ -45,6 +48,8 @@ Config (environment; the defaults work on z620):
   DUSTBAKE_BEADS_HOSTPORT            host:port the token is bound to (default 100.64.0.1:18902)
   DUSTBAKE_BEADS_ACTOR               caller-asserted actor (default dustbake)
   DUSTBAKE_TICKET_ASSIGNEE           (empty = unassigned; set to the desk-named handle)
+  DUSTBAKE_TICKET_MENTION            @handle carried by review-reason beads/comments
+                                     (default: @<assignee> if set, else @bomu)
   DUSTBAKE_TICKET_LABELS             kevu
   DUSTBAKE_PUBLIC_URL                the service's own door for links (default http://100.64.0.1:18900)
 
@@ -71,6 +76,7 @@ DEFAULT_TOKEN_FILE = "/mnt/storage/beads/dustbake.token"
 DEFAULT_HOSTPORT = "100.64.0.1:18902"
 DEFAULT_ACTOR = "dustbake"
 DEFAULT_ASSIGNEE = ""   # 2026-12-15 16:50 (#1218, nime): no handle until Vela accepts #1230
+DEFAULT_MENTION = "@bomu"   # 2026-12-24 Evans: a review reject is a direct message to bomu
 DEFAULT_LABELS = "kevu"
 DEFAULT_PUBLIC_URL = "http://100.64.0.1:18900"
 EXTERNAL_REF_PREFIX = "dustbake:"
@@ -92,13 +98,15 @@ def config():
     token_file = Path(os.environ.get("DUSTBAKE_BEADS_TOKEN_FILE", DEFAULT_TOKEN_FILE))
     if not token_file.is_file():
         return None
+    assignee = os.environ.get("DUSTBAKE_TICKET_ASSIGNEE", DEFAULT_ASSIGNEE)
     return {
         "bd": os.environ.get("DUSTBAKE_BD", DEFAULT_BD),
         "workspace": os.environ.get("DUSTBAKE_BEADS_WORKSPACE", DEFAULT_WORKSPACE),
         "token_file": str(token_file),
         "hostport": os.environ.get("DUSTBAKE_BEADS_HOSTPORT", DEFAULT_HOSTPORT),
         "actor": os.environ.get("DUSTBAKE_BEADS_ACTOR", DEFAULT_ACTOR),
-        "assignee": os.environ.get("DUSTBAKE_TICKET_ASSIGNEE", DEFAULT_ASSIGNEE),
+        "assignee": assignee,
+        "mention": os.environ.get("DUSTBAKE_TICKET_MENTION") or (("@" + assignee) if assignee else DEFAULT_MENTION),
         "labels": [x.strip() for x in os.environ.get("DUSTBAKE_TICKET_LABELS", DEFAULT_LABELS).split(",") if x.strip()],
         "public_url": os.environ.get("DUSTBAKE_PUBLIC_URL", DEFAULT_PUBLIC_URL).rstrip("/"),
     }
@@ -108,6 +116,7 @@ def _default_conf() -> dict:
     """Config without a credential — for a caller that injects its own client (tests)."""
     return {"bd": DEFAULT_BD, "workspace": DEFAULT_WORKSPACE, "token_file": DEFAULT_TOKEN_FILE,
             "hostport": DEFAULT_HOSTPORT, "actor": DEFAULT_ACTOR, "assignee": DEFAULT_ASSIGNEE,
+            "mention": DEFAULT_MENTION,
             "labels": [DEFAULT_LABELS], "public_url": DEFAULT_PUBLIC_URL}
 
 
@@ -249,8 +258,10 @@ def _review_reject_comment(store, conf: dict, review: dict) -> str:
     seed = job.get("seed")
     seed_req = job.get("seed_requested")
     seed_text = ("seed %s%s" % (seed, " (pinned)" if job.get("seed_pinned") else "")) if seed is not None         else ("seed_requested %s" % seed_req if seed_req is not None else "seed not recorded")
+    mention = ((conf or {}).get("mention") or "").strip()
     lines = [
-        "Review reject on job `%s` at %s%s" % (job_id, review.get("at") or "",
+        ("%s — " % mention if mention else "") + "Review reject on job `%s` at %s%s" % (
+              job_id, review.get("at") or "",
               (" by " + str(review.get("by"))) if review.get("by") else ""),
         "- job: %s — %s/api/jobs/%s" % (job_id, public_url, job_id),
         "- filename: %s" % (filename or "—"),
@@ -289,9 +300,11 @@ def _sweep_review_reasons(store, client, conf: dict, now_dt, review_since: str,
                 row = client.find_by_external_ref(external_ref)
                 if row is None:
                     title = "review reason: " + display
-                    description = ("Review rejects grouped by reason `%s` (canonical key `%s`, external-ref `%s`). "
-                                   "One bead per reason; each reject appends a job comment below."
-                                   % (display, key, external_ref))
+                    mention = ((conf or {}).get("mention") or "").strip()
+                    description = (("%s — " % mention if mention else "")
+                                   + "Review rejects grouped by reason `%s` (canonical key `%s`, external-ref `%s`). "
+                                   "One bead per reason; each reject appends a job comment below and mentions %s."
+                                   % (display, key, external_ref, mention or "the assignee"))
                     row = client.create(title, description, external_ref,
                                         (conf or {}).get("assignee", DEFAULT_ASSIGNEE),
                                         (conf or {}).get("labels", [DEFAULT_LABELS]))

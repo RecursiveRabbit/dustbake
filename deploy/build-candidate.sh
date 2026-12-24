@@ -17,6 +17,11 @@
 set -eu
 COMMIT=${1:?usage: build-candidate.sh <commit>}
 RUN=${RUN:-/home/sexton/dustbake-api/run}
+# #1287 (2026-12-22, dova): a SHORT hash here left candidate.json naming the short form while
+# the gate compares the full 40-char sha — the gate then reported BLOCKED "no candidate
+# binary" for a binary that was sitting right there (measured 18:23:54 on 8c399e68).
+# Normalise to the full commit sha; again after the fetch below, in case it was not local yet.
+COMMIT=$(git -C "$RUN" rev-parse --verify --quiet "${COMMIT}^{commit}" 2>/dev/null || echo "$COMMIT")
 Q=/home/sexton/qr-regression
 LH=/home/sexton/.local/share/containers/storage/volumes/lark-home/_data
 WORK=/mnt/storage/lark-bulk/cand-build-$(echo "$COMMIT" | cut -c1-12)
@@ -31,6 +36,8 @@ if [ -f "$Q/candidate/candidate.json" ]; then
 fi
 
 git -C "$RUN" cat-file -e "$COMMIT^{commit}" 2>/dev/null || git -C "$RUN" fetch -q origin "$COMMIT"
+COMMIT=$(git -C "$RUN" rev-parse --verify "${COMMIT}^{commit}")   # #1287: full sha, or stop here
+WORK=/mnt/storage/lark-bulk/cand-build-$(echo "$COMMIT" | cut -c1-12)
 rm -rf "$WORK"
 mkdir -p "$WORK"
 git -C "$RUN" archive "$COMMIT" | tar -x -C "$WORK"

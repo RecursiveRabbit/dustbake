@@ -143,6 +143,23 @@ pub fn texels(meshes: &[Mesh], atlas: usize) -> Vec<Texel> {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Vote { Median, Min, Best, Weighted, HeadOn, WMedian, Coherent, Blend }
 
+/// A texel filled more than this many 512-UV pixels away from any observation on
+/// its own face is a smear (propagation leaving a visible streak), scaled by atlas size.
+pub const SMEAR_PX_512: f32 = 4.0;
+
+#[derive(Clone, Debug, Default)]
+pub struct SmearReport {
+    pub total: usize,
+    pub direct: usize,
+    pub propagated: usize,
+    pub fallback: usize,
+    pub far_thresh: u16,
+    pub far: usize,
+    pub max_dist: u16,
+    /// top offending groups: (group id, fraction of the group far, max fill distance)
+    pub worst: Vec<(u32, f32, u16)>,
+}
+
 pub struct BakeReport {
     pub atlas: Vec<[f32; 3]>,
     /// 1 where at least one camera contributed a sample (before filling)
@@ -153,6 +170,9 @@ pub struct BakeReport {
     pub filled: Vec<u8>,
     /// 1 where the colour came from the global fallback (no connected observation)
     pub fallback: Vec<u8>,
+    /// per-texel fill distance (0 = observed, u16::MAX = fallback/unreached)
+    pub fill_dist: Vec<u16>,
+    pub smear: SmearReport,
 }
 
 /// Pixel rectangle of one panel inside the sheet (th-e48 variable-tile sheets).
@@ -187,6 +207,32 @@ pub struct ViewRef {
     pub depth: Depth,
     /// [du0,du1,dv0,dv1, gu0,gu1,gv0,gv1] mapping depth frame -> generated panel frame
     pub reg: [f32; 8],
+}
+
+/// BFS distance (4-neighbour, inside one coplanar face group) from the nearest
+/// observed texel. `u16::MAX` = no observation in the group (fallback). This is the
+/// quantity the smear report uses: propagation fill gets one texel per step.
+pub(crate) fn fill_distances(a: usize, direct: &[u8], inside: &[u8], group_of: &[u32]) -> Vec<u16> {
+    use std::collections::VecDeque;
+    let mut dist = vec![u16::MAX; a * a];
+    let mut q: VecDeque<usize> = VecDeque::new();
+    for i in 0..a * a {
+        if inside[i] == 1 && direct[i] == 1 { dist[i] = 0; q.push_back(i); }
+    }
+    while let Some(i) = q.pop_front() {
+        let d = dist[i];
+        if d >= u16::MAX - 1 { continue; }
+        let x = i % a; let y = i / a; let g = group_of[i];
+        for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+            let nx = x as i32 + dx; let ny = y as i32 + dy;
+            if nx < 0 || ny < 0 || nx >= a as i32 || ny >= a as i32 { continue; }
+            let j = ny as usize * a + nx as usize;
+            if inside[j] == 1 && group_of[j] == g && dist[j] == u16::MAX {
+                dist[j] = d + 1; q.push_back(j);
+            }
+        }
+    }
+    dist
 }
 
 pub struct Bake {
@@ -275,19 +321,38 @@ impl Bake {
         let coherent = matches!(self.vote, Vote::Coherent | Vote::Blend);
         let is_blend = self.vote == Vote::Blend;
         let mut group_best: Vec<Option<usize>> = Vec::new();
+        let mut group_occluded: Vec<Vec<bool>> = Vec::new();
+        let mut group_has_unoccluded: Vec<bool> = Vec::new();
         if coherent {
             let mut ngroups = 0usize;
             for t in texels { ngroups = ngroups.max(t.group as usize + 1); }
             let mut score = vec![vec![0f32; self.views.len()]; ngroups];
             let mut seen = vec![vec![0u32; self.views.len()]; ngroups];
             let mut total = vec![0u32; ngroups];
-            for t in texels {
-                total[t.group as usize] += 1;
+            // Face occlusion check (Evans review 2026-12-22, Shadows): a camera that
+            // sees only part of a coplanar plane is casting that view's falloff/shadows
+            // onto the hidden remainder; ALL of its input on that face is discarded.
+            // Only cameras that see every interior texel of the group may own it.
+            // Screen/UV-boundary texels are excluded from the test: the texel table
+            // keeps half-texel edge texels outside the triangle and they are not
+            // evidence of an occluder.
+            let mut grp_grid = vec![u32::MAX; a * a];
+            for t in texels { grp_grid[t.y as usize * a + t.x as usize] = t.group; }
+            let interior: Vec<bool> = texels.iter().map(|t| {
+                let x = t.x as usize; let y = t.y as usize;
+                if x == 0 || y == 0 || x + 1 >= a || y + 1 >= a { return false; }
+                let g = t.group;
+                grp_grid[y * a + (x - 1)] == g && grp_grid[y * a + (x + 1)] == g
+                    && grp_grid[(y - 1) * a + x] == g && grp_grid[(y + 1) * a + x] == g
+            }).collect();
+            let mut interior_tot = vec![0u32; ngroups];
+            let mut geom_seen = vec![vec![0u32; self.views.len()]; ngroups];
+            for (ti, t) in texels.iter().enumerate() {
+                let g = t.group as usize;
+                total[g] += 1;
+                if interior[ti] { interior_tot[g] += 1; }
                 for (i, vr) in self.views.iter().enumerate() {
                     if let Some(k) = only { if i != k { continue; } }
-                    if let Some(g) = &gate {
-                        if g[i][t.y as usize * a + t.x as usize] == 0 { continue; }
-                    }
                     let cam = &vr.cam;
                     let sh = &self.sheets[vr.sheet];
                     let rect = sh.rects.get(vr.panel).copied().unwrap_or(Rect { x: 0, y: 0, w: sh.w, h: sh.h });
@@ -311,6 +376,12 @@ impl Bake {
                     let tol = if self.depth_tol > 0.0 { self.depth_tol }
                               else { cam.scale / d.w as f32 * 1.5 };
                     if z > d.z[idx] + tol { continue; }
+                    // geometric visibility (before the sheet mask/gate): the face is
+                    // unobscured from this camera
+                    if interior[ti] { geom_seen[g][i] += 1; }
+                    if let Some(gt) = &gate {
+                        if gt[i][t.y as usize * a + t.x as usize] == 0 { continue; }
+                    }
                     let ux0 = if flipu { 1.0 - u } else { u };
                     let ux = (ux0 * cell_w as f32).max(0.0).min(cell_w as f32 - 1.0) as usize;
                     let vy = if flipv { v } else { 1.0 - v };
@@ -323,7 +394,6 @@ impl Bake {
                     let cw_ = cweights.get(i).copied().unwrap_or(1.0);
                     if cw_ <= 0.0 { continue; }
                     let face = -(t.n[0] * cam.fwd[0] + t.n[1] * cam.fwd[1] + t.n[2] * cam.fwd[2]);
-                    let g = t.group as usize;
                     // Resolution matters: a 1024 hero tile at cos 0.90 should beat a 512 tile at
                     // 0.95 (Claude review 2026-12-21). Density = projected pixels per atlas texel.
                     let fmax = face.max(0.05);
@@ -333,13 +403,56 @@ impl Bake {
                     seen[g][i] += 1;
                 }
             }
-            // visible weight x coverage: a view that sees only the unoccluded half of a
-            // face pays the missing half twice and cannot beat a view that sees it whole.
+            group_occluded = vec![vec![false; self.views.len()]; ngroups];
+            group_has_unoccluded = vec![false; ngroups];
+            // A small miss allowance (1% of interior texels) keeps bolts and raised
+            // attachments on a face from disqualifying every camera; the monolith
+            // shadows that motivated the rule hid 20-80% of a face.
+            for g in 0..ngroups {
+                let itot = interior_tot[g];
+                let allowed = itot / 100;
+                for i in 0..self.views.len() {
+                    let occ = itot > 0 && geom_seen[g][i] + (allowed as u32) < itot;
+                    group_occluded[g][i] = occ;
+                    if !occ { group_has_unoccluded[g] = true; }
+                }
+            }
+            // A whole-face camera only counts if its MOSS panel actually supplied the
+            // face (>= half its interior texels accepted). On job 3cd45ca5d6b9 the
+            // generator left the top-down panel black (116/23051 texels accepted);
+            // trusting it suppressed every camera that really saw the face and filled
+            // 98% of it by propagation.
+            for g in 0..ngroups {
+                if total[g] == 0 { continue; }
+                if group_has_unoccluded[g] {
+                    let itot = interior_tot[g] as u32;
+                    let mut usable = false;
+                    for i in 0..self.views.len() {
+                        if group_occluded[g][i] { continue; }
+                        if (seen[g][i] as u32) * 2 >= itot { usable = true; }
+                        else { group_occluded[g][i] = true; }
+                    }
+                    group_has_unoccluded[g] = usable;
+                }
+                // No usable whole-face camera in this plan: keep the old best-camera
+                // owner (attached bolts/arm leave the shade ceiling and plate no
+                // whole-face view anywhere; discarding darkened 52 faces / 135k texels).
+                if !group_has_unoccluded[g] {
+                    for i in 0..self.views.len() { group_occluded[g][i] = false; }
+                }
+            }
+            let no_full = (0..ngroups).filter(|&g| !group_has_unoccluded[g] && total[g] > 0).count();
+            if no_full > 0 {
+                eprintln!("occlusion: {} group(s) have no whole-face camera in this plan; keeping the best partial owner", no_full);
+            }
+            // Pick ONE camera per coplanar face group, only among cameras that see
+            // the whole face, by accepted view weight (coverage x facing).
             group_best = (0..ngroups).map(|g| {
                 let tot = total[g].max(1) as f32;
                 let mut bi: Option<usize> = None;
                 let mut bw = 0.0f32;
                 for i in 0..self.views.len() {
+                    if group_occluded[g][i] { continue; }
                     let w = score[g][i] * (seen[g][i] as f32 / tot);
                     if w > bw { bw = w; bi = Some(i); }
                 }
@@ -402,10 +515,17 @@ impl Bake {
             let mut weights: Vec<f32> = Vec::with_capacity(self.views.len());
             for (i, vr) in self.views.iter().enumerate() {
                 if let Some(k) = only { if i != k { continue; } }
+                // Face occlusion check: a camera that sees only part of this face is
+                // discarded on the whole face when a whole-face camera exists.
+                if coherent && !in_region {
+                    if let Some(occ) = group_occluded.get(t.group as usize) {
+                        if occ.get(i).copied().unwrap_or(false) { continue; }
+                    }
+                }
                 // Coherent mode commits a face group to ONE camera. Texels that the
-                // committed camera cannot see (occlusion, sheet mask) are left to
-                // same-face propagation instead of letting another camera with a
-                // different exposure/shadow drop a patch inside the face.
+                // committed camera cannot see (sheet mask) are left to same-face
+                // propagation instead of letting another camera with a different
+                // exposure/shadow drop a patch inside the face.
                 if let Some(pc) = preferred { if i != pc && !is_blend { continue; } }
                 let cam = &vr.cam;
                 let sh = &self.sheets[vr.sheet];
@@ -482,7 +602,13 @@ impl Bake {
                 // pixels this polygon occupies in this view scale with |cos| under
                 // orthographic projection: that is the vote's information content
                 let face = -(t.n[0]*cam.fwd[0] + t.n[1]*cam.fwd[1] + t.n[2]*cam.fwd[2]);
-                let wt = cw_ * face.max(0.05);
+                // Resolution matters in the vote too: an 80x96 backup panel must not
+                // average its hallucinated colour into a face a 752x1392 hero covers
+                // (the brown oval on job 3cd45ca5d6b9's mounting plate). Same density
+                // term the coherent owner score uses.
+                let kden = (cell_w as f32 / cam.scale).powi(2);
+                let dens = (t.weight * face.max(0.05) * kden).min(1.0);
+                let wt = cw_ * face.max(0.05) * dens;
                 if Some(i) == preferred { preferred_color = Some(c); }
                 votes.push(c); weights.push(wt); n_acc += 1;
             }
@@ -505,6 +631,10 @@ impl Bake {
                 let h = h * h * (3.0 - 2.0 * h);
                 match (preferred_color, avg) {
                     (Some(c), Some(av)) => Some([av[0] + (c[0]-av[0])*h, av[1] + (c[1]-av[1])*h, av[2] + (c[2]-av[2])*h]),
+                    // Texels the committed owner cannot see take the density-weighted
+                    // vote of the cameras that do see them (an 80x96 backup now weighs
+                    // ~1% of a hero, so it cannot tint the plate); only texels no camera
+                    // sees fall through to same-face fill.
                     (None, Some(av)) => Some(av),
                     (Some(c), None) => Some(c),
                     (None, None) => None,
@@ -621,10 +751,47 @@ impl Bake {
             for r in &recs { out.push_str(r); out.push_str(",accept\n"); }
             let _ = std::fs::write(path, out);
         }
+        // Smear detection (Evans review 2026-12-24, job 3cd45ca5d6b9 "look into whether
+        // we can detect when we are smearing like that"): fill propagates one texel per
+        // wavefront step inside a coplanar face; the BFS distance from the nearest
+        // observed texel measures how far. Long fills are the streaks seen on the lamp.
+        let fill_dist = fill_distances(a, &direct, &inside, &group_of);
+        let far_thresh = ((SMEAR_PX_512 * a as f32 / 512.0).round() as u16).max(1);
+        let ng = texels.iter().map(|t| t.group as usize + 1).max().unwrap_or(0);
+        let mut gtot = vec![0u32; ng];
+        let mut gfar = vec![0u32; ng];
+        let mut gmax = vec![0u16; ng];
+        let (mut n_direct, mut n_prop, mut n_fb, mut n_far) = (0usize, 0usize, 0usize, 0usize);
+        let mut max_dist = 0u16;
+        for t in texels {
+            let i = t.y as usize * a + t.x as usize;
+            let g = t.group as usize;
+            gtot[g] += 1;
+            if direct[i] == 1 { n_direct += 1; continue; }
+            let d = fill_dist[i];
+            if d == u16::MAX { n_fb += 1; continue; }
+            n_prop += 1;
+            if d > max_dist { max_dist = d; }
+            if d > gmax[g] { gmax[g] = d; }
+            if d > far_thresh {
+                n_far += 1;
+                gfar[g] += 1;
+            }
+        }
+        let mut worst: Vec<(u32, f32, u16)> = (0..ng)
+            .filter(|&g| gfar[g] > 0)
+            .map(|g| (g as u32, gfar[g] as f32 / gtot[g].max(1) as f32, gmax[g]))
+            .collect();
+        worst.sort_by(|a, b| gfar[b.0 as usize].cmp(&gfar[a.0 as usize]).then(b.1.total_cmp(&a.1)));
+        worst.truncate(3);
+        let smear = SmearReport {
+            total: texels.len(), direct: n_direct, propagated: n_prop, fallback: n_fb,
+            far_thresh, far: n_far, max_dist, worst,
+        };
         let sum = r_proj + r_mask + r_back + r_depth + r_key + r_auto + r_vis + r_unc + r_zero;
         eprintln!("attempts {} = accept {} + proj {} + mask {} + back {} + depth {} + key {} + automask {} + shadow {} + ungated {}  conserved {}",
                   n_att, n_acc, r_proj, r_mask, r_back, r_depth, r_key, r_auto, r_vis, r_unc, n_att == n_acc + sum);
-        BakeReport { atlas, direct, counts, filled, fallback }
+        BakeReport { atlas, direct, counts, filled, fallback, fill_dist, smear }
     }
 
     /// Dilate colour into texels no camera saw. Counted, never hidden.
@@ -945,16 +1112,26 @@ mod tests {
         for y in 0..sz { for x in 0..sz / 2 { mask_a[y * sz + x] = 1; } }
         let mut mask_b = vec![0u8; sz * sz];
         for y in 0..sz { for x in sz / 2..sz { mask_b[y * sz + x] = 1; } }
+        // Both cameras geometrically see the whole face (full depth); each sheet
+        // is usable on only half the face. Occlusion is geometric, sheet masks are
+        // the evidence gap the coherent fill has to propagate across.
+        let full_depth = flat_depth(sz, |_, _| 1);
+        let one = |c: [u8; 3], mask: Vec<u8>| -> Sheet {
+            let mut rgb = vec![0u8; sz * sz * 3];
+            for px in rgb.chunks_mut(3) { px[0] = c[0]; px[1] = c[1]; px[2] = c[2]; }
+            Sheet { rgb, w: sz, h: sz,
+                rects: vec![Rect { x: 0, y: 0, w: sz, h: sz }],
+                mask: Some(mask), key: [0.0, 0.0, 0.0], key_tol: 0.0 }
+        };
         let views = vec![
             ViewRef { sheet: 0, panel: 0, cam: top_camera(1.0),
-                depth: crate::views::Depth { w: sz, h: sz, z: vec![3.0; sz * sz], mask: mask_a },
-                reg: [0., 1., 0., 1., 0., 1., 0., 1.] },
-            ViewRef { sheet: 0, panel: 1, cam: top_camera(1.0),
-                depth: crate::views::Depth { w: sz, h: sz, z: vec![3.0; sz * sz], mask: mask_b },
-                reg: [0., 1., 0., 1., 0., 1., 0., 1.] },
+                depth: full_depth.clone(), reg: [0., 1., 0., 1., 0., 1., 0., 1.] },
+            ViewRef { sheet: 1, panel: 0, cam: top_camera(1.0),
+                depth: full_depth, reg: [0., 1., 0., 1., 0., 1., 0., 1.] },
         ];
         let b = Bake { region: None, vote: Vote::Coherent, jitter: 0.0,
-            sheets: vec![two_panel_sheet(sz, [255, 0, 0], [0, 255, 0])], views, atlas: 16, depth_tol: 0.0 };
+            sheets: vec![one([255, 0, 0], mask_a), one([0, 255, 0], mask_b)],
+            views, atlas: 16, depth_tol: 0.0 };
         let r = b.run_report(&tx);
         let mut n_direct = 0;
         let mut n_filled = 0;
@@ -969,6 +1146,109 @@ mod tests {
         assert!(n_direct > 0, "camera A should own some texels");
         assert!(n_filled > 0, "uncovered half of a coherent face must be propagated");
         assert!(r.fallback.iter().all(|&f| f == 0), "no fallback needed on a partly seen face");
+    }
+
+    #[test]
+    fn partially_occluded_camera_is_discarded_on_the_whole_face() {
+        // Target quad (normal +z) at z=0 with an occluder quad over its left half at
+        // z=1. Camera A is head-on (higher fmax x density) but sees only the right
+        // half; camera B is oblique and sees the whole face. The old coherent score
+        // let A win (fmax x coverage 0.5 > B's 0.285) and baked A's colour plus
+        // propagated fill onto a face A only partly saw. The face occlusion check
+        // must discard A on that face and give the whole face camera B's green.
+        let m = Mesh {
+            name: "occluded_quad".into(),
+            positions: vec![
+                [0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.],
+                [0., 0., 1.], [0.5, 0., 1.], [0.5, 1., 1.], [0., 1., 1.],
+            ],
+            uvs: vec![
+                [0., 0.], [0.4, 0.], [0.4, 1.], [0., 1.],
+                [0.6, 0.], [1., 0.], [1., 1.], [0.6, 1.],
+            ],
+            normals: vec![[0., 0., 1.]; 8],
+            indices: vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]],
+        };
+        let sz = 16usize;
+        let cam_a = crate::views::Camera {
+            pos: [0.5, 0.5, 3.0], right: [1., 0., 0.], up: [0., 1., 0.],
+            fwd: [0., 0., -1.], scale: 1.0, aspect: 1.0,
+        };
+        let fwd_b = { let l = (0.9f32 * 0.9 + 0.436 * 0.436).sqrt(); [-0.9 / l, 0.0, -0.436 / l] };
+        let right_b = { let r = [0.436f32, 0.0, -0.9f32]; let l = (r[0]*r[0]+r[2]*r[2]).sqrt(); [r[0]/l, 0.0, r[2]/l] };
+        let up_b = [0.0f32, 1.0, 0.0];
+        let cam_b = crate::views::Camera {
+            pos: [0.5 + 0.9 * 3.0, 0.5, 0.0 + 0.436 * 3.0], right: right_b, up: up_b,
+            fwd: fwd_b, scale: 1.5, aspect: 1.0,
+        };
+        let depth_a = crate::views::render(std::slice::from_ref(&m), &cam_a, sz);
+        let depth_b = crate::views::render(std::slice::from_ref(&m), &cam_b, sz);
+        // sanity: A sees only half the target, B sees all of it
+        let tx = texels(std::slice::from_ref(&m), sz);
+        let target: Vec<&Texel> = tx.iter().filter(|t| t.group == 0).collect();
+        let faces = |n: [f32; 3], cam: &crate::views::Camera| -(n[0]*cam.fwd[0] + n[1]*cam.fwd[1] + n[2]*cam.fwd[2]) > 1e-3;
+        assert!(faces([0., 0., 1.], &cam_a) && faces([0., 0., 1.], &cam_b));
+        let views = vec![
+            ViewRef { sheet: 0, panel: 0, cam: cam_a, depth: depth_a.clone(),
+                reg: [0., 1., 0., 1., 0., 1., 0., 1.] },
+            ViewRef { sheet: 0, panel: 1, cam: cam_b, depth: depth_b,
+                reg: [0., 1., 0., 1., 0., 1., 0., 1.] },
+        ];
+        let b = Bake { region: None, vote: Vote::Coherent, jitter: 0.0,
+            sheets: vec![two_panel_sheet(sz, [255, 0, 0], [0, 255, 0])], views, atlas: sz, depth_tol: 0.0 };
+        let r = b.run_report(&tx);
+        for t in &target {
+            let c = r.atlas[t.y as usize * sz + t.x as usize];
+            assert!(c[0] < 1e-4, "partially occluded camera A red leaked onto face at ({},{}): {:?}", t.x, t.y, c);
+            assert!(c[1] > 0.9, "whole-face camera B green missing at ({},{}): {:?}", t.x, t.y, c);
+        }
+        // With no whole-face camera in the plan, the best partial owner is kept (not
+        // discarded to fallback): attached parts leave big faces with no whole-face
+        // view and wiping them darkened the lamp's shade ceiling (3cd45ca5d6b9).
+        // The unseen half propagates and the smear report records how far.
+        let views_a = vec![ViewRef { sheet: 0, panel: 0, cam: cam_a, depth: depth_a,
+            reg: [0., 1., 0., 1., 0., 1., 0., 1.] }];
+        let b2 = Bake { region: None, vote: Vote::Coherent, jitter: 0.0,
+            sheets: vec![two_panel_sheet(sz, [255, 0, 0], [0, 255, 0])], views: views_a,
+            atlas: sz, depth_tol: 0.0 };
+        let r2 = b2.run_report(&tx);
+        let mut n_direct = 0usize; let mut n_fill = 0usize;
+        for t in &target {
+            let i = t.y as usize * sz + t.x as usize;
+            if r2.direct[i] == 1 { n_direct += 1; }
+            if r2.filled[i] == 1 && r2.fallback[i] == 0 { n_fill += 1; }
+        }
+        assert!(n_direct > 0, "best partial owner should supply the visible half");
+        assert!(n_fill > 0, "unseen half of a partial-only face propagates");
+        assert!(r2.smear.far > 0, "long propagation on a partly seen face must be reported as smear");
+    }
+
+    #[test]
+    fn fill_distance_counts_long_smear_within_a_group_only() {
+        // 8x8 group 0 observed only at its corner: far corner is 14 steps away and
+        // must be flagged; an adjacent group 1 with its own observation must not leak.
+        let a = 8usize;
+        let mut direct = vec![0u8; a * a];
+        let mut inside = vec![0u8; a * a];
+        let mut group_of = vec![u32::MAX; a * a];
+        for y in 0..a { for x in 0..a {
+            let i = y * a + x;
+            inside[i] = 1;
+            group_of[i] = if y < 6 { 0 } else { 1 };
+        }}
+        direct[0] = 1;            // group 0 observation
+        direct[7 * a + 7] = 1;    // group 1 observation
+        let d = fill_distances(a, &direct, &inside, &group_of);
+        assert_eq!(d[0], 0);
+        assert_eq!(d[5 * a + 7], 5 + 7, "far corner of group 0: 12 steps from (0,0)");
+        assert_eq!(d[6 * a + 7], 1, "group 1 propagates from its own observation, not group 0");
+        assert_eq!(d.iter().filter(|&&v| v > 4).count(), 40,
+                   "40 texels (33 in group 0, 7 in group 1) sit >4 steps from an observation");
+        // a cell in its own group with no observation stays fallback (u16::MAX)
+        let mut d2_group = group_of.clone();
+        d2_group[1] = 2;
+        let d2 = fill_distances(a, &direct, &inside, &d2_group);
+        assert_eq!(d2[1], u16::MAX, "group 2 has no observation and must not inherit group 0");
     }
 
     #[test]

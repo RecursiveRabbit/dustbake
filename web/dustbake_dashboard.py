@@ -174,6 +174,7 @@ OUTPUT_NAMES = {
     # Diagnostics the pipeline already writes beside every bake, and the evidence surface #1142
     # consumes. Listed rather than globbed so a new output is a deliberate act.
     "atlas_counts.png", "atlas_coverage.png", "atlas_fallback.png", "atlas_observability.png",
+    "atlas_smear.png", "atlas_smear.json",
     "contact_sheet.png", "metrics.json", "validator.json",
     # the persisted grade record (#1188) — an explicit POST /grade writes it
     "grade.json",

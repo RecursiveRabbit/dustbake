@@ -381,6 +381,40 @@ fn finish_atlas(atlas: usize, report: bake::BakeReport, covered: usize, out: &Pa
         for &c in &report.counts { if c > 0 { hist[(c.min(16)) as usize] += 1; } }
         println!("coverage: {} direct texels ({:.1}%), max {} votes; histogram {:?}",
                  nd, 100.0 * nd as f32 / (a * a) as f32, mx as u32, &hist[1..9]);
+        {
+            // Smear detection (Evans 2026-12-24, job 3cd45ca5d6b9): a fill texel far from
+            // any observation on its own face is a smear. Write a distance map + JSON so
+            // the reviewer sees where propagation painted instead of the camera.
+            let stem = out.file_stem().unwrap().to_string_lossy().to_string();
+            let s = &report.smear;
+            let mut sm = vec![0u8; a * a];
+            for i in 0..a * a {
+                if report.direct[i] == 1 { sm[i] = 0; continue; }
+                if report.fallback[i] == 1 { sm[i] = 255; continue; }
+                let d = report.fill_dist[i];
+                sm[i] = if d == u16::MAX { 255 } else { (d as u32 * 255 / 64).min(255) as u8 };
+            }
+            let _ = image::save_buffer(out.with_file_name(format!("{}_smear.png", stem)), &sm, a as u32, a as u32, image::ColorType::L8);
+            let worst_json: Vec<serde_json::Value> = s.worst.iter()
+                .map(|(g, f, d)| serde_json::json!({"group": g, "far_fraction": f, "max_dist": d}))
+                .collect();
+            let sj = serde_json::json!({
+                "total": s.total, "direct": s.direct, "propagated": s.propagated, "fallback": s.fallback,
+                "far_thresh_px": s.far_thresh, "far": s.far,
+                "far_fraction": if s.total > 0 { s.far as f64 / s.total as f64 } else { 0.0 },
+                "max_dist_px": s.max_dist, "worst": worst_json,
+            });
+            let _ = std::fs::write(out.with_file_name(format!("{}_smear.json", stem)),
+                                   serde_json::to_string_pretty(&sj).unwrap_or_default());
+            let worst_txt: Vec<String> = s.worst.iter()
+                .map(|(g, f, d)| format!("g{} {:.1}% / {}px", g, 100.0 * f, d)).collect();
+            let warn = if s.far as f64 > 0.005 * s.total.max(1) as f64 { " WARNING" } else { "" };
+            println!("smear:{} {} of {} face texels ({:.2}%) sit >{} px from any observation on their face; max {} px; worst {}",
+                     warn, s.far, s.total,
+                     100.0 * s.far as f32 / s.total.max(1) as f32,
+                     s.far_thresh, s.max_dist,
+                     if worst_txt.is_empty() { "none".to_string() } else { worst_txt.join(", ") });
+        }
     }
     // despill, matching the Blender oracle: knock green back to the max of r/b.
     // OFF by default: it rewrites legitimate greens (a pure (0,255,0) plane exports as
@@ -629,7 +663,9 @@ fn main() -> Result<()> {
             let depths: Vec<views::Depth> = cs.iter().zip(rects.iter())
                 .map(|(c, r)| views::render_rect(&meshes, c, r.w, r.h)).collect();
             let kv: Vec<f32> = key.split(',').map(|s| s.trim().parse().unwrap_or(0.0)).collect();
-            let mask = bake::auto_mask(img.as_raw(), sw, sh, &rects, 0.12, 2);
+            let mask_tol: f32 = std::env::var("DUSTBAKE_MASK_TOL").ok()
+                .and_then(|v| v.parse().ok()).unwrap_or(0.07);
+            let mask = bake::auto_mask(img.as_raw(), sw, sh, &rects, mask_tol, 2);
             println!("auto-key: {:.1}% of the sheet is background (flood-filled, eroded 2px)",
                      100.0 * mask.iter().filter(|v| **v == 0).count() as f32 / mask.len() as f32);
             // registration: depth frame bbox -> generated frame bbox, per view
@@ -712,7 +748,9 @@ fn main() -> Result<()> {
                 let rects: Vec<bake::Rect> = (0..cams.len())
                     .map(|i| bake::Rect { x: (i % cols) * cw, y: (i / cols) * ch, w: cw, h: ch })
                     .collect();
-                let mask = bake::auto_mask(img.as_raw(), sw, sh, &rects, 0.12, 2);
+                let mask_tol: f32 = std::env::var("DUSTBAKE_MASK_TOL").ok()
+                    .and_then(|v| v.parse().ok()).unwrap_or(0.07);
+                let mask = bake::auto_mask(img.as_raw(), sw, sh, &rects, mask_tol, 2);
                 let depths: Vec<views::Depth> = cams.iter().zip(rects.iter())
                     .map(|(c, r)| views::render_rect(&meshes, c, r.w, r.h)).collect();
                 let mut reg = Vec::new();
@@ -1291,6 +1329,8 @@ fn main() -> Result<()> {
             })();
             let finish_block = std::fs::read_to_string(out.join("finish.json")).ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+            let smear_block = std::fs::read_to_string(out.join("atlas_smear.json")).ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
             let evidence_block = std::fs::read_to_string(out.join("depth_views/fit.json")).ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
             let moss_meta = std::fs::read_to_string(out.join("moss.prompt.json")).ok()
@@ -1334,6 +1374,7 @@ fn main() -> Result<()> {
             if let Some(f) = fit_block { report["fit"] = f; }
             if let Some(f) = evidence_block { report["evidence"] = f; }
             if let Some(f) = finish_block { report["finish"] = f; }
+            if let Some(sc) = smear_block { report["smear"] = sc; }
             if let Some(m) = moss_meta {
                 report["moss_prompt"] = m.get("prompt").cloned().unwrap_or(serde_json::Value::Null);
                 report["moss_neg"] = m.get("neg").cloned().unwrap_or(serde_json::Value::Null);

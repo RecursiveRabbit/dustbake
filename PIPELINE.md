@@ -18,7 +18,7 @@ argument is copied. `OUT` is positional — there is no `--out` flag. Everything
 The bake **master is always 2048×2048**: `texels`, projection, the coherent vote,
 fill and fallback all run at 2048, sampling the MOSS sheet at its own resolution
 without shrinking it first. `atlas.png` and the diagnostic maps (`_observability`,
-`_counts`, `_coverage`, `_fallback`) are written at 2048.
+`_counts`, `_coverage`, `_fallback`, `_smear`) are written at 2048.
 
 `--atlas N` on `run` is the **export/embed resolution**, never a bake size. When
 `N < 2048`, `bake --export-atlas N` writes `atlas_<N>.png` (e.g. `atlas_512.png`,
@@ -30,6 +30,24 @@ even if you did not ask for it). `run.json` records `bake_atlas: 2048`,
 `output_atlas`. Pixel-distance defaults in bake (blend edge width, fallback radius)
 are expressed in 512-texel UV units and scale with the atlas, so a 2048 master
 downsampled to 512 keeps the same edge blend as a direct 512 bake.
+
+### Smear detection (th-yih, job 3cd45ca5d6b9)
+
+Fill propagates one texel per wavefront step inside a coplanar face group, so a
+texel's fill distance from the nearest observed texel on its own face is how far
+the texture was smeared (0 = observed, `u16::MAX` = fallback). The bake runs a BFS
+over `inside`/`group_of` from the direct texels and reports every face texel filled
+more than `SMEAR_PX_512 = 4` 512-UV pixels away (16 texels at the 2048 master):
+
+- log: `smear: [WARNING] N of M face texels (x.xx%) sit >16 px from any observation
+  on their face; max D px; worst g<id> f.f% / Dpx, ...` (WARNING when >0.5%).
+- `atlas_smear.png`: grayscale fill-distance map (black = observed, ramp 1..64 px,
+  white = fallback) beside `atlas_smear.json` (`far`, `far_fraction`, `max_dist_px`,
+  `worst`) — `run.json.smear` carries the same JSON. Both are listed in
+  `web/dustbake_dashboard.py` `OUTPUT_NAMES`.
+- On the rejected 13-view lamp job this flagged 27,590 texels (1.21%), max 80 px
+  (g42 56.6% fill / 80 px, g30 72.2% / 58 px, g97 83.4% / 37 px): the faces above
+  the shade had only partial owners and the rest was propagated across the face.
 
 ## Invariants
 
@@ -81,8 +99,8 @@ These were each discovered by breaking them. A change that violates one is a bug
 | mode | rule | character |
 |---|---|---|
 | `wmedian` (**default**) | median weighted by projected polygon area (\|cos θ\|) | same robustness as median, but the view that resolved the polygon most densely decides; +10-15 % local detail measured on three assets, and confirmed by eye: "edge detailing is much nicer, the surface has depth that's lacking, small detail is surviving" (dish and jukebox) |
-| `blend` (**used by `run`**) | cosine-weighted average near a face boundary, fading over `DUSTBAKE_BLEND_R` (default 6) texels to the one-camera `coherent` colour in the interior of each coplanar face group | keeps coherent's crisp face interior and weighted's soft edge blend: snail gallery rails 0.42% yellow vs 1.52% coherent / 0.31% weighted, spiral continuous (2026-12-22) |
-| `coherent` | one camera per coplanar face group, picked by visible weight × coverage², then that camera supplies the whole group; texels it cannot see propagate from its own observed texels within the group (no second-camera patch, no per-pixel fallback grain) | stops per-texel view switching mid-face: a view that sees only the unoccluded part of a face (e.g. the AZ53 EL-38 below-view cut by the flange) can no longer paint a rectangular block. Tested on knob.sculta (th-vtt): block strip [161,127,51]→[125,90,23] matching the neighbouring half [120,82,15]; chair/ship atlas means within 1 level of wmedian |
+| `blend` (**used by `run`**) | resolution- and cosine-weighted average near a face boundary, fading over `DUSTBAKE_BLEND_R` (default 6) texels to the one-camera `coherent` colour in the interior of each coplanar face group; owner-missed texels take the same weighted vote of cameras that see them | keeps coherent's crisp face interior and weighted's soft edge blend: snail gallery rails 0.42% yellow vs 1.52% coherent / 0.31% weighted, spiral continuous (2026-12-22). Votes are weighted by projected density `(cell_w/scale)²·cos` (same term as the coherent owner score) so an 80×96 backup panel (~1% of a hero's weight) cannot tint the plate as it did on job 3cd45ca5d6b9 |
+| `coherent` | one camera per coplanar face group, picked by visible weight × coverage; **face occlusion check** (th-4vj/th-yih): when a camera in the plan sees every interior texel of the group (within 1% miss tolerance for bolts/attached parts) and its MOSS panel actually supplied ≥half the face, partially-occluded cameras are discarded on that face and only the whole-face camera(s) may own or vote; when no usable whole-face camera exists in the plan, the best partial owner is kept (not wiped to fallback: attached parts leave the shade ceiling / wall plate with no whole-face view). Texels the owner cannot see propagate within the group or take the density-weighted votes above | stops per-texel view switching mid-face and stops a partial view's shadow being propagated over the hidden part of a face. Tested on knob.sculta (th-vtt): block strip [161,127,51]→[125,90,23] matching the neighbouring half [120,82,15]; chair/ship atlas means within 1 level of wmedian; monolith shadows 18b3d98c8ae8 (th-4vj) |
 | `median` | per-channel median across views | suppresses inconsistent highlights, produces the "weathering"; softens fine detail |
 | `best` | first accepted sample | sharper, one camera's opinion everywhere |
 | `min` | darkest sample per channel | mutted, suppresses specular hard |
@@ -143,6 +161,9 @@ aesthetic judgement, and both fail loudly.
     DUSTBAKE_FILL=n                fill passes (default 6; large values flood the atlas)
     DUSTBAKE_TEXTURE_CAP=n         cap the GLB's embedded texture (default: master 2048)
     DUSTBAKE_BLEND_R=n             edge blend width in 512-texel UV units (scales with atlas)
+    DUSTBAKE_MASK_TOL=x            auto_mask background flood tolerance (default 0.07; was 0.12;
+                                   MOSS draws dark steel near the ~15-level background and 0.12
+                                   ate the lamp's shade top-down panel — 116/23051 texels accepted)
     DUSTBAKE_FALLBACK_RADIUS=n     fallback neighbour radius in 512-texel UV units
     DUSTBAKE_PAD=k                 ortho padding (default 1.08 of the object's largest extent)
     DUSTBAKE_ELEV=lo,hi            elevation range (must match the generator)
@@ -460,6 +481,19 @@ ladder (th-kss): panel size follows marginal coverage instead of a grid.
   two plus the minimum-view plan are full-verified, and the final local-search plan is
   re-verified before selection. Without the cost, sub-1% gains escalate simple objects to
   13-16 cameras.
+- **Face occlusion in the planner (th-4vj / th-yih).** For every candidate direction the
+  planner records which interior samples of each coplanar face group it sees whole (same
+  1% miss tolerance as the bake). When a group has any whole-face candidate, partial
+  directions earn zero `q`, `H` and `A` for it, so whole-face views win credit and the
+  targeted offset pass (Phase 2) also searches groups with no whole-face candidate.
+  Verification (`stats_from_masks`, group floors, protected-face check) only counts
+  whole-face cameras where one exists; seam-risk "protected" pins are only demanded for
+  groups that have a whole-face candidate (a wall plate behind its own shade cannot get a
+  zero-fallback single owner). On job 3cd45ca5d6b9 this turns the infeasible 13-view plan
+  into a feasible plan with oblique plate-front (`az125 el+31`) and under-shade
+  (`az270 el-72`, `az90 el-63`, `az0 el-85`) views. A 1% miss tolerance absorbs bolts and
+  attached rims; groups whose best single-camera coverage is far below whole-face keep
+  partial scoring and the smear report flags any long fill that results.
 - **Verification.** Rerasterise every panel at its actual `w x h` (not a nominal tile
   size), simulate coherent winners and interior owner fallback, and require: seen/good
   within 1% of the golden-4 512 baseline (`BASELINE_SLACK = 0.01`); all group coverage

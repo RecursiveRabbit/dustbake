@@ -588,7 +588,12 @@ struct Cache {
     /// per direction: sparse (sample index, visible cos*255) pairs
     base: Vec<Vec<(u32, u8)>>,
     /// H[dir][group] = area-weighted fraction of the group seen at cos >= 0.5
+    /// (zero for a direction that only partly sees a group that can be seen whole)
     h: Vec<Vec<f32>>,
+    /// full[dir][group] = this direction sees every interior sample of the face
+    full: Vec<Vec<bool>>,
+    /// full_any[group] = some candidate direction sees the whole face
+    full_any: Vec<bool>,
     /// A[dir][level][group]
     a: Vec<Vec<Vec<f32>>>,
     /// pixels per m^2 at face-on for [dir][level]
@@ -614,18 +619,13 @@ fn build_cache(meshes: &[Mesh], bbox: &Bbox, margin: f32, samples: &[Sample], ng
     }
     let nlev = levels.len();
     let mut base: Vec<Vec<(u32, u8)>> = Vec::with_capacity(dirs.len());
-    let mut h: Vec<Vec<f32>> = Vec::with_capacity(dirs.len());
-    let mut a: Vec<Vec<Vec<f32>>> = Vec::with_capacity(dirs.len());
-    let mut kfull: Vec<Vec<f32>> = Vec::with_capacity(dirs.len());
-    let mut rects: Vec<Vec<(usize, usize)>> = Vec::with_capacity(dirs.len());
+    // Pass 1: geometric visibility of each sample from each candidate direction.
     for d in &dirs {
         let pw = d.probe_w;
         let ph = d.probe_h;
         let depth = views::render_rect(meshes, &d.probe_cam, pw, ph);
         let tol = d.probe_cam.scale / pw as f32 * 1.5;
         let mut b: Vec<(u32, u8)> = Vec::new();
-        let mut sumgood = vec![0.0f64; ngroups];
-        let mut cosv = vec![0f32; n];
         for (si, s) in samples.iter().enumerate() {
             let cos = -(s.n[0] * d.probe_cam.fwd[0] + s.n[1] * d.probe_cam.fwd[1] + s.n[2] * d.probe_cam.fwd[2]);
             if cos <= 0.0 { continue; }
@@ -640,8 +640,63 @@ fn build_cache(meshes: &[Mesh], bbox: &Bbox, margin: f32, samples: &[Sample], ng
             let c8 = (cos.min(1.0) * 255.0).round().clamp(0.0, 255.0) as u8;
             if c8 == 0 { continue; }
             b.push((si as u32, c8));
-            cosv[si] = c8 as f32 / 255.0;
-            if c8 as f32 / 255.0 >= GOOD_COS { sumgood[s.group] += s.weight as f64; }
+        }
+        base.push(b);
+    }
+    // Face occlusion check (Evans review 2026-12-22 Shadows, th-4vj; re-measured
+    // on the wall lamp 3cd45ca5 th-yih Bad shot choice): a direction that sees
+    // only part of a coplanar face group contributes nothing on that face (the
+    // bake discards all of its input there), so it earns no coverage/certainty
+    // for the group and the planner looks for a position that sees it whole.
+    // Groups no candidate sees whole keep the old partial-visibility scoring.
+    let mut g_int_total = vec![0usize; ngroups];
+    let mut g_all_total = vec![0usize; ngroups];
+    for smp in samples {
+        g_all_total[smp.group] += 1;
+        if smp.interior { g_int_total[smp.group] += 1; }
+    }
+    let mut full = vec![vec![false; ngroups]; dirs.len()];
+    let mut full_any = vec![false; ngroups];
+    for di in 0..dirs.len() {
+        let mut vis_int = vec![0usize; ngroups];
+        let mut vis_all = vec![0usize; ngroups];
+        for &(si, c8) in &base[di] {
+            if c8 == 0 { continue; }
+            let g = samples[si as usize].group;
+            vis_all[g] += 1;
+            if samples[si as usize].interior { vis_int[g] += 1; }
+        }
+        for g in 0..ngroups {
+            let ok = if g_int_total[g] > 0 {
+                vis_int[g] + g_int_total[g] / 100 >= g_int_total[g]
+            } else {
+                vis_all[g] + g_all_total[g] / 100 >= g_all_total[g]
+            };
+            full[di][g] = ok;
+            if ok { full_any[g] = true; }
+        }
+    }
+    // Drop partial-view samples on groups that have a whole-face candidate so every
+    // downstream consumer (objective, marginal, allocation, reference) agrees.
+    for di in 0..dirs.len() {
+        base[di].retain(|&(si, _)| {
+            let g = samples[si as usize].group;
+            !full_any[g] || full[di][g]
+        });
+    }
+    // Pass 2: H/A per direction/level over the eligible samples.
+    let mut h: Vec<Vec<f32>> = Vec::with_capacity(dirs.len());
+    let mut a: Vec<Vec<Vec<f32>>> = Vec::with_capacity(dirs.len());
+    let mut kfull: Vec<Vec<f32>> = Vec::with_capacity(dirs.len());
+    let mut rects: Vec<Vec<(usize, usize)>> = Vec::with_capacity(dirs.len());
+    for (di, d) in dirs.iter().enumerate() {
+        let b = &base[di];
+        let mut sumgood = vec![0.0f64; ngroups];
+        let mut cosv = vec![0f32; n];
+        for &(si, c8) in b {
+            let idx = si as usize;
+            cosv[idx] = c8 as f32 / 255.0;
+            if c8 as f32 / 255.0 >= GOOD_COS { sumgood[samples[idx].group] += samples[idx].weight as f64; }
         }
         let hv: Vec<f32> = (0..ngroups).map(|g| {
             if group_w[g] > 0.0 { (sumgood[g] / group_w[g] as f64) as f32 } else { 0.0 }
@@ -655,7 +710,7 @@ fn build_cache(meshes: &[Mesh], bbox: &Bbox, margin: f32, samples: &[Sample], ng
             let frame_area = (cam.scale * (cam.scale / cam.aspect)).max(1e-9);
             let kk = (w * hh) as f32 / frame_area;
             let mut sumq = vec![0.0f64; ngroups];
-            for &(si, _) in &b {
+            for &(si, _) in b {
                 let idx = si as usize;
                 let c = cosv[idx];
                 let dens = (samples[idx].weight * res_scale * c * kk).min(1.0);
@@ -672,7 +727,6 @@ fn build_cache(meshes: &[Mesh], bbox: &Bbox, margin: f32, samples: &[Sample], ng
             kd.push(kk);
             rd.push((w, hh));
         }
-        base.push(b);
         h.push(hv);
         a.push(ad);
         kfull.push(kd);
@@ -697,8 +751,8 @@ fn build_cache(meshes: &[Mesh], bbox: &Bbox, margin: f32, samples: &[Sample], ng
             (0.90 * ach).min(0.95)
         } else { 0.0 };
     }
-    Cache { dirs, samples: samples.to_vec(), ngroups, group_w, base, h, a, k: kfull,
-            rects, levels: levels.to_vec(), h_ach, target_h, res_scale, sample_scale: 1.0 }
+    Cache { dirs, samples: samples.to_vec(), ngroups, group_w, base, h, full, full_any,
+            a, k: kfull, rects, levels: levels.to_vec(), h_ach, target_h, res_scale, sample_scale: 1.0 }
 }
 
 fn objective_arrays(cache: &Cache, plan: &[(usize, usize)]) -> (Vec<f32>, Vec<f32>, Vec<f32>, f64) {
@@ -1097,6 +1151,35 @@ fn dens_for(samples: &[Sample], cam: &Camera, w: usize, h: usize, res_scale: f32
     }).collect()
 }
 
+/// Which cameras see every interior sample of each coplanar face group?
+/// (Same face occlusion rule the bake uses: a camera that sees only part of a
+/// plane is discarded on that face.) If a group has no interior samples the
+/// whole group is tested.
+fn full_visibility(samples: &[Sample], masks: &[Vec<u8>], ngroups: usize) -> Vec<Vec<bool>> {
+    let n = samples.len();
+    let mut total = vec![0usize; ngroups];
+    let mut itotal = vec![0usize; ngroups];
+    for s in samples {
+        total[s.group] += 1;
+        if s.interior { itotal[s.group] += 1; }
+    }
+    let mut vis_i = vec![vec![0usize; ngroups]; masks.len()];
+    let mut vis_a = vec![vec![0usize; ngroups]; masks.len()];
+    for (ci, m) in masks.iter().enumerate() {
+        for i in 0..n {
+            if m[i] > 0 {
+                let g = samples[i].group;
+                vis_a[ci][g] += 1;
+                if samples[i].interior { vis_i[ci][g] += 1; }
+            }
+        }
+    }
+    (0..masks.len()).map(|ci| (0..ngroups).map(|g| {
+        if itotal[g] > 0 { vis_i[ci][g] + itotal[g] / 100 >= itotal[g] }
+        else { vis_a[ci][g] + total[g] / 100 >= total[g] }
+    }).collect()).collect()
+}
+
 fn stats_from_masks(mas: &[Vec<u8>], dens: &[Vec<f32>], samples: &[Sample], ngroups: usize) -> PlanStats {
     let n = samples.len();
     let th = (GOOD_COS * 255.0).round() as u8;
@@ -1122,14 +1205,20 @@ fn stats_from_masks(mas: &[Vec<u8>], dens: &[Vec<f32>], samples: &[Sample], ngro
             if m[i] >= th { good_c[ci][g] += 1; }
         }
     }
+    // Face occlusion rule: only cameras that see the whole face are eligible
+    // for it; groups no camera sees whole keep the old partial selection.
+    let fullc = full_visibility(samples, mas, ngroups);
+    let any_full: Vec<bool> = (0..ngroups).map(|g| (0..mas.len()).any(|ci| fullc[ci][g])).collect();
     for g in 0..ngroups {
-        single[g] = good_c.iter().map(|c| c[g]).max().unwrap_or(0);
+        single[g] = (0..mas.len()).filter(|&ci| !any_full[g] || fullc[ci][g])
+            .map(|ci| good_c[ci][g]).max().unwrap_or(0);
     }
     let mut winner = vec![0usize; ngroups];
     for g in 0..ngroups {
         if size[g] == 0 { continue; }
         let mut best = -1.0f64;
         for (ci, m) in mas.iter().enumerate() {
+            if any_full[g] && !fullc[ci][g] { continue; }
             let mut score = 0.0f64; let mut cnt = 0usize;
             for i in 0..n {
                 if samples[i].group != g { continue; }
@@ -1180,20 +1269,31 @@ fn group_h_for_cam(meshes: &[Mesh], cam: &Camera, samples: &[Sample], indices: &
     let depth = views::render(meshes, cam, PROBE);
     let tol = cam.scale / PROBE as f32 * 1.5;
     let mut sum = 0.0f32;
+    let mut int_total = 0usize;
+    let mut int_vis = 0usize;
+    let mut all_total = 0usize;
+    let mut all_vis = 0usize;
     for &si in indices {
         let s = &samples[si];
         let cos = -(s.n[0] * cam.fwd[0] + s.n[1] * cam.fwd[1] + s.n[2] * cam.fwd[2]);
-        if cos < GOOD_COS { continue; }
-        let (x, y, z) = cam.project(s.p);
-        let (u, v) = cam.uv(x, y);
-        if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) { continue; }
-        let px = ((u * PROBE as f32) as usize).min(PROBE - 1);
-        let py = (((1.0 - v) * PROBE as f32) as usize).min(PROBE - 1);
-        let idx = py * PROBE + px;
-        if depth.mask[idx] == 0 { continue; }
-        if z > depth.z[idx] + tol { continue; }
-        sum += s.weight;
+        let mut vis = false;
+        if cos > 1e-3 {
+            let (x, y, z) = cam.project(s.p);
+            let (u, v) = cam.uv(x, y);
+            if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
+                let px = ((u * PROBE as f32) as usize).min(PROBE - 1);
+                let py = (((1.0 - v) * PROBE as f32) as usize).min(PROBE - 1);
+                let idx = py * PROBE + px;
+                if depth.mask[idx] == 1 && z <= depth.z[idx] + tol { vis = true; }
+            }
+        }
+        all_total += 1;
+        if vis { all_vis += 1; }
+        if s.interior { int_total += 1; if vis { int_vis += 1; } }
+        if vis && cos >= GOOD_COS { sum += s.weight; }
     }
+    if int_total > 0 && int_vis + int_total / 100 < int_total { return 0.0; }
+    if int_total == 0 && all_vis + all_total / 100 < all_total { return 0.0; }
     sum / group_w
 }
 
@@ -1252,12 +1352,17 @@ fn group_targets_check(cache: &Cache, all_samples: &[Sample], ngroups: usize,
     let th = (GOOD_COS * 255.0).round() as u8;
     let full_n = all_samples.len();
     let mut single = vec![0usize; ngroups];
-    for m in masks {
-        let mut gc = vec![0usize; ngroups];
+    let fullc = full_visibility(all_samples, masks, ngroups);
+    let any_full: Vec<bool> = (0..ngroups).map(|g| (0..masks.len()).any(|ci| fullc[ci][g])).collect();
+    let mut good_c: Vec<Vec<usize>> = vec![vec![0usize; ngroups]; masks.len()];
+    for (ci, m) in masks.iter().enumerate() {
         for i in 0..full_n {
-            if m[i] >= th { gc[all_samples[i].group] += 1; }
+            if m[i] >= th { good_c[ci][all_samples[i].group] += 1; }
         }
-        for g in 0..ngroups { if gc[g] > single[g] { single[g] = gc[g]; } }
+    }
+    for g in 0..ngroups {
+        single[g] = (0..masks.len()).filter(|&ci| !any_full[g] || fullc[ci][g])
+            .map(|ci| good_c[ci][g]).max().unwrap_or(0);
     }
     let mut total = 0usize; let mut ok = 0usize; let mut reasons = Vec::new();
     for g in 0..ngroups {
@@ -1280,10 +1385,13 @@ fn protected_face_check(all_samples: &[Sample], full_size: &[usize], ngroups: us
     let full_n = all_samples.len();
     let mut prot_ok = 0usize;
     let mut reasons: Vec<String> = Vec::new();
+    let fullc = full_visibility(all_samples, masks, ngroups);
     for &g in protected {
         let mut single = 0usize;
         let mut best = -1.0f64; let mut win = 0usize;
+        let any_full = masks.iter().enumerate().any(|(ci, _)| fullc[ci][g]);
         for (ci, m) in masks.iter().enumerate() {
+            if any_full && !fullc[ci][g] { continue; }
             let mut gc = 0usize; let mut score = 0.0f64; let mut cnt = 0usize;
             for i in 0..full_n {
                 if all_samples[i].group != g { continue; }
@@ -1511,7 +1619,8 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
     let mut gw = vec![0.0f32; ngroups];
     for smp in &opt_samples { gw[smp.group] += smp.weight; }
     let mut poor: Vec<usize> = (0..ngroups)
-        .filter(|&g| cache0.h_ach[g] >= 0.05 && cache0.h_ach[g] < 0.70)
+        .filter(|&g| gw[g] > 0.0 && (!cache0.full_any[g]
+            || (cache0.h_ach[g] >= 0.05 && cache0.h_ach[g] < 0.70)))
         .collect();
     poor.sort_by(|&a, &b| gw[b].total_cmp(&gw[a]).then(a.cmp(&b)));
     poor.truncate(16);
@@ -1530,7 +1639,7 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
             }
         }
         if let Some((h, az, el)) = best {
-            if h > cache0.h_ach[g] + 0.02 {
+            if h > cache0.h_ach[g] + 0.02 || (!cache0.full_any[g] && h > 0.0) {
                 add_dir(&mut dirs, az, el, false);
             }
         }
@@ -1551,7 +1660,11 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
         .map(|(c, t)| dens_for(&all_samples, c, *t, *t, res_scale)).collect();
     let mut baseline = stats_from_masks(&base_masks, &base_dens, &all_samples, ngroups);
     let base_full: Vec<(Vec<u8>, bool)> = base_masks.iter().map(|m| (m.clone(), false)).collect();
-    let (protected, _bm) = protected_groups(&all_samples, ngroups, &base_full);
+    let (protected_raw, _bm) = protected_groups(&all_samples, ngroups, &base_full);
+    // Protected seam-risk floors only apply where a whole-face camera is possible;
+    // a face that no direction sees whole (plate behind its own shade) cannot get a
+    // single zero-fallback owner and must not make every plan infeasible.
+    let protected: Vec<usize> = protected_raw.into_iter().filter(|&g| cache.full_any[g]).collect();
     // Coherent owners for protected seam-risk faces: pin each protected
     // group's face-on candidate direction into the plan as a hero view so the
     // group has a full-resolution single owner with zero interior fallback
@@ -1576,12 +1689,17 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
     for s in &all_samples { full_size[s.group] += 1; }
     let check_targets = |masks: &[Vec<u8>]| -> (usize, usize, Vec<String>) {
         let mut single = vec![0usize; ngroups];
-        for m in masks {
-            let mut gc = vec![0usize; ngroups];
+        let fullc = full_visibility(&all_samples, masks, ngroups);
+        let any_full: Vec<bool> = (0..ngroups).map(|g| (0..masks.len()).any(|ci| fullc[ci][g])).collect();
+        let mut good_c: Vec<Vec<usize>> = vec![vec![0usize; ngroups]; masks.len()];
+        for (ci, m) in masks.iter().enumerate() {
             for i in 0..full_n {
-                if m[i] >= th { gc[all_samples[i].group] += 1; }
+                if m[i] >= th { good_c[ci][all_samples[i].group] += 1; }
             }
-            for g in 0..ngroups { if gc[g] > single[g] { single[g] = gc[g]; } }
+        }
+        for g in 0..ngroups {
+            single[g] = (0..masks.len()).filter(|&ci| !any_full[g] || fullc[ci][g])
+                .map(|ci| good_c[ci][g]).max().unwrap_or(0);
         }
         let mut total = 0usize; let mut ok = 0usize; let mut reasons = Vec::new();
         for g in 0..ngroups {
@@ -1779,6 +1897,22 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_visibility_requires_every_interior_sample_seen() {
+        let mk = |x: usize, interior: bool| Sample {
+            x, y: 0, p: [0.0; 3], n: [0.0, 0.0, 1.0], group: 0, weight: 1.0, interior,
+        };
+        let samples = vec![mk(0, false), mk(1, true), mk(2, true)];
+        let full_mask = vec![1u8, 1, 1];
+        let part_mask = vec![1u8, 1, 0]; // misses one interior sample
+        let edge_mask = vec![0u8, 1, 1]; // misses only an edge sample
+        let masks = vec![full_mask, part_mask, edge_mask];
+        let fl = full_visibility(&samples, &masks, 1);
+        assert!(fl[0][0], "camera seeing all interior samples is whole-face");
+        assert!(!fl[1][0], "camera missing any interior sample is occluded on the face");
+        assert!(fl[2][0], "boundary-only misses do not count as face occlusion");
+    }
 
     fn box_mesh_dims(sx: f32, sy: f32, sz: f32) -> Mesh {
         let h = [sx * 0.5, sy * 0.5, sz * 0.5];

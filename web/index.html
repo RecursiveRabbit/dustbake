@@ -218,6 +218,7 @@ $('runs-fragment').addEventListener('submit', async (event) => {
     const by = form.querySelector('input[name="by"]');
     const submit = form.querySelector('button[type="submit"]');
     const msg = form.querySelector('.status-msg');
+    if (!sel.value) { msg.textContent = 'choose accept or reject'; return; }
     const reasonValue = reasonSel.value === '__other__' ? reasonOther.value.trim() : reasonSel.value;
     if (!reasonValue) { msg.textContent = 'choose a reason or pick Other… and type one'; return; }
     reviewBy = by.value.trim();

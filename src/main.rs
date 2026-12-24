@@ -1154,7 +1154,9 @@ fn main() -> Result<()> {
             if !forced.is_empty() {
                 println!("run: forced views {:?}", forced);
             }
-            let opt = viewcov::optimize(&meshes, &bbox, atlas, pad, &forced);
+            // Plan for the 2048 master bake, not the export size: the master is what
+            // the bake actually fills and what the GLB embeds by default (th-bn4).
+            let opt = viewcov::optimize(&meshes, &bbox, MASTER_ATLAS, pad, &forced);
             let plan = &opt.plan;
             let chosen: Vec<views::Camera> = plan.views.iter().map(|v| v.cam).collect();
             let rects: Vec<bake::Rect> = plan.views.iter().map(|v| v.rect).collect();

@@ -65,6 +65,11 @@ pub const QUANT: usize = 16;
 pub const MAX_ASPECT: f32 = 4.0;
 pub const MIN_VIEWS: usize = 2;
 pub const MAX_VIEWS: usize = 16;
+/// A group needs at least this share of the sample table to carry a coverage
+/// floor: below it, the face is a sliver (e.g. the 32 knurl ridges on a knob)
+/// and thousands of such floors cannot be met by a bounded view count. Small
+/// groups still contribute to the objective, just not as hard constraints.
+pub const GROUP_MIN_FRAC: usize = 200; // 1 / GROUP_MIN_FRAC of samples
 /// Depth/MOSS sheets are padded up to this multiple.
 pub const SHEET_ALIGN: usize = 64;
 /// Golden ratio: adjacent ladder sides shrink by ~phi.
@@ -680,11 +685,17 @@ fn build_cache(meshes: &[Mesh], bbox: &Bbox, margin: f32, samples: &[Sample], ng
     // Per-group coverage floor: every group that is meaningfully visible from
     // anywhere must reach 90% of its achievable good-angle coverage (capped at
     // the 95% coherent target). Groups below 10% achievable are effectively
-    // enclosed and are not given a floor.
+    // enclosed, and groups below 0.5% of the sample table are slivers (knurl
+    // ridges, bevel rims): neither is given a floor.
+    let mut group_n = vec![0usize; ngroups];
+    for s in samples { group_n[s.group] += 1; }
+    let min_group_n = (samples.len() / GROUP_MIN_FRAC).max(1);
     let mut target_h = vec![0.0f32; ngroups];
     for g in 0..ngroups {
         let ach = h_ach[g];
-        target_h[g] = if ach >= 0.10 { (0.90 * ach).min(0.95) } else { 0.0 };
+        target_h[g] = if ach >= 0.10 && group_n[g] >= min_group_n {
+            (0.90 * ach).min(0.95)
+        } else { 0.0 };
     }
     Cache { dirs, samples: samples.to_vec(), ngroups, group_w, base, h, a, k: kfull,
             rects, levels: levels.to_vec(), h_ach, target_h, res_scale, sample_scale: 1.0 }
@@ -933,12 +944,8 @@ fn pack_levels(cache: &Cache, dirs: &[usize], levs: &mut [usize], pinned_n: usiz
     loop {
         let sizes: Vec<(usize, usize)> = (0..dirs.len())
             .map(|vi| cache.rects[dirs[vi]][levs[vi]]).collect();
-        if let Some(rects) = pack_rects(&sizes, BUDGET_W, BUDGET_H) {
-            let ext_w = rects.iter().map(|r| r.x + r.w).max().unwrap_or(1);
-            let ext_h = rects.iter().map(|r| r.y + r.h).max().unwrap_or(1);
-            let sw = align_up(ext_w, SHEET_ALIGN).min(BUDGET_W);
-            let sh = align_up(ext_h, SHEET_ALIGN).min(BUDGET_H);
-            return Some((rects, sw, sh));
+        if pack_rects(&sizes, BUDGET_W, BUDGET_H).is_some() {
+            break;
         }
         // Fragmentation: shrink the panel whose one-rung downgrade costs the
         // least objective (non-pinned first), until the rects pack.
@@ -966,6 +973,59 @@ fn pack_levels(cache: &Cache, dirs: &[usize], levs: &mut [usize], pinned_n: usiz
             None => return None,
         }
     }
+    // The repair above can leave a large pool of freed pixels (and views at the
+    // 80 px floor) even while the sheet still has room.  Spend that room on the
+    // best objective-per-pixel rung upgrades that keep the rect set packable;
+    // stop when nothing improves.  (th-udp: 13 knurl views stuck at 80x80 with
+    // 38% of the sheet empty.)
+    loop {
+        let cur_plan: Vec<(usize, usize)> = (0..dirs.len()).map(|i| (dirs[i], levs[i])).collect();
+        let fcur = objective_arrays(cache, &cur_plan).3;
+        let mut best: Option<(f64, usize, usize, i64)> = None;
+        for vi in 0..dirs.len() {
+            if vi < pinned_n { continue; }
+            let cur = levs[vi];
+            if cur == 0 { continue; }
+            let cur_area = {
+                let (w, h) = cache.rects[dirs[vi]][cur];
+                w * h
+            };
+            for cand in 0..cur {
+                let mut nlevs = levs.to_vec();
+                nlevs[vi] = cand;
+                let sizes: Vec<(usize, usize)> = (0..dirs.len())
+                    .map(|j| cache.rects[dirs[j]][nlevs[j]]).collect();
+                if pack_rects(&sizes, BUDGET_W, BUDGET_H).is_none() { continue; }
+                let nd = (cache.rects[dirs[vi]][cand].0 * cache.rects[dirs[vi]][cand].1) as i64;
+                let dpx = nd - cur_area as i64;
+                if dpx <= 0 { continue; }
+                let np: Vec<(usize, usize)> = (0..dirs.len()).map(|j| (dirs[j], nlevs[j])).collect();
+                let df = objective_arrays(cache, &np).3 - fcur;
+                if df <= 1e-12 { continue; }
+                let score = df / dpx as f64;
+                let better = match best {
+                    None => true,
+                    Some((bs, bvi, _, _)) => {
+                        let tol = 1e-15 * (1.0 + bs.abs().max(score.abs()));
+                        score > bs + tol || ((score - bs).abs() <= tol && vi < bvi)
+                    }
+                };
+                if better { best = Some((score, vi, cand, dpx)); }
+            }
+        }
+        match best {
+            Some((_, vi, cand, _)) => levs[vi] = cand,
+            None => break,
+        }
+    }
+    let sizes: Vec<(usize, usize)> = (0..dirs.len())
+        .map(|vi| cache.rects[dirs[vi]][levs[vi]]).collect();
+    let rects = pack_rects(&sizes, BUDGET_W, BUDGET_H)?;
+    let ext_w = rects.iter().map(|r| r.x + r.w).max().unwrap_or(1);
+    let ext_h = rects.iter().map(|r| r.y + r.h).max().unwrap_or(1);
+    let sw = align_up(ext_w, SHEET_ALIGN).min(BUDGET_W);
+    let sh = align_up(ext_h, SHEET_ALIGN).min(BUDGET_H);
+    Some((rects, sw, sh))
 }
 
 // ---------------------------------------------------------------- verification
@@ -1928,6 +1988,14 @@ mod tests {
                 "sheet {}x{} exceeds budget", plan.sheet_w, plan.sheet_h);
         assert_eq!(plan.sheet_w % SHEET_ALIGN, 0);
         assert_eq!(plan.sheet_h % SHEET_ALIGN, 0);
+        // Freed packing pixels must be re-spent on useful rungs (th-udp):
+        // no 80 px-only tails left behind while the sheet still has free room.
+        let free = plan.sheet_w * plan.sheet_h - plan.sheet_px;
+        let tiny = plan.views.iter()
+            .filter(|v| v.rect.w <= MIN_SIDE || v.rect.h <= MIN_SIDE).count();
+        assert!(tiny == 0 || free * 20 < plan.sheet_w * plan.sheet_h,
+                "{tiny} tiny tail panels with {free} px free: {:?}",
+                plan.views.iter().map(|v| (v.rect.w, v.rect.h)).collect::<Vec<_>>());
         assert!(opt.tried.iter().any(|t| t.feasible), "no feasible plan: {:?}", opt.tried);
         assert!(plan.stats.seen as f64 >= baseline_seen_floor(&opt));
         assert!(plan.stats.good as f64 >= baseline_good_floor(&opt));
@@ -1983,6 +2051,45 @@ mod tests {
         assert!(p.sheet_w <= 2048 && p.sheet_h <= 2048);
         assert_eq!(p.sheet_w % SHEET_ALIGN, 0);
         assert_eq!(p.sheet_h % SHEET_ALIGN, 0);
+    }
+
+    #[test]
+    #[ignore]
+    fn plan_asset_from_env() {
+        let p = std::env::var("DUSTBAKE_PLAN_GLB").expect("DUSTBAKE_PLAN_GLB");
+        let atlas: usize = std::env::var("DUSTBAKE_PLAN_ATLAS").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+        let meshes = crate::geom::load(std::path::Path::new(&p)).expect("load glb");
+        let bbox = fit::robust_bbox(&meshes);
+        let opt = optimize(&meshes, &bbox, atlas, 1.2, &[]);
+        let plan = &opt.plan;
+        println!("ASSET {} views={} sheet={}x{} px={} obj={:.4} template={}",
+            p, plan.views.len(), plan.sheet_w, plan.sheet_h, plan.sheet_px, plan.objective, plan.template);
+        for v in &plan.views {
+            println!("  VIEW az={:.1} el={:.1} rect=[{},{},{}x{}] golden={} forced={}",
+                v.az, v.el, v.rect.x, v.rect.y, v.rect.w, v.rect.h, v.golden, v.forced);
+        }
+        println!("  stats {:?}", plan.stats);
+        {
+            let (all_s, ng) = samples(&meshes, atlas.min(512));
+            let mut sz = vec![0usize; ng];
+            for s in &all_s { sz[s.group] += 1; }
+            let mut hist = [0usize; 6];
+            for &n in &sz {
+                if n == 0 { hist[0] += 1; }
+                else if n <= 2 { hist[1] += 1; }
+                else if n <= 10 { hist[2] += 1; }
+                else if n <= 100 { hist[3] += 1; }
+                else if n <= 1000 { hist[4] += 1; }
+                else { hist[5] += 1; }
+            }
+            println!("  grouphist zero={} <=2={} <=10={} <=100={} <=1000={} >1000={} total_samples={}",
+                hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], all_s.len());
+        }
+        println!("  baseline {:?}", opt.baseline);
+        for t in &opt.tried {
+            println!("  TRY {} {}v sheet {}x{} px {} obj {:.4} feasible {} reason {}",
+                t.name, t.views, t.sheet_w, t.sheet_h, t.px, t.objective, t.feasible, t.reason);
+        }
     }
 
     // ------------------------------------------------------------ fixture survey
@@ -2234,6 +2341,11 @@ mod tests {
             }
             assert!(p.views.len() >= 2 && p.views.len() <= MAX_VIEWS, "{name}: {}", p.views.len());
             assert!(p.sheet_w <= 2048 && p.sheet_h <= 2048, "{name}: {}x{}", p.sheet_w, p.sheet_h);
+            let free = p.sheet_w * p.sheet_h - p.sheet_px;
+            let tiny = p.views.iter()
+                .filter(|v| v.rect.w <= MIN_SIDE || v.rect.h <= MIN_SIDE).count();
+            assert!(tiny == 0 || free * 20 < p.sheet_w * p.sheet_h,
+                    "{name}: {tiny} tiny tail panels with {free} px free");
             assert!(opt.tried.iter().any(|t| t.feasible), "{name}: no feasible plan: {:?}", opt.tried);
             assert_eq!(p.stats.group_targets_ok, p.stats.group_targets,
                        "{name}: group floors: {:?}", opt.tried.iter().map(|t| (&t.name, &t.reason)).collect::<Vec<_>>());

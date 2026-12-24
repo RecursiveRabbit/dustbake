@@ -421,12 +421,15 @@ ladder (th-kss): panel size follows marginal coverage instead of a grid.
   `cos >= 0.5`; `A = mean(q over the group, zeros included) * H` (two half-views cannot
   claim a coherent single-owner group).
 - **Per-group coverage floors.** Every group that is meaningfully visible from anywhere
-  (`max_dir H >= 0.10`) must reach `target = min(0.95, 0.90 * achievable_H)` in
+  (`max_dir H >= 0.10`) **and significant** (at least `1/200` = 0.5% of the sample table,
+  `GROUP_MIN_FRAC`) must reach `target = min(0.95, 0.90 * achievable_H)` in
   single-camera good coverage; a strong penalty (`GROUP_PENALTY = 20`) on the shortfall
   makes the solver cover every visible face (inner armrests, base top, seat bottom), not
-  just the protected backrest. Poorly covered groups (`achievable_H < 0.70`) get a
-  25-direction offset search (±20°/±40° az/el) around their normal, and the best view is
-  added to the candidate set.
+  just the protected backrest. Sub-0.5% slivers (e.g. the 32 instanced knurl ridges on a
+  knob, which produce 2,400+ coplanar groups) still contribute to the objective and gain
+  coverage, but do not make a bounded 16-camera plan infeasible. Poorly covered groups
+  (`achievable_H < 0.70`) get a 25-direction offset search (±20°/±40° az/el) around their
+  normal, and the best view is added to the candidate set.
 - **Objective.** `F(S) = 0.4 * sum_t w[t] max_S q[t,o] + 0.6 * sum_g W[g] max_S A[g,o]
   + golden retention - group-floor penalty`. Directions are chosen greedily by marginal
   objective at the hero density (golden directions win ties); a bounded local-swap pass
@@ -443,7 +446,9 @@ ladder (th-kss): panel size follows marginal coverage instead of a grid.
 - **Packing (no grid).** Arbitrary rects are placed largest-area-first by a deterministic
   MaxRects packer into 2048x2048; there is no grid or fixed column/row. If fragmentation
   prevents packing, the single-rung downgrade with the least objective loss is applied
-  until the rects fit. The depth sheet is padded to a multiple of 64 px (`SHEET_ALIGN`)
+  until the rects fit; then a pack-aware upgrade pass spends any freed pixels on the best
+  objective-per-pixel rung upgrades that still pack (th-udp), so views are not left as
+  80 px dots while the sheet has room. The depth sheet is padded to a multiple of 64 px (`SHEET_ALIGN`)
   and `plan.sheet_w/h` is that padded extent; `views` uses the same 64 px padding so
   depth.png, MOSS resolution and `cams.json` rects share one grid. `cams.json` carries
   per-view `rect: [x,y,w,h]` and matching `aspect`; `views`/`bake`/`postflight` read rects
@@ -488,3 +493,12 @@ tails, and aspect ratios reach the 1:4 / 4:1 cap on long members (girder, mast, 
 synthetic dish side views). The real dish keeps the th-31t 4-view count while using ~31%
 fewer generated pixels and dropping the square 1024 tiles for two hero panels plus two
 ladder backups.
+
+**th-udp update (2026-12-24, same survey command after pack-aware upgrades + 0.5%
+group-floor gate):** synthetic dish 7 views / 2.4349 / 3,535,872 px; ring 5 / 1.4751 /
+3,352,576; chair 12 / 0.7195 / 3,768,576; girder 8 / 3.2649 / 3,419,392; mast 10 /
+1.4452 / 3,639,808; thin bars 5 / 0.3140 / 3,715,584. No fixture keeps an 80 px tail
+with free sheet space (sheet fill 80–94%), and girder drops from 12 to 8 cameras. Live
+repro on job `03dfa296c813` (`dust9b_knob.glb`, 2,448 coplanar groups / 2,212 sampled):
+was `ladder-16v` (2,588,672 px, 13 × 80 px dots, infeasible 1123/1190 floors); now
+`ladder-12v` (3,953,664 px, 25/25 significant floors, smallest panel 128×160).

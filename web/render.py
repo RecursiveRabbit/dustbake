@@ -115,6 +115,8 @@ def _render_card(job: dict, shadow_first: set, reasons: list) -> str:
         meta += " · seed %s%s" % (esc(job.get("seed")), " (pinned)" if job.get("seed_pinned") else "")
     if job.get("seed_requested") is not None:
         meta += " · seed_requested %s" % esc(job.get("seed_requested"))
+    if job.get("views_forced"):
+        meta += " · forced hero shots %s" % esc(", ".join(str(v) for v in job.get("views_forced")))
     parts.append('<p class="meta">%s</p>' % meta)
     parts.append('<p class="meta">%s</p>' % esc(fmt_postflight(job)))
 

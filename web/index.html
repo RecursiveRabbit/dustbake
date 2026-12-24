@@ -73,6 +73,8 @@ details.accept-box button { margin-top:0; width:max-content; }
     <input id="bake-token" type="password" autocomplete="off" placeholder="leave empty for an anonymous job">
     <label for="views">Depth views</label><select id="views"><option>4</option><option>8</option><option selected>16</option></select>
     <label for="atlas">Export atlas size</label><select id="atlas"><option>512</option><option>1024</option><option selected>2048</option></select>
+    <label for="views-forced">Forced hero shots (optional — AZ/EL or top/bottom/front/back, comma-separated; each pinned to the hero size, e.g. <code>top</code> or <code>180/0, 0/60</code>)</label>
+    <input id="views-forced" type="text" placeholder="e.g. top or 180/0, 0/60">
     <button id="bake-button" type="submit">Queue bake</button>
     <div id="notice" class="notice" role="status" aria-live="polite"></div>
   </form>
@@ -106,7 +108,8 @@ GET  /api/events           (SSE revision stream: event: revision, data: &lt;rev&
 GET  /api/health
 GET  /api/info
 GET  /api/jobs
-POST /api/jobs             { filename, description, views, atlas, data_b64, control, seed_requested, moss_prefix, moss_neg, moss_enrich }
+POST /api/jobs             { filename, description, views, atlas, data_b64, control, seed_requested, moss_prefix, moss_neg, moss_enrich, views_forced }
+                           views_forced: ["0/90", "180/0"] or shorthands top/bottom/front/back (max 16; each is a pinned hero shot)
 GET  /api/jobs/&lt;id&gt;
 GET  /api/jobs/&lt;id&gt;/files
 GET  /api/jobs/&lt;id&gt;/files/&lt;name&gt;
@@ -271,10 +274,14 @@ $('bake-form').addEventListener('submit', async (event) => {
     const bakeHeaders = {'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'};
     const bakeToken = ($('bake-token')?.value || '').trim();
     if (bakeToken) bakeHeaders['Authorization'] = 'Bearer ' + bakeToken;
+    const forcedText = ($('views-forced')?.value || '').trim();
+    const viewsForced = forcedText ? forcedText.split(/[\s,;]+/).filter(Boolean) : [];
+    const bakeBody = {filename: file.name, description: $('description').value,
+      views: Number($('views').value), atlas: Number($('atlas').value), data_b64: data};
+    if (viewsForced.length) bakeBody.views_forced = viewsForced;
     const job = await api('/api/jobs', {
       method: 'POST', headers: bakeHeaders,
-      body: JSON.stringify({filename: file.name, description: $('description').value,
-        views: Number($('views').value), atlas: Number($('atlas').value), data_b64: data})
+      body: JSON.stringify(bakeBody)
     });
     setText('notice', `Queued ${job.id}. It will appear below when finished.`);
     pendingRevision = 'queued';

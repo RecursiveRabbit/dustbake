@@ -1157,6 +1157,92 @@ class DashboardTest(unittest.TestCase):
             self.assertEqual(status, 400, repr(bad))
             self.assertIn("seed_requested", error["error"])
 
+    def test_views_forced_is_validated_persisted_and_normalized(self):
+        """th-s3q: forced hero shots on POST /api/jobs accept AZ/EL and cardinal shorthands."""
+        payload = base64.b64encode(b"glb").decode()
+        base = {"filename": "tiny.glb", "description": "a worn grey fabric office chair",
+                "views": 4, "atlas": 512, "data_b64": payload}
+        status, job = self.json_request("/api/jobs", "POST",
+                                        dict(base, views_forced=["top", "180/0", "22.5/30", "0/90"]))
+        self.assertEqual(status, 202, job)
+        self.assertEqual(job["views_forced"], ["0/90", "180/0", "22.5/30"])
+        self.wait(job["id"])
+        _, view = self.json_request(f"/api/jobs/{job['id']}")
+        self.assertEqual(view["views_forced"], ["0/90", "180/0", "22.5/30"])
+        _, body = self.request("/")
+        self.assertIn(b"forced hero shots 0/90, 180/0, 22.5/30", body)
+        status, short = self.json_request("/api/jobs", "POST", dict(base, views_forced=["bottom", "front", "back"]))
+        self.assertEqual(status, 202)
+        self.assertEqual(short["views_forced"], ["0/-90", "0/0", "180/0"])
+        self.wait(short["id"])
+        status, plain = self.json_request("/api/jobs", "POST", base)
+        self.assertEqual(status, 202)
+        self.assertIsNone(plain["views_forced"])
+        self.wait(plain["id"])
+        status, empty = self.json_request("/api/jobs", "POST", dict(base, views_forced=[]))
+        self.assertEqual(status, 202)
+        self.assertIsNone(empty["views_forced"])
+        self.wait(empty["id"])
+        bads = ["top", 5, [123], [None], ["0"], ["0/91"], ["0/-91"], ["a/b"], ["0/0/0"],
+                ["nan/0"], ["inf/0"], ["top"] * 0 + ["top", "front"] * 9]
+        for bad in bads:
+            status, error = self.json_request("/api/jobs", "POST", dict(base, views_forced=bad))
+            self.assertEqual(status, 400, repr(bad))
+            self.assertIn("views_forced", error["error"])
+
+    def test_views_forced_passes_repeated_view_args_and_records_run_json(self):
+        """th-s3q: each forced shot is a repeated `--view` arg, and run.json is folded into status."""
+        import dustbake_dashboard as dd
+        job_id = "0b0b0c0d0e0f"
+        job_dir = self.store.root / job_id
+        (job_dir / "source").mkdir(parents=True)
+        out = job_dir / "out"
+        out.mkdir()
+        (job_dir / "source" / "model.glb").write_bytes(b"glb")
+        job = {"id": job_id, "filename": "model.glb", "description": "a dial",
+               "views": 8, "atlas": 512, "status": "running",
+               "views_forced": ["0/90", "180/0"],
+               "created_at": "2026-12-24T00:00:00-05:00"}
+        self.store._write(job_id, job)
+        (out / "run.json").write_text(json.dumps({
+            "bake_atlas": 2048, "output_atlas": 512,
+            "views_forced": ["0/90", "180/0"],
+            "view_plan": {"views": [
+                {"az": 0.0, "el": 89.0, "forced": True, "golden": True},
+                {"az": 180.0, "el": 0.0, "forced": True, "golden": True},
+                {"az": 45.0, "el": 30.0, "forced": False, "golden": False},
+            ]},
+        }), encoding="utf-8")
+        seen = {}
+
+        class FakeProc:
+            pid = 0
+            stdout = iter(())
+
+            def wait(self, timeout=None):
+                return 2
+
+        saved_popen = dd.subprocess.Popen
+        saved_bin = dd.DUSTBAKE_BIN
+        try:
+            def fake_popen(command, **kwargs):
+                seen["command"] = list(command)
+                return FakeProc()
+
+            dd.subprocess.Popen = fake_popen
+            dd.DUSTBAKE_BIN = "/bin/dustbake"
+            code = self.store._run_pipeline(job)
+        finally:
+            dd.subprocess.Popen = saved_popen
+            dd.DUSTBAKE_BIN = saved_bin
+        self.assertEqual(code, 2)
+        command = seen["command"]
+        pairs = [(command[i], command[i + 1]) for i in range(len(command) - 1) if command[i] == "--view"]
+        self.assertEqual(pairs, [("--view", "0/90"), ("--view", "180/0")])
+        rec = self.store._read(job_id)
+        self.assertEqual(rec["views_forced_run"], ["0/90", "180/0"])
+        self.assertEqual(rec["views_forced_planned"], ["0/89", "180/0"])
+
     def test_seed_requested_sets_moss_seed_only_in_that_jobs_child_env(self):
         import dustbake_dashboard as dd
         saved_popen = dd.subprocess.Popen

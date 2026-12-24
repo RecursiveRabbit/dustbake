@@ -14,6 +14,7 @@ import zipfile
 import binascii
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import queue
@@ -77,6 +78,62 @@ STATIC_TYPES = {
     ".map": "application/json; charset=utf-8",
 }
 SAFE_JOB_ID = re.compile(r"^[0-9a-f]{12}$")
+
+# Forced hero shots (th-s3q): each `--view AZ/EL` passed to `dustbake run` pins that
+# camera to the planner's hero rung (locked into the order, never dropped; see
+# viewcov::optimize). Shorthands cover the four cardinal shots.
+FORCED_VIEW_SHORTHAND = {
+    "top": (0.0, 90.0), "bottom": (0.0, -90.0),
+    "front": (0.0, 0.0), "back": (180.0, 0.0),
+}
+# The depth sheet is 4 columns of 512 px tiles; 16 shots fill the 2048x2048 master.
+MAX_FORCED_VIEWS = 16
+
+
+def _view_number(value: float) -> str:
+    value = float(value)
+    return str(int(value)) if value.is_integer() else ("%g" % value)
+
+
+def normalize_view_spec(spec) -> str:
+    """Validate one forced shot ('AZ/EL' degrees or top/bottom/front/back) -> canonical 'AZ/EL'."""
+    if not isinstance(spec, str):
+        raise ValueError("views_forced entries must be 'AZ/EL' strings or top/bottom/front/back")
+    text = spec.strip().lower()
+    if text in FORCED_VIEW_SHORTHAND:
+        az, el = FORCED_VIEW_SHORTHAND[text]
+    else:
+        parts = text.split("/")
+        if len(parts) != 2:
+            raise ValueError("views_forced expects 'AZ/EL' (e.g. '0/90') or top/bottom/front/back, got %r" % spec)
+        try:
+            az = float(parts[0].strip())
+            el = float(parts[1].strip())
+        except ValueError:
+            raise ValueError("views_forced expects numeric AZ/EL (e.g. '0/90'), got %r" % spec) from None
+        if not (math.isfinite(az) and math.isfinite(el)):
+            raise ValueError("views_forced AZ/EL must be finite numbers, got %r" % spec)
+        if not (-90.0 <= el <= 90.0):
+            raise ValueError("views_forced elevation must be between -90 and 90, got %r" % spec)
+        az = az % 360.0
+    return "%s/%s" % (_view_number(az), _view_number(el))
+
+
+def normalize_views_forced(value) -> list[str] | None:
+    """Validate a POSTed views_forced list; dedupes, returns None when empty/absent."""
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise ValueError("views_forced must be a list of 'AZ/EL' strings (or top/bottom/front/back)")
+    if len(value) > MAX_FORCED_VIEWS:
+        raise ValueError("views_forced allows at most %d shots" % MAX_FORCED_VIEWS)
+    out: list[str] = []
+    for item in value:
+        spec = normalize_view_spec(item)
+        if spec not in out:
+            out.append(spec)
+    return out or None
+
 
 # READER TOKENS (#1176). The operator's 0600 file maps reader name -> token; the only way to BE a
 # reader is to hold a token (`Authorization: Bearer <token>`). A name in a request body is a
@@ -459,7 +516,8 @@ class JobStore:
     def create(self, filename: str, description: str, views: int, atlas: int, payload: bytes, extra: dict | None = None,
                requested_by: str | None = None, control: str | None = None,
                seed_requested: int | None = None, moss_prefix: str | None = None,
-               moss_neg: str | None = None, moss_enrich: str | None = None) -> dict:
+               moss_neg: str | None = None, moss_enrich: str | None = None,
+               views_forced: list | None = None) -> dict:
         if not SAFE_INPUT_NAME.fullmatch(filename or ""):
             raise ValueError("Use a simple filename with letters, digits, dot, underscore or dash")
         suffix = Path(filename).suffix.lower()
@@ -503,6 +561,7 @@ class JobStore:
             moss_enrich = moss_enrich.strip().lower()
             if moss_enrich not in ("off", "clause", "parts", "neutral_pos", "camera"):
                 raise ValueError("moss_enrich must be off, clause, parts, neutral_pos or camera")
+        views_forced = normalize_views_forced(views_forced)
         if views not in (4, 8, 16):
             raise ValueError("Views must be 4, 8 or 16")
         if atlas not in (512, 1024, 2048):
@@ -532,6 +591,7 @@ class JobStore:
             "moss_prefix": moss_prefix,
             "moss_neg_override": moss_neg,
             "moss_enrich_override": moss_enrich,
+            "views_forced": views_forced,
             "views": views,
             "atlas": atlas,
             "status": "queued",
@@ -615,6 +675,20 @@ class JobStore:
             value = doc.get(key)
             if isinstance(value, int) and not isinstance(value, bool):
                 changes[key] = value
+        # th-s3q: echo the forced shots the run received and the ones the planner
+        # actually pinned (run.json view_plan.views[*].forced).
+        forced = doc.get("views_forced")
+        if isinstance(forced, list) and all(isinstance(x, str) for x in forced):
+            changes["views_forced_run"] = forced
+        vp = doc.get("view_plan")
+        if isinstance(vp, dict) and isinstance(vp.get("views"), list):
+            planned = []
+            for view in vp["views"]:
+                if isinstance(view, dict) and view.get("forced") is True:
+                    az, el = view.get("az"), view.get("el")
+                    if isinstance(az, (int, float)) and isinstance(el, (int, float)):
+                        planned.append("%s/%s" % (_view_number(az), _view_number(el)))
+            changes["views_forced_planned"] = planned
         if changes:
             self._update(job_id, **changes)
 
@@ -1408,6 +1482,8 @@ class JobStore:
                 DUSTBAKE_BIN, "run", str(model), "--desc", job["description"],
                 str(out), "--views", str(job["views"]), "--atlas", str(job["atlas"]),
             ]
+            for spec in job.get("views_forced") or []:
+                command += ["--view", str(spec)]
             if COMFY_HOST:
                 command += ["--comfy", COMFY_HOST]
             # seed pin / prompt overrides travel in THIS job's child env only; ordinary
@@ -1862,6 +1938,7 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                     "generators": {"established": "MOSS", "candidate": "Qwen-Image 2.1 + Fun-ControlNet-Union"},
                     "docs": ["README.md", "PIPELINE.md", "NOTES.md", "generators/README.md"],
                     "api": ["GET /api/health", "GET /api/info", "GET /api/jobs", "POST /api/jobs",
+                            "POST /api/jobs optional views_forced: [\"AZ/EL\" | \"top\"|\"bottom\"|\"front\"|\"back\"] (each pinned to the hero rung, max 16)",
                             "POST /grade {\"job\": \"<run id>\"}",
                             "POST /api/jobs/<id>/flag {\"whats_wrong\": \"...\", \"by\": \"...\"}",
                             "POST /api/jobs/<id>/accept {\"evidence\": \"...\"} + Authorization: Bearer <reader token>",
@@ -2216,7 +2293,8 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                                    seed_requested=value.get("seed_requested"),
                                    moss_prefix=value.get("moss_prefix"),
                                    moss_neg=value.get("moss_neg"),
-                                   moss_enrich=value.get("moss_enrich"))
+                                   moss_enrich=value.get("moss_enrich"),
+                                   views_forced=value.get("views_forced"))
                 return self._json(job, HTTPStatus.ACCEPTED)
             except (ValueError, binascii.Error, json.JSONDecodeError) as exc:
                 return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)

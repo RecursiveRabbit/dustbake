@@ -475,15 +475,19 @@ ladder (th-kss): panel size follows marginal coverage instead of a grid.
   objective each view bought when it was added, snapped to the nearest ladder rung (a
   view whose new coverage is small gets a colour-only tail tile); any remaining budget is
   spent on the best marginal-gain-per-pixel rung upgrades. Forced caller views and the
-  face-on direction of each protected seam-risk group are pinned at the hero rung.
+  face-on direction of each protected seam-risk group are pinned at the hero rung; when
+  the budget cannot hold every pinned hero, shrink order is non-pinned first, then
+  protected pinned, then forced pinned last (th-a0v).
   Direction/rect lists are a minimum of 2 and at most 16 views (`MIN_VIEWS`, `MAX_VIEWS`);
   a flat double-sided panel stops at two face-on views.
 - **Packing (no grid).** Arbitrary rects are placed largest-area-first by a deterministic
   MaxRects packer into 2048x2048; there is no grid or fixed column/row. If fragmentation
   prevents packing, the single-rung downgrade with the least objective loss is applied
-  until the rects fit; then a pack-aware upgrade pass spends any freed pixels on the best
-  objective-per-pixel rung upgrades that still pack (th-udp), so views are not left at
-  the floor rung while the sheet has room. The depth sheet is padded to a multiple of 64 px (`SHEET_ALIGN`)
+  until the rects fit (same non-pinned → protected pinned → forced pinned order); then a
+  pack-aware upgrade pass spends any freed pixels on the best objective-per-pixel rung
+  upgrades that still pack, including zero-objective-gain (q-saturated) upgrades that buy
+  effective resolution (th-a0v), so views are not left at the floor rung while the sheet
+  has room. The depth sheet is padded to a multiple of 64 px (`SHEET_ALIGN`)
   and `plan.sheet_w/h` is that padded extent; `views` uses the same 64 px padding so
   depth.png, MOSS resolution and `cams.json` rects share one grid. `cams.json` carries
   per-view `rect: [x,y,w,h]` and matching `aspect`; `views`/`bake`/`postflight` read rects

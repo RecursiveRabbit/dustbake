@@ -276,6 +276,19 @@ IoU 0.346). Dilating the depth strokes +6 px alone did not (5/10). If a strip as
 does not need its own texture, merging it into the part it sits on is the cheaper
 source fix.
 
+**Loose small parts that share a bulky noun.** When the geometry is a few small separated
+fittings whose name implies a large assembly, the noun wins the same way: four loose valve
+handwheels (~10 cm each, 40-46 px in a 512 tile, 0.5-3.3% depth coverage, spread across
+a 1.27 x 0.62 m bbox) were drawn as a full valve body and cylinder in 8 of 9 seeds,
+including all 5 attempts of request `12a0bfa7953b` (bead th-gw1; same-camera panel IoU
+0.015-0.194, moss 6.6-14.6% of tile vs depth 0.5-3.3%), while a byte-identical depth sheet
+passed once (`fdd73797fa05`, moss 1.4-4.2%). Say the pieces are separate and floating apart
+with nothing between them and explicitly not the assembly ("only the four small red wheels
+and their short stems, not a valve body, not a pipe, not a machine"), and append the implied
+bulk terms to the neg (`valve body, pipe, tube, cylinder, tank, housing, engine, machine,
+equipment, panel, plate, box, block, solid disc, filled circle, solid surface`). Corrected
+request `4519e574f13b` passed 16/16 panels (min IoU 0.436). Depth/frame/scale were correct.
+
 ## Cost and throughput
 
 Measured per model on this pod: prep ~3 s, 16 depth views ~5 s, **MOSS 94-110 s**,

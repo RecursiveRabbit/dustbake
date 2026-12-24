@@ -466,8 +466,14 @@ fn main() -> Result<()> {
                 std::fs::write(edir.join("fit.json"), serde_json::to_string_pretty(&meta)?)?;
             }
             let (mut px, w, h) = if let Some(rs) = &rects {
-                let w = rs.iter().map(|r| r.x + r.w).max().unwrap_or(1).max(1);
-                let h = rs.iter().map(|r| r.y + r.h).max().unwrap_or(1).max(1);
+                // Arbitrary rect packs (th-kss) may not reach 2048 or a multiple of 64;
+                // pad the sheet up to SHEET_ALIGN (the planner's viewcov::SHEET_ALIGN)
+                // so depth.png, MOSS resolution and cams.json rects share one grid.
+                const ALIGN: usize = 64;
+                let raw_w = rs.iter().map(|r| r.x + r.w).max().unwrap_or(1).max(1);
+                let raw_h = rs.iter().map(|r| r.y + r.h).max().unwrap_or(1).max(1);
+                let w = ((raw_w + ALIGN - 1) / ALIGN) * ALIGN;
+                let h = ((raw_h + ALIGN - 1) / ALIGN) * ALIGN;
                 let mut px = vec![0u8; w * h];
                 for (r, plane) in rs.iter().zip(planes.iter()) {
                     for y in 0..r.h {

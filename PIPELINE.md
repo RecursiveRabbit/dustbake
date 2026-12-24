@@ -373,19 +373,28 @@ controls and the layered plan runner live in `generators/`; the model install is
 0.5 MP three-quarter pass and a 0.25 MP fill pass can share one atlas. The legacy
 single-sheet `bake` path is unchanged and byte-identical on the container regression.
 
-## Group-aware view planning (`run`, th-e48 Chair Line)
+## Group-aware view planning (`run`, th-e48 / th-kss)
 
-`run` solves a small view-plan optimization (`src/viewcov.rs`) over full-budget
-2048x2048 rect layouts and sampled camera directions:
+`run` solves a view-plan optimization (`src/viewcov.rs`) over sampled camera directions
+and arbitrary rectangular panels packed into the 2048x2048 budget. The earlier fixed
+templates (`4x4-512`, `2x2-1024`, `hero1024+12x512`, ...) were replaced by the golden
+ladder (th-kss): panel size follows marginal coverage instead of a grid.
 
 - **Samples.** One canonical sample per occupied atlas pixel, stably owned (interior-first,
   deterministic under shuffled triangle order), with world surface area per texel as its
   weight. Groups are the baker's coplanar triangle patches (canonically relabelled). The
   optimization table uses every second sample (~100k) for speed; final verification and
   reporting use the full table.
-- **Option score.** For a direction and tile size `W`: `q = visible * positive_cos *
-  min(1, area_per_texel * cos * (W/scale)^2)`; group `H` = area-weighted fraction seen at
-  `cos >= 0.5`, `A = mean(q over the group, zeros included) * H` (two half-views cannot
+- **Aspect-fit panels.** For every candidate direction the mesh's robust bbox is projected
+  to the camera's right/up axes; the natural aspect `dx/dy` is clamped to `1:4..4:1` and
+  the panel is quantised to 16 px with both sides at least 80 px (`MIN_SIDE`,
+  `MAX_ASPECT`, `QUANT`). The camera is re-fitted to that aspect with the same margin and
+  outline-midpoint centring as `fit::fit_camera`, so a long/skinny object gets a 3:1 or
+  4:1 side panel and a near-square end panel instead of a square tile with empty space.
+- **Option score.** For a direction and panel `w x h`: `k = w*h / (frame_w_m *
+  frame_h_m)` (pixels per m^2 at face-on); `q = visible * positive_cos *
+  min(1, area_per_texel * cos * k)`; group `H` = area-weighted fraction seen at
+  `cos >= 0.5`; `A = mean(q over the group, zeros included) * H` (two half-views cannot
   claim a coherent single-owner group).
 - **Per-group coverage floors.** Every group that is meaningfully visible from anywhere
   (`max_dir H >= 0.10`) must reach `target = min(0.95, 0.90 * achievable_H)` in
@@ -395,21 +404,63 @@ single-sheet `bake` path is unchanged and byte-identical on the container regres
   25-direction offset search (±20°/±40° az/el) around their normal, and the best view is
   added to the candidate set.
 - **Objective.** `F(S) = 0.4 * sum_t w[t] max_S q[t,o] + 0.6 * sum_g W[g] max_S A[g,o]
-  + golden retention - group-floor penalty`. Greedy submodular fill from empty and
-  golden-seeded starts, then a bounded local-swap pass; deterministic tie-breaks.
-- **Full-budget catalog.** Templates fill exactly 2048x2048 (4,194,304 px); there is no
-  smaller-budget preference: `4x4-512` (16 views), `2x2-1024`, `1x1-2048`,
-  `hero1024-corner+12x512`, `hero1024-center+12x512`, `2x1024+8x512`. Every template is
-  evaluated and the best plan wins by **objective net of a per-camera cost**
-  (`VIEW_COST_FRAC = 0.01` × the all-directions reference objective per view), so adding
-  a camera must buy a real coverage gain; without the cost, sub-1% gains escalated simple
-  objects to 13–16 cameras (th-31t). `cams.json` carries per-view `rect: [x,y,w,h]`;
-  `views`/`bake`/`postflight` read rects (legacy manifests without rects keep the uniform
-  grid).
-- **Verification.** Rerasterise every slot at its real tile size, simulate coherent
-  winners and interior owner fallback, and require: seen/good within 1% of the golden-4
-  512 baseline (`BASELINE_SLACK = 0.01`); all group coverage floors met; every
-  significant seam-risk face (>=90% visible, baseline single-camera good 90–95%, >=1%
-  samples) reaches >=95% single good with zero interior owner fallback.
-  `run.json.view_plan` records template, views/rects, certainty distribution,
-  baseline/plan stats, group-floor counts, and every layout's verdict.
+  + golden retention - group-floor penalty`. Directions are chosen greedily by marginal
+  objective at the hero density (golden directions win ties); a bounded local-swap pass
+  reselects each non-pinned direction at its rung and keeps only improvements that still
+  pack.
+- **Golden ladder.** Panel sides descend by phi from a 1024 hero: `1024, 640, 400, 240,
+  144, 96, 80` (16 px quantised, `MIN_SIDE = 80`). Panel area follows the marginal
+  objective each view bought when it was added, snapped to the nearest ladder rung (a
+  view whose new coverage is small gets a colour-only tail tile); any remaining budget is
+  spent on the best marginal-gain-per-pixel rung upgrades. Forced caller views and the
+  face-on direction of each protected seam-risk group are pinned at the hero rung.
+  Direction/rect lists are a minimum of 2 and at most 16 views (`MIN_VIEWS`, `MAX_VIEWS`);
+  a flat double-sided panel stops at two face-on views.
+- **Packing (no grid).** Arbitrary rects are placed largest-area-first by a deterministic
+  MaxRects packer into 2048x2048; there is no grid or fixed column/row. If fragmentation
+  prevents packing, the single-rung downgrade with the least objective loss is applied
+  until the rects fit. The depth sheet is padded to a multiple of 64 px (`SHEET_ALIGN`)
+  and `plan.sheet_w/h` is that padded extent; `views` uses the same 64 px padding so
+  depth.png, MOSS resolution and `cams.json` rects share one grid. `cams.json` carries
+  per-view `rect: [x,y,w,h]` and matching `aspect`; `views`/`bake`/`postflight` read rects
+  (legacy manifests without rects keep the uniform grid).
+- **Camera cost.** Every plan is scored net of a per-camera cost
+  (`VIEW_COST_FRAC = 0.01` × the all-directions reference objective, computed with the
+  old square-2048 framing so the th-31t calibration is unchanged). Prefix lengths of the
+  greedy direction order are ranked by cheap cache objective net of that cost, the best
+  two plus the minimum-view plan are full-verified, and the final local-search plan is
+  re-verified before selection. Without the cost, sub-1% gains escalate simple objects to
+  13-16 cameras.
+- **Verification.** Rerasterise every panel at its actual `w x h` (not a nominal tile
+  size), simulate coherent winners and interior owner fallback, and require: seen/good
+  within 1% of the golden-4 512 baseline (`BASELINE_SLACK = 0.01`); all group coverage
+  floors met; every significant seam-risk face (>=90% visible, baseline single-camera
+  good 90-95%, >=1% samples) reaches >=95% single good with zero interior owner fallback.
+  `run.json.view_plan` records the ladder plan name (`ladder-Nv[-ls]`), padded sheet
+  size, used pixels, views/rects/cameras, certainty distribution, baseline/plan stats,
+  group-floor counts, and every tried layout's verdict.
+
+### Measured fixture survey (th-kss, z620 release, atlas 1024, pad 1.2)
+
+`planner_fixture_survey` (ignored test; run with `--ignored` and
+`DUSTBAKE_SURVEY_ATLAS=1024`) builds ring/girder/mast/thin-bars/synthetic-dish meshes plus
+`chair_geo_uv.glb`; `DUSTBAKE_SURVEY_DISH=<path>` substitutes the real rejected radio
+dish `4f6b9b61512e/model_uv.glb`. Old = th-31t template planner (`f46dcdc`); new = golden
+ladder.
+
+| fixture | old views / objective / px | new views / objective / px | new panel sides (WxH) |
+|---|---|---|---|
+| dish-real (4f6b9b61512e) | 4 / 54.7966 / 4,194,304 | 4 / 54.7629 / 2,913,536 | 1136x928, 1088x960, 704x576, 624x656 |
+| dish (synthetic) | 10 / 2.3289 / 4,194,304 | 7 / 2.4304 / 3,334,656 | 1024x1024, 1328x784, 832x496, 688x592, 640x640, 96x80 x2 |
+| ring | 10 / 1.2108 / 4,194,304 | 5 / 1.2914 / 2,552,064 | 1072x992 x2, 976x416, 128x80, 112x80 |
+| chair | 10 / 0.7222 / 4,194,304 | 13 / 0.7221 / 3,430,656 | 944x1120, 928x1120, 592x688, 512x800, 480x336, 304x528, 304x512, 80x96, 80x80 x5 |
+| girder | 10 / 2.1860 / 4,194,304 | 12 / 3.1387 / 3,312,896 | 2048x512, 1472x720, 1280x320, 848x480, 800x208 x2, 160x80, 128x80 x2, 112x80, 80x96 x3 |
+| mast | 4 / 0.7036 / 4,194,304 | 10 / 1.4066 / 3,054,080 | 560x1872, 1184x352, 352x1168, 320x1280 x2, 752x208, 208x800, 80x160, 80x144 x2 |
+| thin bars | 4 / 0.1889 / 4,194,304 (infeasible: protected 0/1) | 5 / 0.3137 / 3,611,392 | 2048x512 x2, 1680x624, 1280x320, 176x320 |
+
+All new plans meet every group floor, the protected-face check and the 1% baseline
+slack; panels span the full ladder from a 1024-class hero down to 80 px colour-only
+tails, and aspect ratios reach the 1:4 / 4:1 cap on long members (girder, mast, bars,
+synthetic dish side views). The real dish keeps the th-31t 4-view count while using ~31%
+fewer generated pixels and dropping the square 1024 tiles for two hero panels plus two
+ladder backups.

@@ -659,8 +659,9 @@ def _root_id(store, job: dict):
 # THE BEAD'S STATE derives from that check plus the requester's own acts (flag /
 # acceptance from a token-derived reader), across the whole group:
 #
-#     failed          no attempt passes the checks, or the requester flagged the result
-#                     (the bead stays open)
+#     failed          no attempt passes the checks, or the requester flagged the newest
+#                     attempt's result (a flag on an older, superseded attempt no longer
+#                     holds a newer passing attempt back; the bead stays open)
 #     checks_passed   the checks pass; the request is generated_unverified, awaiting the
 #                     requester's acceptance (the bead stays open)
 #     achieved        checks pass AND an acceptance is the newest act — the bead CLOSES
@@ -699,10 +700,12 @@ def _checks(attempt: dict | None) -> dict:
 def lifecycle(store, group: list) -> dict:
     """The derived phase of a request's bead, from the group's attempts, flags and accepts."""
     ids = [g.get("id") for g in group if g.get("id")]
+    attempt = _latest_attempt(group)
+    attempt_id = attempt.get("id") if attempt else None
     flags, accepts = [], []
     for gid in ids:
         try:
-            flags += [f for f in ((store.read_flag(gid) or {}).get("flags") or [])
+            flags += [(gid, f) for f in ((store.read_flag(gid) or {}).get("flags") or [])
                       if isinstance(f, dict)]
         except Exception:
             pass
@@ -711,9 +714,12 @@ def lifecycle(store, group: list) -> dict:
                         if isinstance(a, dict) and a.get("reader")]
         except Exception:
             pass
-    last_flag = max(flags, key=lambda x: x.get("at") or "") if flags else None
+    # A flag belongs to the attempt it was filed on (flag.json is per job). Once a newer
+    # attempt has superseded the flagged one, the request is awaiting a read of the new
+    # result, not failed: only a flag on the newest attempt counts against it (th-zl3).
+    attempt_flags = [f for gid, f in flags if gid == attempt_id]
+    last_flag = max(attempt_flags, key=lambda x: x.get("at") or "") if attempt_flags else None
     last_accept = max(accepts, key=lambda x: x.get("at") or "") if accepts else None
-    attempt = _latest_attempt(group)
     checks = _checks(attempt)
     accept_current = bool(last_accept) and (not last_flag
                                             or (last_accept.get("at") or "") > (last_flag.get("at") or ""))
@@ -725,7 +731,7 @@ def lifecycle(store, group: list) -> dict:
         phase = "reopened"
     else:
         phase = "failed"
-    return {"phase": phase, "attempt": attempt.get("id") if attempt else None,
+    return {"phase": phase, "attempt": attempt_id,
             "checks": checks, "acceptance": last_accept, "flag": last_flag}
 
 

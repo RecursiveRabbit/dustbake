@@ -252,6 +252,40 @@ class TicketingTest(unittest.TestCase):
         self.assertEqual(len(self.client.closed), n_closed)
         self.assertEqual(len(self.client.reopened), n_reopened)
 
+    def test_a_flag_on_an_older_attempt_does_not_hold_a_newer_passing_attempt_back(self):
+        """th-zl3: flag.json is per job; a newer passing attempt supersedes an old flag."""
+        self.write_job("aaaaaaaaaaaa")
+        self.sweep()
+        self.assertEqual(len(self.client.created), 1)
+        self.store.add_flag("aaaaaaaaaaaa", "review: reject · reason: No output", "evans")
+        self.sweep()
+        record = json.loads((self.root / "aaaaaaaaaaaa" / "ticket.json").read_text())
+        self.assertEqual(record["phase"], "failed")
+
+        self.write_job("bbbbbbbbbbbb", status="succeeded", exit_code=0, error=None,
+                       repair_of="aaaaaaaaaaaa", repair_class="C", repair_attempt=1,
+                       repair_trigger="manual", postflight=self._passed_postflight(),
+                       created_at="2026-12-15T07:20:00-05:00",
+                       finished_at="2026-12-15T07:21:00-05:00")
+        self.sweep()
+        record = json.loads((self.root / "aaaaaaaaaaaa" / "ticket.json").read_text())
+        self.assertEqual(record["phase"], "checks_passed")
+        self.assertTrue(any("checks pass" in c["text"] for c in self.client.comments))
+        self.assertEqual(self.client.closed, [])
+
+        # a flag on the new attempt itself rejects the updated result
+        self.store.add_flag("bbbbbbbbbbbb", "review: reject · reason: Boring", "evans")
+        self.sweep()
+        record = json.loads((self.root / "aaaaaaaaaaaa" / "ticket.json").read_text())
+        self.assertEqual(record["phase"], "failed")
+
+        # and a later acceptance of that attempt closes it
+        self.store.add_acceptance("bbbbbbbbbbbb", "evans", "read the updated result and accepted")
+        self.sweep()
+        record = json.loads((self.root / "aaaaaaaaaaaa" / "ticket.json").read_text())
+        self.assertEqual(record["phase"], "achieved")
+        self.assertEqual(len(self.client.closed), 1)
+
     def test_review_reject_files_by_reason_and_grouping(self):
         """2026-12-20: review rejects route to one bead per canonical reason, not per job;
         same reason (case/whitespace folded) -> same bead + another job comment; new reason -> new bead."""

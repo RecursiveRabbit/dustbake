@@ -216,8 +216,8 @@ def _render_card(job: dict, shadow_first: set, reasons: list) -> str:
         parts.append("".join([
             '<form class="review-form" data-job="%s" data-kind="review">' % esc(job_id),
             '<label for="rating-%s">Rating</label>' % esc(job_id),
-            '<select id="rating-%s" name="rating"><option value="accept">accept</option>'
-            '<option value="reject">reject</option></select>' % esc(job_id),
+            '<select id="rating-%s" name="rating"><option value="">Choose…</option>'
+            '<option value="accept">accept</option><option value="reject">reject</option></select>' % esc(job_id),
             '<label for="reason-%s">Reason</label>' % esc(job_id),
             '<div><select id="reason-%s" name="reason">%s</select>'
             '<input id="reason-other-%s" name="reason_other" maxlength="1000" '

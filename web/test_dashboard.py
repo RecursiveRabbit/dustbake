@@ -1662,6 +1662,18 @@ class DashboardTest(unittest.TestCase):
         self.assertIn('class="review-form"', text)
         self.assertIn('class="accept-form"', text)
 
+    def test_review_rating_select_starts_empty_not_accept(self):
+        """Two model-error reviews were recorded as accept when the form defaulted to accept."""
+        jid = self._new_mock_job("rating default fixture")
+        status, body = self.request("/")
+        self.assertEqual(status, 200)
+        text = body.decode("utf-8")
+        sel = ('<select id="rating-%s" name="rating"><option value="">Choose…</option>'
+               '<option value="accept">accept</option><option value="reject">reject</option></select>' % jid)
+        self.assertIn(sel, text)
+        self.assertNotIn('<select id="rating-%s" name="rating"><option value="accept">accept</option>' % jid, text)
+        self.assertIn("if (!sel.value) { msg.textContent = 'choose accept or reject'; return; }", text)
+
     def test_rendered_page_etag_304_and_gzip(self):
         """(b) ETag/304 with If-None-Match; a write bumps the ETag; gzip when accepted."""
         jid = self._new_mock_job("etag fixture")

@@ -68,7 +68,7 @@ enum Cmd {
         #[arg(long, default_value_t = 35.0)] elev: f32,
         #[arg(long, default_value = "0,0,0")] key: String,
         #[arg(long, default_value_t = 0.08)] key_tol: f32,
-        #[arg(long, default_value = "median")] vote: String,
+        #[arg(long, default_value = "wmedian")] vote: String,
         /// x0,x1,y0,y1,z0,z1 — texels inside this box use the first usable view
         #[arg(long)] region_best: Option<String>,
         #[arg(long, default_value_t = 0.0)] jitter: f32,
@@ -86,7 +86,7 @@ enum Cmd {
         #[arg(long = "export-atlas")] export_atlas: Vec<usize>,
         #[arg(long, default_value = "0,0,0")] key: String,
         #[arg(long, default_value_t = 0.08)] key_tol: f32,
-        #[arg(long, default_value = "median")] vote: String,
+        #[arg(long, default_value = "wmedian")] vote: String,
         #[arg(long)] region_best: Option<String>,
         #[arg(long, default_value_t = 0.0)] jitter: f32,
         #[arg(long, default_value_t = 0.0)] mottle: f32,

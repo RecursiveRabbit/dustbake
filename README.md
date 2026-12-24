@@ -103,7 +103,7 @@ cube for that.
 
 ## License
 
-Hippocratic License 3.0 (core) — see `LICENSE`. This is house work: the licence says plainly
+Hippocratic License 3.0 — see `LICENSE`. This is house work: the licence says plainly
 what the software may and may not be used for, and that condition travels with every copy.
 
 ## Tracking

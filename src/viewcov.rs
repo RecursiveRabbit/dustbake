@@ -788,6 +788,10 @@ fn allocate_levels(cache: &Cache, dirs: &[usize], pinned_n: usize, gains: &[f64]
     let nlev = cache.levels.len();
     let last = nlev - 1;
     let mut levs = vec![last; dirs.len()];
+    // Pinned (forced + protected) views start at rung 0 = hero. Below, the
+    // budget shrink loop keeps pinned views at hero as long as any non-pinned
+    // panel can shrink; only when every remaining panel is pinned do the
+    // largest pinned panels step down. A pinned shot is never removed.
     for vi in 0..pinned_n.min(dirs.len()) { levs[vi] = 0; }
     let mmax = (pinned_n..dirs.len())
         .map(|vi| gains.get(vi).copied().unwrap_or(0.0).max(0.0))
@@ -1483,6 +1487,15 @@ pub fn optimize(meshes: &[Mesh], bbox: &Bbox, atlas: usize, margin: f32,
     // Phase 1: base candidate directions (golden4 + axes + fib64 + every group normal).
     let mut dirs = candidate_directions(&opt_samples, ngroups);
     // Caller-forced camera angles: exact directions, locked into the plan.
+    // Every forced view is added to pinned_ids (below), so it is locked into
+    // the order and pinned to ladder rung 0 (hero) by allocate_levels. The
+    // minimum view count becomes MIN_VIEWS.max(pinned_ids.len()): if more
+    // than MAX_VIEWS shots are forced, all of them are still kept and packed
+    // (the API caps a request at 16, the 4x4 @ 512 tile grid of the depth
+    // sheet). If the 2048x2048 budget cannot hold every pinned panel at hero
+    // size, allocate_levels shrinks non-pinned panels first and then the
+    // largest pinned panels until the set packs — forced shots are never
+    // dropped.
     let mut forced_ids: Vec<usize> = Vec::new();
     for &(az, el) in forced {
         let a = az.rem_euclid(360.0);
@@ -1974,6 +1987,30 @@ mod tests {
         let v = plan.views.iter().find(|v| v.forced).expect("forced view missing");
         assert_eq!((v.az.round() as i32, v.el.round() as i32), (180, 0));
         assert!(opt.tried.iter().any(|t| t.feasible));
+        assert!(plan.sheet_w <= 2048 && plan.sheet_h <= 2048);
+    }
+
+    #[test]
+    fn multiple_forced_views_are_all_pinned_to_the_hero_rung() {
+        // th-s3q: every forced shot is automatically a hero (rung 0) and none
+        // are dropped even when several are specified.
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("chair_geo_uv.glb");
+        let meshes = crate::geom::load(&path).expect("load chair_geo_uv.glb");
+        let bbox = fit::robust_bbox(&meshes);
+        let forced = &[(0.0f32, 89.0f32), (180.0, 0.0)];
+        let opt = optimize(&meshes, &bbox, 512, 1.2, forced);
+        let plan = &opt.plan;
+        for &(az, el) in forced {
+            let v = plan.views.iter().find(|v| v.forced
+                && (v.az - az).abs() < 1.0 && (v.el - el).abs() < 1.0)
+                .unwrap_or_else(|| panic!("forced view {az}/{el} missing from plan"));
+            // Hero rung: panel side (geometric mean of the aspect-fit rect) is
+            // HERO_SIDE up to QUANT rounding of each side.
+            let side = (v.rect.w as f32 * v.rect.h as f32).sqrt();
+            assert!((side - HERO_SIDE as f32).abs() <= QUANT as f32,
+                    "forced view {az}/{el} not at hero rung: {}x{} (side {side:.0})",
+                    v.rect.w, v.rect.h);
+        }
         assert!(plan.sheet_w <= 2048 && plan.sheet_h <= 2048);
     }
 

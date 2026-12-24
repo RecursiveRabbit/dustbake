@@ -126,7 +126,8 @@ enum Cmd {
         glb: PathBuf,
         #[arg(long, default_value_t = 8)] max_cams: usize,
         #[arg(long, default_value_t = 25.0)] min_sep: f32,
-        /// Force a camera, e.g. --view 0/0 (front) --view 180/0 (back)
+        /// Force a camera as AZ/EL (e.g. --view 0/0) or shorthand
+        /// top/bottom/front/back (repeatable)
         #[arg(long = "view")] views_forced: Vec<String>,
     },
     /// Four-assertion unit test of the UV -> sheet mapping (no GLB, no model).
@@ -142,7 +143,9 @@ enum Cmd {
         #[arg(long, default_value_t = 2048)] atlas: usize,
         #[arg(long)] graph: Option<PathBuf>,
         #[arg(long, default_value = "http://127.0.0.1:8188")] comfy: String,
-        /// Pin an important camera angle as AZ/EL (repeatable); the solver fills the rest.
+        /// Pin an important camera angle as AZ/EL or shorthand top/bottom/front/back
+        /// (repeatable); each forced shot is pinned to the hero rung and the solver fills
+        /// the rest.
         #[arg(long = "view")] views_forced: Vec<String>,
         /// Extra layout box X,Y,W,H,LABEL (repeatable), e.g. 150,180,215,193,engine.
         #[arg(long = "box")] extra_boxes: Vec<String>,
@@ -171,6 +174,38 @@ fn embed_atlas_size(cap: usize) -> usize {
 fn sheet_resolution(views: usize, cols: usize, tile: usize) -> String {
     let rows = (views + cols - 1) / cols;
     format!("{}x{}", cols * tile, rows * tile)
+}
+
+/// Parse a forced view spec for `--view`: `AZ/EL` in degrees (e.g. `0/0`), or a
+/// cardinal shorthand (`top` = 0/90, `bottom` = 0/-90, `front` = 0/0, `back` = 180/0).
+/// AZ is normalised to [0, 360); EL must be within [-90, 90].
+fn parse_view_spec(spec: &str) -> anyhow::Result<(f32, f32)> {
+    let s = spec.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "top" => return Ok((0.0, 90.0)),
+        "bottom" => return Ok((0.0, -90.0)),
+        "front" => return Ok((0.0, 0.0)),
+        "back" => return Ok((180.0, 0.0)),
+        _ => {}
+    }
+    let parts: Vec<&str> = s.split('/').collect();
+    if parts.len() != 2 {
+        anyhow::bail!("--view expects AZ/EL (e.g. 0/0) or top/bottom/front/back, got {:?}", spec);
+    }
+    let az = parts[0].trim().parse::<f32>().ok().filter(|v| v.is_finite());
+    let el = parts[1].trim().parse::<f32>().ok().filter(|v| v.is_finite());
+    match (az, el) {
+        (Some(a), Some(e)) if (-90.0..=90.0).contains(&e) => Ok((a.rem_euclid(360.0), e)),
+        _ => anyhow::bail!("--view expects AZ/EL (e.g. 0/0) or top/bottom/front/back, got {:?}", spec),
+    }
+}
+
+/// Canonical AZ/EL string recorded in run.json (no trailing `.0` on integers).
+fn view_spec_string(az: f32, el: f32) -> String {
+    fn num(v: f32) -> String {
+        if v.fract() == 0.0 { format!("{}", v as i32) } else { format!("{v}") }
+    }
+    format!("{}/{}", num(az), num(el))
 }
 
 fn angle_list(n: usize, layout: &str, elev: f32) -> Vec<(f32, f32)> {
@@ -492,10 +527,9 @@ fn main() -> Result<()> {
             let (mn, mx) = geom::bounds(&meshes);
             let centre = [(mn[0]+mx[0])/2.0, (mn[1]+mx[1])/2.0, (mn[2]+mx[2])/2.0];
             let size = (mx[0]-mn[0]).max(mx[1]-mn[1]).max(mx[2]-mn[2]);
-            let forced: Vec<(f32, f32)> = views_forced.iter().filter_map(|v| {
-                let mut it = v.split('/');
-                Some((it.next()?.trim().parse().ok()?, it.next()?.trim().parse().ok()?))
-            }).collect();
+            let forced: Vec<(f32, f32)> = views_forced.iter()
+                .map(|v| parse_view_spec(v))
+                .collect::<Result<Vec<_>>>()?;
             let (cams, unreachable) = plan::greedy(&meshes, centre, size, max_cams, min_sep, &forced);
             println!("plan: {} cameras, {} faces unreachable: {:?}", cams.len(), unreachable,
                      cams.iter().map(|(a,e)| format!("{a:.0}/{e:+.0}")).collect::<Vec<_>>());
@@ -1148,15 +1182,9 @@ fn main() -> Result<()> {
             let meshes = geom::load(&model)?;
             let (mn, mx) = geom::robust_bounds(&meshes);
             let bbox = fit::Bbox { min: mn, max: mx };
-            let forced: Vec<(f32, f32)> = views_forced.iter().map(|v| {
-                let mut it = v.split('/');
-                let az = it.next().and_then(|x| x.trim().parse::<f32>().ok());
-                let el = it.next().and_then(|x| x.trim().parse::<f32>().ok());
-                match (az, el) {
-                    (Some(a), Some(e)) => Ok((a, e)),
-                    _ => Err(anyhow::anyhow!("--view expects AZ/EL (e.g. 0/0), got {:?}", v)),
-                }
-            }).collect::<Result<Vec<_>>>()?;
+            let forced: Vec<(f32, f32)> = views_forced.iter()
+                .map(|v| parse_view_spec(v))
+                .collect::<Result<Vec<_>>>()?;
             if !forced.is_empty() {
                 println!("run: forced views {:?}", forced);
             }
@@ -1295,6 +1323,8 @@ fn main() -> Result<()> {
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
             let moss_meta = std::fs::read_to_string(out.join("moss.prompt.json")).ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+            let forced_specs: Vec<String> = forced.iter()
+                .map(|&(az, el)| view_spec_string(az, el)).collect();
             let mut report = serde_json::json!({
                 "model": model.display().to_string(), "depth": depth.display().to_string(),
                 "cameras": cams.display().to_string(), "moss": moss.display().to_string(),
@@ -1302,6 +1332,7 @@ fn main() -> Result<()> {
                 "bake_atlas": MASTER_ATLAS, "output_atlas": export_atlas,
                 "embed_atlas": embed_atlas,
                 "views": n_views, "views_requested": n,
+                "views_forced": forced_specs,
             });
             let stat_json = |st: &viewcov::PlanStats| serde_json::json!({
                 "seen": st.seen, "good": st.good, "single": st.single,
@@ -1352,6 +1383,23 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_spec_parses_az_el_and_shorthand() {
+        assert_eq!(parse_view_spec("0/0").unwrap(), (0.0, 0.0));
+        assert_eq!(parse_view_spec(" 270 / 30.5 ").unwrap(), (270.0, 30.5));
+        assert_eq!(parse_view_spec("-90/0").unwrap(), (270.0, 0.0));
+        assert_eq!(parse_view_spec("top").unwrap(), (0.0, 90.0));
+        assert_eq!(parse_view_spec("TOP").unwrap(), (0.0, 90.0));
+        assert_eq!(parse_view_spec("bottom").unwrap(), (0.0, -90.0));
+        assert_eq!(parse_view_spec("front").unwrap(), (0.0, 0.0));
+        assert_eq!(parse_view_spec("back").unwrap(), (180.0, 0.0));
+        for bad in ["", "top/0", "0", "0/0/0", "a/b", "0/91", "0/-91", "nan/0"] {
+            assert!(parse_view_spec(bad).is_err(), "{bad:?} should be rejected");
+        }
+        assert_eq!(view_spec_string(0.0, 90.0), "0/90");
+        assert_eq!(view_spec_string(22.5, -30.0), "22.5/-30");
+    }
 
     #[test]
     fn run_takes_out_as_a_positional_argument() {

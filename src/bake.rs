@@ -469,6 +469,9 @@ impl Bake {
             inside[i] = 1;
             group_of[i] = t.group;
         }
+        // Blend width in 512-texel UV units, scaled with the bake resolution so a
+        // 2048 master downsampled to 512 keeps the same edge blend width (th-bn4).
+        let blend_r: f32 = std::env::var("DUSTBAKE_BLEND_R").ok().and_then(|v| v.parse().ok()).unwrap_or(6.0 * a as f32 / 512.0);
         let mut edge_dist = vec![0u16; a * a];
         if is_blend {
             use std::collections::VecDeque;
@@ -487,7 +490,10 @@ impl Bake {
                 }
                 if boundary { d[i] = 0; q.push_back(i); }
             }
-            let edge_cap = ((32.0 * a as f32 / 512.0) as u16).max(1);
+            // The BFS must reach past the blend width so the far interior is known
+            // to be interior. Texels the BFS never visits (farther than edge_cap
+            // from any boundary) are deep interior, not edges (th-jdw).
+            let edge_cap = ((32.0 * a as f32 / 512.0) as u16).max(blend_r.ceil() as u16).max(1);
             while let Some(i) = q.pop_front() {
                 let di = d[i];
                 if di >= edge_cap { continue; }
@@ -500,7 +506,11 @@ impl Bake {
                     if d[j] > di + 1 { d[j] = di + 1; q.push_back(j); }
                 }
             }
-            for i in 0..a * a { if d[i] != u16::MAX { edge_dist[i] = d[i]; } }
+            // Unreached texels are farther than edge_cap (> r) from the boundary:
+            // they must keep the coherent owner (h = 1), not default to the average
+            // (edge_dist 0 = h 0 drew a centered block of averaged colour inside every
+            // large coplanar face: Evans review "Weird square" on 163b7aaf1424).
+            for i in 0..a * a { edge_dist[i] = if d[i] == u16::MAX { edge_cap } else { d[i] }; }
         }
         for (ti, t) in texels.iter().enumerate() {
             let in_region = self.region.map(|r| {
@@ -622,12 +632,8 @@ impl Bake {
                     }
                     Some(acc)
                 };
-                // Pixel-distance knobs are defined in 512-texel UV units and scale with
-                // the bake resolution so a 2048 master downsampled to 512 keeps the same
-                // edge blend width (th-bn4: master bake).
-                let r: f32 = std::env::var("DUSTBAKE_BLEND_R").ok().and_then(|v| v.parse().ok()).unwrap_or(6.0 * a as f32 / 512.0);
                 let i = t.y as usize * a + t.x as usize;
-                let h = ((edge_dist[i] as f32) / r).clamp(0.0, 1.0);
+                let h = ((edge_dist[i] as f32) / blend_r).clamp(0.0, 1.0);
                 let h = h * h * (3.0 - 2.0 * h);
                 match (preferred_color, avg) {
                     (Some(c), Some(av)) => Some([av[0] + (c[0]-av[0])*h, av[1] + (c[1]-av[1])*h, av[2] + (c[2]-av[2])*h]),
@@ -1146,6 +1152,42 @@ mod tests {
         assert!(n_direct > 0, "camera A should own some texels");
         assert!(n_filled > 0, "uncovered half of a coherent face must be propagated");
         assert!(r.fallback.iter().all(|&f| f == 0), "no fallback needed on a partly seen face");
+    }
+
+    #[test]
+    fn blend_far_interior_keeps_the_owner_camera_not_the_average() {
+        // Blend leans to the average only near a group boundary. Texels farther than
+        // the BFS cap from any boundary are deep interior and must keep the owner's
+        // colour; defaulting their edge distance to 0 put a centered block of averaged
+        // colour inside every large coplanar face (Evans review "Weird square",
+        // job 163b7aaf1424: seat 24x63 px and back 58x60 px at 512).
+        let m = quad_mesh();
+        let sz = 256; // edge_cap = 32*256/512 = 16 px, blend_r = 6*256/512 = 3 px
+        let tx = texels(std::slice::from_ref(&m), sz);
+        let full_depth = flat_depth(sz, |_, _| 1);
+        let mut rgb_red = vec![0u8; sz * sz * 3];
+        for px in rgb_red.chunks_mut(3) { px[0] = 255; }
+        let mut rgb_green = vec![0u8; sz * sz * 3];
+        for px in rgb_green.chunks_mut(3) { px[1] = 255; }
+        let sheet = |rgb: Vec<u8>| Sheet {
+            rgb, w: sz, h: sz,
+            rects: vec![Rect { x: 0, y: 0, w: sz, h: sz }],
+            mask: Some(vec![1u8; sz * sz]), key: [0.0, 0.0, 0.0], key_tol: 0.0,
+        };
+        let views = vec![
+            ViewRef { sheet: 0, panel: 0, cam: top_camera(1.0),
+                depth: full_depth.clone(), reg: [0., 1., 0., 1., 0., 1., 0., 1.] },
+            ViewRef { sheet: 1, panel: 0, cam: top_camera(1.0),
+                depth: full_depth, reg: [0., 1., 0., 1., 0., 1., 0., 1.] },
+        ];
+        let b = Bake { region: None, vote: Vote::Blend, jitter: 0.0,
+            sheets: vec![sheet(rgb_red), sheet(rgb_green)],
+            views, atlas: sz, depth_tol: 0.0 };
+        let r = b.run_report(&tx);
+        let center = 128usize * sz + 128;
+        let c = r.atlas[center];
+        assert!(c[1] < 1e-4, "second camera tinted the face interior at its center: {:?}", c);
+        assert!(c[0] > 0.9, "center of the face must keep owner camera A's red: {:?}", c);
     }
 
     #[test]

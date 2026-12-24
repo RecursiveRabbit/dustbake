@@ -53,11 +53,11 @@ RULES = (
     ("F", re.compile(r"moss generation failed", re.IGNORECASE)),
 )
 
-# Which classes have a mechanical, safe repair the service may attempt
-# (`web/repairs.py`).  E/D are not: they are a user's file and a CLI flag
-# respectively — the classifier says so rather than trying.  A (object out of
-# frame / scale) is resubmissible since the fitted-camera path (issue #1,
-# 9240831) landed: cameras now fit the object's own bbox across scales.
+# Which classes a mechanical retry could previously attempt.  E/D are not:
+# they are a user's file and a CLI flag respectively — the classifier says so
+# rather than trying.  A (object out of frame / scale) is resubmissible since
+# the fitted-camera path (issue #1, 9240831) landed: cameras now fit the
+# object's own bbox across scales.  The service no longer reruns automatically.
 NO_REPAIR_REASON = {
     "D": "a CLI usage error in the service's own command line — a code fix, not a retry",
     "E": "the uploaded .sculta file does not compile — the user's file, nothing mechanical to retry",

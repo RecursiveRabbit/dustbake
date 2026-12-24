@@ -20,8 +20,9 @@
 //!
 //! Panel sizing follows marginal coverage (th-kss): each candidate direction is
 //! projected through the mesh bbox for its natural aspect (capped 1:4..4:1);
-//! panel sides follow a golden (phi) ladder from a 1024 hero down to a small
-//! colour-only tail (floor 80 px, 16 px quantisation). Directions are picked
+//! panel sides follow a golden (phi) ladder from a 1024 hero down to a tail
+//! (floor 256 px = 0.25k, 16 px quantisation; th-dfe Evans review "Cameras too
+//! small": no generator render smaller than 0.25k). Directions are picked
 //! greedily by marginal certainty, then pixel area is allocated by marginal
 //! certainty per pixel; rectangles are guillotine-packed, never gridded, and a
 //! flat object may stop at two views. Shortlisted plans are re-verified at
@@ -57,8 +58,11 @@ pub const BUDGET_H: usize = 2048;
 pub const BUDGET_PX: usize = BUDGET_W * BUDGET_H;
 /// Hero panel side (geometric-mean side for non-square panels).
 pub const HERO_SIDE: usize = 1024;
-/// Smallest allowed panel side: the tail tile that only delivers colour.
-pub const MIN_SIDE: usize = 80;
+/// Smallest allowed panel side: 256 px (0.25k). Evans review 2026-12-24 on
+/// job a62297cb8ce5 ("Cameras too small"): "MOSS can't do versions that
+/// small. .25k is the smallest a render is allowed to be. Cap the minimum
+/// size." The tail tile delivers colour only, but never below 0.25k.
+pub const MIN_SIDE: usize = 256;
 /// Panel sides are multiples of this many pixels.
 pub const QUANT: usize = 16;
 /// Panel aspect (w/h) is capped to [1/MAX_ASPECT, MAX_ASPECT].
@@ -156,8 +160,8 @@ pub struct Optimization {
 // ---------------------------------------------------------------- ladder
 
 /// Panel ladder sides (geometric-mean side of a panel), hero first: 1024,
-/// 640, 400, 240, 144, 96, 80 (each ~phi below the last, quantised to 16 px,
-/// floor MIN_SIDE).
+/// 640, 400, 256 (each ~phi below the last, quantised to 16 px, floor
+/// MIN_SIDE = 256 px = 0.25k).
 pub fn ladder() -> Vec<usize> {
     let mut out = vec![HERO_SIDE];
     loop {
@@ -1032,10 +1036,10 @@ fn pack_levels(cache: &Cache, dirs: &[usize], levs: &mut [usize], pinned_n: usiz
         }
     }
     // The repair above can leave a large pool of freed pixels (and views at the
-    // 80 px floor) even while the sheet still has room.  Spend that room on the
+    // floor rung) even while the sheet still has room.  Spend that room on the
     // best objective-per-pixel rung upgrades that keep the rect set packable;
-    // stop when nothing improves.  (th-udp: 13 knurl views stuck at 80x80 with
-    // 38% of the sheet empty.)
+    // stop when nothing improves.  (th-udp: 13 knurl views stuck at the then
+    // 80x80 floor with 38% of the sheet empty.)
     loop {
         let cur_plan: Vec<(usize, usize)> = (0..dirs.len()).map(|i| (dirs[i], levs[i])).collect();
         let fcur = objective_arrays(cache, &cur_plan).3;
@@ -1964,14 +1968,17 @@ mod tests {
     fn ladder_follows_golden_ratio_with_floor_and_quantum() {
         let l = ladder();
         assert_eq!(l[0], HERO_SIDE);
-        assert!(*l.last().unwrap() >= 64 && *l.last().unwrap() <= 96, "floor {:?}", l);
+        assert_eq!(*l.last().unwrap(), MIN_SIDE, "floor rung {:?}", l);
+        // th-dfe "Cameras too small": 0.25k (256 px) is the smallest render allowed.
+        assert!(MIN_SIDE >= 256, "minimum render side below 0.25k: {}", MIN_SIDE);
+        for &side in &l { assert!(side >= 256, "ladder rung below 0.25k: {side} in {:?}", l); }
         for w in l.windows(2) {
             assert!(w[0] > w[1], "descending: {:?}", l);
             assert_eq!(w[0] % QUANT, 0); assert_eq!(w[1] % QUANT, 0);
             let ratio = w[0] as f32 / w[1] as f32;
             if w[1] != MIN_SIDE { assert!((ratio - PHI).abs() < 0.25, "ratio {ratio} in {:?}", l); }
         }
-        assert!(l.len() >= 5 && l.len() <= 10, "ladder len {}", l.len());
+        assert!(l.len() >= 4 && l.len() <= 10, "ladder len {}", l.len());
     }
 
     #[test]
@@ -2160,7 +2167,7 @@ mod tests {
         assert_eq!(plan.sheet_w % SHEET_ALIGN, 0);
         assert_eq!(plan.sheet_h % SHEET_ALIGN, 0);
         // Freed packing pixels must be re-spent on useful rungs (th-udp):
-        // no 80 px-only tails left behind while the sheet still has free room.
+        // no floor-rung-only tails left behind while the sheet still has free room.
         let free = plan.sheet_w * plan.sheet_h - plan.sheet_px;
         let tiny = plan.views.iter()
             .filter(|v| v.rect.w <= MIN_SIDE || v.rect.h <= MIN_SIDE).count();

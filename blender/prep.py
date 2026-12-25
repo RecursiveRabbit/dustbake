@@ -22,8 +22,14 @@ for o in [x for x in bpy.data.objects if x.type=='MESH']:
     bm=bmesh.new(); bm.from_mesh(o.data)
     n0=len(bm.verts)
     bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=dist)
+    # Some source GLBs carry box walls with normals+winding pointing INTO the
+    # solid (the 2026-12-25 waystation batch): the planner/bake facing tests then
+    # treat every outer face as back-facing and finish shades the mesh inside
+    # out. Recalculate consistent outward normals per welded island before the
+    # UV unwrap/export. (geom::load in Rust applies the same repair as a guard.)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     bm.to_mesh(o.data); bm.free(); o.data.update()
-    print(f'welded {n0} -> {len(o.data.vertices)} verts (dist {dist:.5f})')
+    print(f'welded {n0} -> {len(o.data.vertices)} verts (dist {dist:.5f}), normals recalculated')
 for o in [x for x in bpy.data.objects if x.type=='MESH']:
     uv=o.data.uv_layers.active
     # A box projection (UVs far outside 0..1) leaves faces overlapping: scaling it

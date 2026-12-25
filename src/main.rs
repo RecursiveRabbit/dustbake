@@ -1218,7 +1218,9 @@ fn main() -> Result<()> {
             // maximize per-texel certainty including the coherent bake's
             // one-camera-per-face rule, at the lowest pixel cost within 2048x2048.
             let pad = std::env::var("DUSTBAKE_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1.2f32);
-            let meshes = geom::load(&model)?;
+            let (meshes, orient) = geom::load_report(&model)?;
+            println!("run: orientation {}/{} welded components had inward winding and were flipped (th-orient)",
+                     orient.flipped, orient.components);
             let (mn, mx) = geom::robust_bounds(&meshes);
             let bbox = fit::Bbox { min: mn, max: mx };
             let forced: Vec<(f32, f32)> = views_forced.iter()
@@ -1402,6 +1404,9 @@ fn main() -> Result<()> {
             if !extra_box_json.is_empty() {
                 report["extra_boxes"] = serde_json::Value::Array(extra_box_json.clone());
             }
+            report["orientation"] = serde_json::json!({
+                "components": orient.components, "flipped": orient.flipped,
+            });
             report["view_plan"] = serde_json::json!({
                 "template": plan.template, "sheet": [plan.sheet_w, plan.sheet_h],
                 "px": plan.sheet_px, "objective": plan.objective,

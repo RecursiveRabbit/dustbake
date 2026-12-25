@@ -37,23 +37,65 @@ for o in ms: o.data.materials.clear(); o.data.materials.append(m)
 bpy.ops.export_scene.gltf(filepath=os.path.join(WS,D,'model_textured.glb'), export_format='GLB')
 print('FINISH: wrote', os.path.join(D,'model_textured.glb'))
 
-# Robust bbox: sample the mesh vertices, keep the dense core (median + 8*median
-# distance) so a stray part cannot inflate the frame and empty the render.
-pts=[]
+# Robust bbox: connected components (parts) vote once each, not per vertex
+# (th-p9a: 1396 lettering vertices inside a 1780-vertex freight pod collapsed
+# the frame onto the lettering). A part joins the core when its AABB overlaps
+# the core or sits within 4x its own diagonal; a tiny far outlier is dropped.
+pts=[]; comps=[]
 for o in ms:
-    vs=o.data.vertices
-    stride=max(1, len(vs)//200000)
-    mw=o.matrix_world
-    for i in range(0, len(vs), stride):
-        p=mw @ vs[i].co
-        pts.append((p.x,p.y,p.z))
+    vs=o.data.vertices; nv=len(vs); mw=o.matrix_world
+    if nv == 0: continue
+    parent=list(range(nv))
+    def find(x):
+        while parent[x] != x:
+            parent[x]=parent[parent[x]]; x=parent[x]
+        return x
+    def union(a,b):
+        ra=find(a); rb=find(b)
+        if ra != rb: parent[rb]=ra
+    edges=o.data.edges
+    if len(edges):
+        for e in edges: union(e.vertices[0], e.vertices[1])
+    elif len(o.data.polygons):
+        for poly in o.data.polygons:
+            pv=poly.vertices
+            if len(pv) > 1:
+                for k in pv[1:]: union(pv[0], k)
+    else:
+        for k in range(1, nv): union(0, k)
+    by_root={}
+    base=len(pts)
+    for i, v in enumerate(vs):
+        p=mw @ v.co
+        idx=len(pts); pts.append((p.x,p.y,p.z))
+        by_root.setdefault(find(i), []).append(idx)
+    for idxs in by_root.values():
+        comps.append(idxs)
 arr=np.asarray(pts, dtype=np.float64)
-if len(arr) >= 16:
-    med=np.median(arr, axis=0)
-    d=np.linalg.norm(arr-med, axis=1)
-    md=float(np.median(d))
-    core=arr[d <= md*8.0] if md>0 else arr
-    if len(core) < 8: core=arr
+def _bounds_of(ids):
+    a=arr[ids]
+    return a.min(axis=0), a.max(axis=0)
+if len(arr) >= 16 and comps:
+    boxes=[_bounds_of(c) for c in comps]
+    def _diag(box):
+        return float(np.linalg.norm(box[1]-box[0]))
+    def _gap(a,b):
+        # Symmetric AABB gap: 0 when the boxes overlap on an axis.
+        d=np.maximum(0.0, np.maximum(b[0]-a[1], a[0]-b[1]))
+        return float(np.linalg.norm(d))
+    main_i=max(range(len(comps)), key=lambda i: _diag(boxes[i]))
+    keep={main_i}; core_mn, core_mx = boxes[main_i]
+    changed=True
+    while changed:
+        changed=False
+        for i, box in enumerate(boxes):
+            if i in keep: continue
+            tol=4.0*max(_diag(box), 1e-6)
+            if _gap((core_mn, core_mx), box) <= tol:
+                keep.add(i)
+                core_mn=np.minimum(core_mn, box[0]); core_mx=np.maximum(core_mx, box[1])
+                changed=True
+    core=np.concatenate([arr[comps[i]] for i in sorted(keep)], axis=0) if keep else arr
 else:
     core=arr
 raw_min=arr.min(axis=0); raw_max=arr.max(axis=0)

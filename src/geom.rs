@@ -52,7 +52,110 @@ fn xform(p: [f32; 3], m: &[[f32; 4]; 4]) -> [f32; 3] {
     ]
 }
 
-pub fn load(path: &std::path::Path) -> Result<Vec<Mesh>> {
+/// Result of `orient_outward`: welded connected components examined and how
+/// many had inward winding (flipped to outward).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OrientReport {
+    pub components: usize,
+    pub flipped: usize,
+}
+
+/// Repair inward face winding (and vertex normals) per welded connected
+/// component. Some exported GLBs — the 2026-12-25 space-station batch —
+/// carry box walls with normals and winding pointing INTO the box; the
+/// planner/bake facing tests then treat every outer face as back-facing,
+/// plans collapse to 3 views and the bake paints <1% of texels. Weld positions
+/// so UV/normal seams stay one component (a face-split box is one component),
+/// then flip any component whose area-weighted `(centroid - component centre) .
+/// face normal` sum is strongly negative. Open single-sided sheets (letters)
+/// sum to ~0 and are left alone.
+pub fn orient_outward(meshes: &mut [Mesh]) -> OrientReport {
+    let mut rep = OrientReport::default();
+    for m in meshes.iter_mut() {
+        let n = m.positions.len();
+        if n == 0 || m.indices.is_empty() { continue; }
+        let (mut mn, mut mx) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for p in &m.positions { for k in 0..3 { mn[k] = mn[k].min(p[k]); mx[k] = mx[k].max(p[k]); } }
+        let diag = ((mx[0]-mn[0]).powi(2) + (mx[1]-mn[1]).powi(2) + (mx[2]-mn[2]).powi(2)).sqrt().max(1e-9);
+        let eps = (diag as f64 * 1e-5).max(1e-6);
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x { parent[x] = parent[parent[x]]; x = parent[x]; }
+            x
+        }
+        fn unite(parent: &mut [usize], a: usize, b: usize) {
+            let ra = find(parent, a); let rb = find(parent, b);
+            if ra != rb { parent[rb] = ra; }
+        }
+        let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
+        for (i, p) in m.positions.iter().enumerate() {
+            let key = ((p[0] as f64 / eps).round() as i64,
+                       (p[1] as f64 / eps).round() as i64,
+                       (p[2] as f64 / eps).round() as i64);
+            if let Some(&first) = weld.get(&key) { unite(&mut parent, first, i); }
+            else { weld.insert(key, i); }
+        }
+        for t in &m.indices {
+            let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            if a < n && b < n && c < n { unite(&mut parent, a, b); unite(&mut parent, a, c); }
+        }
+        // signed (centroid-centre)·normal and absolute sums per component
+        let mut signed: HashMap<usize, f64> = HashMap::new();
+        let mut abs_sum: HashMap<usize, f64> = HashMap::new();
+        let mut vsum: HashMap<usize, [f64; 3]> = HashMap::new();
+        let mut vcnt: HashMap<usize, f64> = HashMap::new();
+        for (i, p) in m.positions.iter().enumerate() {
+            let r = find(&mut parent, i);
+            let e = vsum.entry(r).or_insert([0.0; 3]);
+            for k in 0..3 { e[k] += p[k] as f64; }
+            *vcnt.entry(r).or_insert(0.0) += 1.0;
+        }
+        for t in &m.indices {
+            let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            if a >= n || b >= n || c >= n { continue; }
+            let r = find(&mut parent, a);
+            let (p0, p1, p2) = (m.positions[a], m.positions[b], m.positions[c]);
+            let e1 = [p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2]];
+            let e2 = [p2[0]-p0[0], p2[1]-p0[1], p2[2]-p0[2]];
+            let g = [e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0]];
+            let gc = [((p0[0]+p1[0]+p2[0]) / 3.0) as f64,
+                      ((p0[1]+p1[1]+p2[1]) / 3.0) as f64,
+                      ((p0[2]+p1[2]+p2[2]) / 3.0) as f64];
+            let centre = { let s = vsum[&r]; let c = vcnt[&r]; [s[0]/c, s[1]/c, s[2]/c] };
+            let d = (gc[0]-centre[0]) * g[0] as f64 + (gc[1]-centre[1]) * g[1] as f64 + (gc[2]-centre[2]) * g[2] as f64;
+            *signed.entry(r).or_insert(0.0) += d;
+            *abs_sum.entry(r).or_insert(0.0) += d.abs();
+        }
+        // decide flips
+        let mut flip_root: HashMap<usize, bool> = HashMap::new();
+        for (&r, &sgn) in &signed {
+            let abs = abs_sum.get(&r).copied().unwrap_or(0.0);
+            let flip = abs > 0.0 && sgn < -0.05 * abs;
+            flip_root.insert(r, flip);
+            rep.components += 1;
+            if flip { rep.flipped += 1; }
+        }
+        if rep.flipped == 0 { continue; }
+        // flip winding of triangles in flipped components
+        let mut flip_vert = vec![false; n];
+        for i in 0..n {
+            let r = find(&mut parent, i);
+            if flip_root.get(&r).copied().unwrap_or(false) { flip_vert[i] = true; }
+        }
+        for t in m.indices.iter_mut() {
+            let r = find(&mut parent, t[0] as usize);
+            if flip_root.get(&r).copied().unwrap_or(false) { t.swap(1, 2); }
+        }
+        if m.normals.len() == n {
+            for (i, nv) in m.normals.iter_mut().enumerate() {
+                if flip_vert[i] { *nv = [-nv[0], -nv[1], -nv[2]]; }
+            }
+        }
+    }
+    rep
+}
+
+pub fn load_report(path: &std::path::Path) -> Result<(Vec<Mesh>, OrientReport)> {
     let (doc, buffers, _images) = gltf::import(path).with_context(|| format!("import {}", path.display()))?;
     let mut out = Vec::new();
     for node in doc.nodes() {
@@ -113,8 +216,17 @@ pub fn load(path: &std::path::Path) -> Result<Vec<Mesh>> {
     }
     // Packing rewrites UVs, which puts the atlas in a space no renderer knows.
     // Off by default; opt in only when exporting a GLB with the packed UVs.
+    let orient = orient_outward(&mut out);
+    if orient.flipped > 0 {
+        eprintln!("orientation: flipped {} of {} welded component(s) with inward winding/normals",
+                  orient.flipped, orient.components);
+    }
     if std::env::var("DUSTBAKE_PACK").ok().as_deref() == Some("1") { pack_uvs(&mut out); }
-    Ok(out)
+    Ok((out, orient))
+}
+
+pub fn load(path: &std::path::Path) -> Result<Vec<Mesh>> {
+    Ok(load_report(path)?.0)
 }
 
 /// sculta unwraps each part into its own 0..1 chart. Overlapping charts make the atlas a
@@ -388,6 +500,62 @@ mod tests {
         ];
         Mesh { name: "box".into(), positions: p.to_vec(), uvs: vec![[0.0,0.0]; 8],
                normals: Vec::new(), indices, low_priority: false }
+    }
+
+    #[test]
+    fn orient_outward_flips_inverted_box_and_leaves_open_sheets_alone() {
+        let outward = box_mesh_at([0.0, 0.0, 0.0], [2.0, 1.0, 3.0]);
+        let mut m1 = vec![outward.clone()];
+        let r1 = orient_outward(&mut m1);
+        // box_mesh_at winding: compute whether it is already outward; either way the
+        // repaired mesh must agree with the outward test and stay unchanged if already out.
+        assert_eq!(r1.components, 1);
+        let mut inverted = outward.clone();
+        for t in inverted.indices.iter_mut() { t.swap(1, 2); }
+        inverted.normals = Vec::new();
+        let mut m2 = vec![inverted];
+        let r2 = orient_outward(&mut m2);
+        assert_eq!(r2.flipped, if r1.flipped == 0 { 1 } else { 0 },
+                   "exactly one of the pair is inward and must be flipped");
+        assert_eq!(m2[0].indices, m1[0].indices, "repaired winding matches outward box");
+        // open single triangle: ambiguous orientation, must not be flipped
+        let sheet = Mesh { name: "sheet".into(), positions: vec![[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0]],
+            uvs: vec![[0.0,0.0],[1.0,0.0],[0.0,1.0]], normals: Vec::new(), indices: vec![[0,1,2]], low_priority: false };
+        let idx0 = sheet.indices.clone();
+        let mut m3 = vec![sheet];
+        orient_outward(&mut m3);
+        assert_eq!(m3[0].indices, idx0, "open sheet left as authored");
+    }
+
+    #[test]
+    fn orient_outward_flips_normals_with_winding() {
+        let mut box2 = box_mesh_at([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        // build outward normals for box_mesh_at by checking its own orientation first
+        let mut probe = vec![box2.clone()];
+        let already = orient_outward(&mut probe).flipped == 0;
+        box2.indices = probe[0].indices.clone();
+        let n = box2.positions.len();
+        let flip_all = !already;
+        let mut normals: Vec<[f32;3]> = vec![[0.0,0.0,0.0]; n];
+        // normals consistent with current (possibly inward) winding
+        for t in &box2.indices {
+            let (p0,p1,p2)=(box2.positions[t[0] as usize],box2.positions[t[1] as usize],box2.positions[t[2] as usize]);
+            let e1=[p1[0]-p0[0],p1[1]-p0[1],p1[2]-p0[2]]; let e2=[p2[0]-p0[0],p2[1]-p0[1],p2[2]-p0[2]];
+            let g=[e1[1]*e2[2]-e1[2]*e2[1],e1[2]*e2[0]-e1[0]*e2[2],e1[0]*e2[1]-e1[1]*e2[0]];
+            for &i in t { normals[i as usize] = g; }
+        }
+        let before = normals.clone();
+        box2.normals = normals;
+        let mut m = vec![box2];
+        let rep = orient_outward(&mut m);
+        if flip_all { assert_eq!(rep.flipped, 1); } else { assert_eq!(rep.flipped, 0); }
+        // after repair normals point outward (away from box centre (0.5,0.5,0.5))
+        for (i, nv) in m[0].normals.iter().enumerate() {
+            let p = m[0].positions[i];
+            let d = (p[0]-0.5)*nv[0] + (p[1]-0.5)*nv[1] + (p[2]-0.5)*nv[2];
+            assert!(d > 0.0, "normal at vertex {i} should point away from centre after repair (was {})",
+                    before[i][0] + before[i][1] + before[i][2]);
+        }
     }
 
     #[test]

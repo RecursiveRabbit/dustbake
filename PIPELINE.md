@@ -94,6 +94,32 @@ These were each discovered by breaking them. A change that violates one is a bug
    textures with `view_transform='Standard'`: AgX desaturates vivid albedo toward grey
    and reads as a bake fault.
 
+7. **Face winding must point outward.** The planner and the bake derive facing from
+   triangle winding (geometric normal); a mesh whose box walls are wound inward makes
+   every outer face look back-facing: the planner sees ~1% of its samples, picks 3–5
+   cameras and cert≈0.01, and the bake paints <1% of texels (everything else smear /
+   fallback) — the 2026-12-25 waystation batch (14/20 command_tower parts, 50/53 dock
+   parts, 4/5 freight_pod parts fully inverted; old assets 90% outward). Two layers
+   repair it: `blender/prep.py` calls `bmesh.ops.recalc_face_normals` after welding,
+   and Rust `geom::orient_outward` (run inside `geom::load_report`) welds each mesh's
+   positions, flips any connected component whose area-weighted `(centroid − centre)·normal`
+   sum is strongly negative (open sheets sum ≈0 and are left alone), and flips
+   vertex normals with the winding. `run.json.orientation` records
+   `{components, flipped}`; the run log prints `run: orientation F/C ...`. Measured on
+   command_tower: seen 3,195 → 109,499 samples, group targets 0/1 → 20/22, cert
+   0.008 → 0.456; freight_tug 8,908 → 190,878, cert 0.028 → 0.534; freight_pod_01
+   1,364 → 190,660, cert 0.003 → 0.573.
+
+8. **Bounds vote per welded component, never per vertex (th-p9a).** `geom::robust_bounds`
+   / `finish.py` cluster one AABB per welded connected component and trim only a
+   far outlier cluster; overlapping/adjacent parts keep the raw union. A dense 1396-vertex
+   "authority lettering" mesh on a 96-vertex freight pod was 78% of vertices and 0.2% of
+   area, so the old median+8·md rule collapsed the frame onto the lettering (0.58 m of a
+   2.21 m pod; pods 00–04 and partly freight_tug 2.55 of 5.47 m went out of frame /
+   zoomed onto the end plate). `run.json.fit.raw_bbox` vs `fit.bbox` and
+   `finish.raw_bbox` show the ratio; master #66/#67 keeps 2.163 m on the pods and 5.375 m
+   on the tug (ratio 1.00 across the batch).
+
 ## Vote modes
 
 | mode | rule | character |
@@ -191,6 +217,7 @@ Wall clock ~140 s, of which MOSS is ~110 s. The log prints, in order:
 
     PREP_DONE
     run: mesh out/<name>/model_uv.glb
+    run: orientation F/C welded components had inward winding and were flipped (th-orient)
     views: 16 cameras, N parts, object X m, sheet 2048x2048 -> out/<name>/depth.png
     moss: got out/<name>/moss.png 108.3 s
     coverage: N direct texels (35-45%), max 9 votes

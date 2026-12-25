@@ -277,7 +277,7 @@ pub fn robust_bounds(meshes: &[Mesh]) -> ([f32; 3], [f32; 3]) {
 
 #[cfg(test)]
 mod tests {
-    use super::is_low_priority_name;
+    use super::*;
 
     #[test]
     fn low_priority_names_follow_the_input_convention() {

@@ -80,7 +80,8 @@ if len(arr) >= 16 and comps:
     def _diag(box):
         return float(np.linalg.norm(box[1]-box[0]))
     def _gap(a,b):
-        d=np.maximum(0.0, np.maximum(a[1]-b[0], b[1]-a[0]))
+        # Symmetric AABB gap: 0 when the boxes overlap on an axis.
+        d=np.maximum(0.0, np.maximum(b[0]-a[1], a[0]-b[1]))
         return float(np.linalg.norm(d))
     main_i=max(range(len(comps)), key=lambda i: _diag(boxes[i]))
     keep={main_i}; core_mn, core_mx = boxes[main_i]

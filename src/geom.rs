@@ -323,15 +323,15 @@ mod tests {
             uvs: vec![[0.0, 0.0]; 600], normals: Vec::new(), indices: letter_idx,
             low_priority: false };
         let outlier = box_mesh_at([100.0, 100.0, 100.0], [100.1, 100.1, 100.1]);
-        let meshes = vec![body, lettering, outlier];
-        let (mn, mx) = robust_bounds(&meshes);
-        assert!((mn[0] - (-1.0)).abs() < 1e-4 && (mx[0] - 1.0).abs() < 1e-4,
-                "lettering outvoted the body / outlier leaked: {mn:?}..{mx:?}");
         // Same shape as one joined mesh with disconnected lettering islands.
         let mut joined = box_mesh_at([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]);
         let base = joined.positions.len() as u32;
         joined.positions.extend_from_slice(&lettering.positions);
         joined.indices.extend(lettering.indices.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+        let meshes = vec![body, lettering, outlier.clone()];
+        let (mn, mx) = robust_bounds(&meshes);
+        assert!((mn[0] - (-1.0)).abs() < 1e-4 && (mx[0] - 1.0).abs() < 1e-4,
+                "lettering outvoted the body / outlier leaked: {mn:?}..{mx:?}");
         let (mn2, mx2) = robust_bounds(&[joined, outlier]);
         assert!((mn2[0] - (-1.0)).abs() < 1e-4 && (mx2[0] - 1.0).abs() < 1e-4,
                 "joined-mesh components not separated: {mn2:?}..{mx2:?}");

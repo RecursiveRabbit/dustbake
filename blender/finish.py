@@ -37,10 +37,10 @@ for o in ms: o.data.materials.clear(); o.data.materials.append(m)
 bpy.ops.export_scene.gltf(filepath=os.path.join(WS,D,'model_textured.glb'), export_format='GLB')
 print('FINISH: wrote', os.path.join(D,'model_textured.glb'))
 
-# Robust bbox: connected components (parts) vote once each, not per vertex
-# (th-p9a: 1396 lettering vertices inside a 1780-vertex freight pod collapsed
-# the frame onto the lettering). A part joins the core when its AABB overlaps
-# the core or sits within 4x its own diagonal; a tiny far outlier is dropped.
+# Robust bbox: welded connected components (parts) vote once each, then AABB
+# adjacency clusters keep the main union and trim only far outlier clusters
+# (th-p9a: 1396 lettering vertices on a 1780-vertex freight pod collapsed the
+# frame onto the lettering). Shared rule with src/geom.rs.
 pts=[]; comps=[]
 for o in ms:
     vs=o.data.vertices; nv=len(vs); mw=o.matrix_world
@@ -53,6 +53,14 @@ for o in ms:
     def union(a,b):
         ra=find(a); rb=find(b)
         if ra != rb: parent[rb]=ra
+    world=[]
+    weld={}
+    for i, v in enumerate(vs):
+        p=mw @ v.co
+        world.append((p.x,p.y,p.z))
+        key=(round(p.x/1e-5), round(p.y/1e-5), round(p.z/1e-5))
+        if key in weld: union(weld[key], i)
+        else: weld[key]=i
     edges=o.data.edges
     if len(edges):
         for e in edges: union(e.vertices[0], e.vertices[1])
@@ -64,38 +72,71 @@ for o in ms:
     else:
         for k in range(1, nv): union(0, k)
     by_root={}
-    base=len(pts)
-    for i, v in enumerate(vs):
-        p=mw @ v.co
-        idx=len(pts); pts.append((p.x,p.y,p.z))
+    for i, p in enumerate(world):
+        idx=len(pts); pts.append(p)
         by_root.setdefault(find(i), []).append(idx)
-    for idxs in by_root.values():
-        comps.append(idxs)
+    for idxs in by_root.values(): comps.append(idxs)
 arr=np.asarray(pts, dtype=np.float64)
 def _bounds_of(ids):
     a=arr[ids]
     return a.min(axis=0), a.max(axis=0)
+bounds_info=None
 if len(arr) >= 16 and comps:
     boxes=[_bounds_of(c) for c in comps]
-    def _diag(box):
-        return float(np.linalg.norm(box[1]-box[0]))
+    def _ext(box): return box[1]-box[0]
+    def _diag(box): return float(np.linalg.norm(_ext(box)))
+    def _maxext(box): return float(np.max(_ext(box)))
+    def _volume(box):
+        e=np.maximum(_ext(box), 1e-9)
+        return float(e[0]*e[1]*e[2])
     def _gap(a,b):
-        # Symmetric AABB gap: 0 when the boxes overlap on an axis.
-        d=np.maximum(0.0, np.maximum(b[0]-a[1], a[0]-b[1]))
-        return float(np.linalg.norm(d))
-    main_i=max(range(len(comps)), key=lambda i: _diag(boxes[i]))
-    keep={main_i}; core_mn, core_mx = boxes[main_i]
-    changed=True
-    while changed:
-        changed=False
-        for i, box in enumerate(boxes):
-            if i in keep: continue
-            tol=4.0*max(_diag(box), 1e-6)
-            if _gap((core_mn, core_mx), box) <= tol:
-                keep.add(i)
-                core_mn=np.minimum(core_mn, box[0]); core_mx=np.maximum(core_mx, box[1])
-                changed=True
-    core=np.concatenate([arr[comps[i]] for i in sorted(keep)], axis=0) if keep else arr
+        # symmetric Chebyshev AABB gap: max over axes, 0 when boxes overlap
+        return float(np.max(np.maximum(0.0, np.maximum(b[0]-a[1], a[0]-b[1]))))
+    def _ubox(a,b):
+        return np.minimum(a[0],b[0]), np.maximum(a[1],b[1])
+    main_i=max(range(len(comps)), key=lambda i: (_volume(boxes[i]), _diag(boxes[i])))
+    tol=0.05*_maxext(boxes[main_i])
+    nc=len(comps); cpar=list(range(nc))
+    def cfind(x):
+        while cpar[x] != x:
+            cpar[x]=cpar[cpar[x]]; x=cpar[x]
+        return x
+    def cunion(a,b):
+        ra=cfind(a); rb=cfind(b)
+        if ra != rb: cpar[rb]=ra
+    for i in range(nc):
+        for j in range(i+1, nc):
+            if _gap(boxes[i], boxes[j]) <= tol: cunion(i,j)
+    groups={}
+    for i in range(nc): groups.setdefault(cfind(i), []).append(i)
+    main_root=cfind(main_i)
+    kept=list(groups.get(main_root, [main_i]))
+    core_min, core_max = boxes[main_i]
+    for i in kept:
+        if i != main_i:
+            core_min, core_max = _ubox((core_min,core_max), boxes[i])
+    others=sorted([ids for r,ids in groups.items() if r != main_root], key=lambda ids: ids[0])
+    while others:
+        changed=False; rest=[]
+        for ids in others:
+            gb=boxes[ids[0]]
+            for i in ids[1:]: gb=_ubox(gb, boxes[i])
+            outlier=max(0.5*_diag((core_min,core_max)), 4.0*tol)
+            if _gap((core_min,core_max), gb) <= outlier:
+                kept.extend(ids); core_min, core_max = _ubox((core_min,core_max), gb); changed=True
+            else:
+                rest.append(ids)
+        others=rest
+        if not changed or not others: break
+    core=np.concatenate([arr[comps[i]] for i in sorted(set(kept))], axis=0) if kept else arr
+    raw_min=arr.min(axis=0); raw_max=arr.max(axis=0)
+    bounds_info={
+        'raw_size': [float(x) for x in (raw_max-raw_min)],
+        'kept_size': [float(core_max[k]-core_min[k]) for k in range(3)],
+        'parts': nc, 'clusters': len(groups), 'kept_parts': len(set(kept)),
+        'dropped_parts': nc-len(set(kept)),
+    }
+    print('FINISH_BOUNDS', bounds_info)
 else:
     core=arr
 raw_min=arr.min(axis=0); raw_max=arr.max(axis=0)
@@ -212,6 +253,7 @@ finish_meta={
     'bbox': {'min':[float(x) for x in mn], 'max':[float(x) for x in mx], 'size': float(size),
              'center':[float(ctr.x), float(ctr.y), float(ctr.z)]},
     'raw_bbox': {'min':[float(x) for x in raw_min], 'max':[float(x) for x in raw_max], 'size': float(raw_size)},
+    'bounds': bounds_info,
     'margin': MARGIN, 'policy': POLICY,
     'clip': {'start': clip_start, 'end': clip_end, 'distance': dist},
     'views': view_meta,

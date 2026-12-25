@@ -1344,6 +1344,7 @@ fn main() -> Result<()> {
                 let m = geom::load(&model).ok()?;
                 let bbox = fit::robust_bbox(&m);
                 let raw = fit::raw_bbox(&m);
+                let br = geom::robust_bounds_report(&m);
                 let camv: serde_json::Value = std::fs::read_to_string(&cams).ok()
                     .and_then(|t| serde_json::from_str(&t).ok())?;
                 let margin: f32 = std::env::var("DUSTBAKE_PAD").ok()
@@ -1351,6 +1352,11 @@ fn main() -> Result<()> {
                 Some(serde_json::json!({
                     "bbox": {"min": bbox.min, "max": bbox.max, "center": bbox.center(), "size": bbox.size()},
                     "raw_bbox": {"min": raw.min, "max": raw.max},
+                    "bounds": {
+                        "raw_size": raw.size(), "kept_size": bbox.size(),
+                        "parts": br.parts, "clusters": br.clusters,
+                        "kept_parts": br.kept_parts, "dropped_parts": br.dropped_parts,
+                    },
                     "margin": margin,
                     "policy": fit::ASPECT_POLICY,
                     "cameras": camv,

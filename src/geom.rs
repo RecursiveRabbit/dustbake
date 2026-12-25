@@ -1,5 +1,6 @@
 //! GLB loading: every primitive becomes a triangle list with its own UVs.
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use gltf::mesh::Mode;
 
 #[derive(Clone, Debug, Default)]
@@ -177,17 +178,45 @@ pub fn bounds(meshes: &[Mesh]) -> ([f32; 3], [f32; 3]) {
     (mn, mx)
 }
 
-/// Bounds of the object: connected components (parts) vote once each, not per
-/// vertex. A stray part far from the rest (an aerial model with an outlier, a
-/// forgotten helper object) is trimmed only when its AABB gap from the core is
-/// larger than a few of its own sizes; parts whose AABBs overlap or sit close
-/// stay in the union (th-p9a: 1396 lettering vertices inside a 1780-vertex
-/// freight pod must not collapse the frame onto the lettering).
-pub fn robust_bounds(meshes: &[Mesh]) -> ([f32; 3], [f32; 3]) {
-    let total: usize = meshes.iter().map(|m| m.positions.len()).sum();
-    if total < 16 { return bounds(meshes); }
+/// Bounds report for the object: raw union, kept union, and cluster counts
+/// (th-p9a). Kept bounds come from welded connected components clustered by
+/// AABB adjacency — see `robust_bounds_report`.
+#[derive(Clone, Debug)]
+pub struct BoundsReport {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    pub raw_min: [f32; 3],
+    pub raw_max: [f32; 3],
+    pub parts: usize,
+    pub clusters: usize,
+    pub kept_parts: usize,
+    pub dropped_parts: usize,
+}
 
-    // One AABB per connected vertex component per mesh.
+/// Bounds of the object: welded connected components (parts) vote once each,
+/// not per vertex. A stray part far from the rest (an aerial model with an
+/// outlier, a forgotten helper object) is trimmed only when its cluster is an
+/// outlier vs the kept union; parts whose boxes overlap or sit within 5% of the
+/// largest part's extent stay in the union (th-p9a: 1396 lettering vertices on
+/// a 96-vertex freight pod must not collapse the frame onto the lettering).
+pub fn robust_bounds(meshes: &[Mesh]) -> ([f32; 3], [f32; 3]) {
+    let r = robust_bounds_report(meshes);
+    (r.min, r.max)
+}
+
+pub fn robust_bounds_report(meshes: &[Mesh]) -> BoundsReport {
+    let raw = bounds(meshes);
+    let empty = |parts: usize, clusters: usize, kept: usize| BoundsReport {
+        min: raw.0, max: raw.1, raw_min: raw.0, raw_max: raw.1,
+        parts, clusters, kept_parts: kept, dropped_parts: parts.saturating_sub(kept),
+    };
+    let total: usize = meshes.iter().map(|m| m.positions.len()).sum();
+    if total == 0 { return empty(0, 0, 0); }
+
+    // One AABB per welded connected vertex component per mesh. UV/normal seams
+    // split vertices in glTF; weld positions on a 1e-5 grid before unioning
+    // triangles so a face-split box is one part and lettering glyphs are a few
+    // parts, not hundreds of face fragments.
     let mut comps: Vec<([f32; 3], [f32; 3])> = Vec::new();
     for m in meshes {
         let n = m.positions.len();
@@ -201,6 +230,14 @@ pub fn robust_bounds(meshes: &[Mesh]) -> ([f32; 3], [f32; 3]) {
             let ra = find(parent, a);
             let rb = find(parent, b);
             if ra != rb { parent[rb] = ra; }
+        }
+        let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
+        for (i, p) in m.positions.iter().enumerate() {
+            let key = ((p[0] as f64 / 1e-5).round() as i64,
+                       (p[1] as f64 / 1e-5).round() as i64,
+                       (p[2] as f64 / 1e-5).round() as i64);
+            if let Some(&first) = weld.get(&key) { unite(&mut parent, first, i); }
+            else { weld.insert(key, i); }
         }
         if m.indices.is_empty() {
             for i in 1..n { unite(&mut parent, 0, i); }
@@ -221,25 +258,33 @@ pub fn robust_bounds(meshes: &[Mesh]) -> ([f32; 3], [f32; 3]) {
         }
         for e in local.into_iter().flatten() { comps.push(e); }
     }
-    if comps.is_empty() { return bounds(meshes); }
+    if comps.is_empty() { return empty(0, 0, 0); }
+    if comps.len() == 1 { return empty(1, 1, 1); }
 
-    fn diag(b: &([f32; 3], [f32; 3])) -> f64 {
-        let mut s = 0.0f64;
-        for k in 0..3 {
-            let d = (b.1[k] - b.0[k]) as f64;
-            s += d * d;
-        }
-        s.sqrt()
+    fn extents(b: &([f32; 3], [f32; 3])) -> [f64; 3] {
+        [0, 1, 2].map(|k| (b.1[k] - b.0[k]) as f64)
     }
+    fn diag(b: &([f32; 3], [f32; 3])) -> f64 {
+        let e = extents(b);
+        (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt()
+    }
+    fn max_ext(b: &([f32; 3], [f32; 3])) -> f64 {
+        extents(b).into_iter().fold(0.0f64, f64::max)
+    }
+    fn volume(b: &([f32; 3], [f32; 3])) -> f64 {
+        let e = extents(b);
+        e[0].max(1e-9) * e[1].max(1e-9) * e[2].max(1e-9)
+    }
+    // Interval gap per axis, then Chebyshev (max axis) gap: 0 when boxes overlap.
     fn gap(a: &([f32; 3], [f32; 3]), b: &([f32; 3], [f32; 3])) -> f64 {
-        let mut s = 0.0f64;
+        let mut g = 0.0f64;
         for k in 0..3 {
             let d = if a.1[k] < b.0[k] { (b.0[k] - a.1[k]) as f64 }
                     else if b.1[k] < a.0[k] { (a.0[k] - b.1[k]) as f64 }
                     else { 0.0 };
-            s += d * d;
+            g = g.max(d);
         }
-        s.sqrt()
+        g
     }
     fn union(a: ([f32; 3], [f32; 3]), b: &([f32; 3], [f32; 3])) -> ([f32; 3], [f32; 3]) {
         let mut out = a;
@@ -250,29 +295,71 @@ pub fn robust_bounds(meshes: &[Mesh]) -> ([f32; 3], [f32; 3]) {
         out
     }
 
-    // Start from the biggest part (by AABB diagonal), then absorb components
-    // that overlap it or are within a few part-diagonals. Vertex count is
-    // deliberately irrelevant: dense lettering cannot outvote the body.
+    // Main part = largest bbox volume (tie: diagonal); vertex count is irrelevant.
     let main_i = comps.iter().enumerate()
-        .max_by(|(_, a), (_, b)| diag(a).total_cmp(&diag(b)))
+        .max_by(|(_, a), (_, b)| {
+            volume(a).total_cmp(&volume(b)).then_with(|| diag(a).total_cmp(&diag(b)))
+        })
         .map(|(i, _)| i).unwrap();
-    let mut kept = vec![false; comps.len()];
-    kept[main_i] = true;
+    let tol = 0.05 * max_ext(&comps[main_i]);
+    let nc = comps.len();
+    let mut cparent: Vec<usize> = (0..nc).collect();
+    fn cfind(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x { parent[x] = parent[parent[x]]; x = parent[x]; }
+        x
+    }
+    fn cunite(parent: &mut [usize], a: usize, b: usize) {
+        let ra = cfind(parent, a);
+        let rb = cfind(parent, b);
+        if ra != rb { parent[rb] = ra; }
+    }
+    for i in 0..nc {
+        for j in (i + 1)..nc {
+            if gap(&comps[i], &comps[j]) <= tol { cunite(&mut cparent, i, j); }
+        }
+    }
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..nc {
+        let r = cfind(&mut cparent, i);
+        groups.entry(r).or_default().push(i);
+    }
+    let main_root = cfind(&mut cparent, main_i);
+    let mut kept: Vec<usize> = groups.get(&main_root).cloned().unwrap_or_else(|| vec![main_i]);
     let mut core = comps[main_i];
+    for &i in &kept { if i != main_i { core = union(core, &comps[i]); } }
+    let mut others: Vec<(usize, [f32; 3], [f32; 3])> = groups.iter()
+        .filter(|(r, _)| **r != main_root)
+        .map(|(_, ids)| {
+            let mut b = comps[ids[0]];
+            for &i in &ids[1..] { b = union(b, &comps[i]); }
+            (ids[0], b.0, b.1)
+        })
+        .collect();
+    others.sort_by_key(|(first, _, _)| *first);
     loop {
         let mut changed = false;
-        for i in 0..comps.len() {
-            if kept[i] { continue; }
-            let tol = 4.0 * diag(&comps[i]).max(1e-6);
-            if gap(&core, &comps[i]) <= tol {
-                kept[i] = true;
-                core = union(core, &comps[i]);
+        let mut rest = Vec::new();
+        for (first, mn, mx) in others {
+            let gb = (mn, mx);
+            let outlier = (0.5 * diag(&core)).max(4.0 * tol);
+            if gap(&core, &gb) <= outlier {
+                // keep this detached cluster (not an outlier); add its components
+                if let Some(ids) = groups.iter().find(|(_, ids)| ids.first() == Some(&first)).map(|(_, ids)| ids) {
+                    kept.extend(ids.iter().copied());
+                }
+                core = union(core, &gb);
                 changed = true;
+            } else {
+                rest.push((first, mn, mx));
             }
         }
-        if !changed { break; }
+        others = rest;
+        if !changed || others.is_empty() { break; }
     }
-    core
+    let kept_n = kept.len().min(nc);
+    BoundsReport { min: core.0, max: core.1, raw_min: raw.0, raw_max: raw.1,
+                   parts: nc, clusters: groups.len(), kept_parts: kept_n,
+                   dropped_parts: nc.saturating_sub(kept_n) }
 }
 
 #[cfg(test)]
@@ -335,5 +422,46 @@ mod tests {
         let (mn2, mx2) = robust_bounds(&[joined, outlier]);
         assert!((mn2[0] - (-1.0)).abs() < 1e-4 && (mx2[0] - 1.0).abs() < 1e-4,
                 "joined-mesh components not separated: {mn2:?}..{mx2:?}");
+    }
+
+    fn box_mesh_face_split(lo: [f32; 3], hi: [f32; 3]) -> Mesh {
+        // UV-seam/glTF-style split vertices: 24 positions (4 per face), no shared indices.
+        let faces: [[[f32; 3]; 4]; 6] = [
+            [[lo[0],lo[1],lo[2]],[hi[0],lo[1],lo[2]],[hi[0],lo[1],hi[2]],[lo[0],lo[1],hi[2]]],
+            [[lo[0],hi[1],lo[2]],[hi[0],hi[1],lo[2]],[hi[0],hi[1],hi[2]],[lo[0],hi[1],hi[2]]],
+            [[lo[0],lo[1],lo[2]],[hi[0],lo[1],lo[2]],[hi[0],hi[1],lo[2]],[lo[0],hi[1],lo[2]]],
+            [[lo[0],lo[1],hi[2]],[hi[0],lo[1],hi[2]],[hi[0],hi[1],hi[2]],[lo[0],hi[1],hi[2]]],
+            [[lo[0],lo[1],lo[2]],[lo[0],lo[1],hi[2]],[lo[0],hi[1],hi[2]],[lo[0],hi[1],lo[2]]],
+            [[hi[0],lo[1],lo[2]],[hi[0],lo[1],hi[2]],[hi[0],hi[1],hi[2]],[hi[0],hi[1],lo[2]]],
+        ];
+        let mut positions = Vec::new();
+        let mut indices = Vec::new();
+        for f in &faces {
+            let b = positions.len() as u32;
+            positions.extend_from_slice(f);
+            indices.push([b, b+1, b+2]); indices.push([b, b+2, b+3]);
+        }
+        let n = positions.len();
+        Mesh { name: "split".into(), positions, uvs: vec![[0.0,0.0]; n], normals: Vec::new(),
+               indices, low_priority: false }
+    }
+
+    #[test]
+    fn robust_bounds_welds_seams_and_keeps_detached_parts_within_tolerance() {
+        // UV-seam split box is one welded part (not 6 faces / 6 components).
+        let split = box_mesh_face_split([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        let far = box_mesh_at([10.0, 10.0, 10.0], [10.1, 10.1, 10.1]);
+        let r = robust_bounds_report(&[split, far]);
+        assert!(r.dropped_parts >= 1, "far helper must be dropped");
+        assert!((r.max[0] - 1.0).abs() < 1e-4, "split box bounds: {:?}..{:?}", r.min, r.max);
+        // Two legitimately separated parts ~5% of the largest extent stay together.
+        let a = box_mesh_at([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        let b = box_mesh_at([1.04, 0.0, 0.0], [1.24, 0.2, 0.2]); // gap 0.04 = 4% of 1.0
+        let r2 = robust_bounds(&[a, b]);
+        assert!((r2.1[0] - 1.24).abs() < 1e-4, "detached accessory trimmed: {:?}", r2);
+        // Far helper at 10 m is still trimmed with the same pair.
+        let helper = box_mesh_at([10.0, 0.0, 0.0], [10.2, 0.2, 0.2]);
+        let r3 = robust_bounds(&[box_mesh_at([0.0,0.0,0.0],[1.0,1.0,1.0]), helper]);
+        assert!((r3.1[0] - 1.0).abs() < 1e-4, "far helper leaked: {:?}", r3);
     }
 }

@@ -1102,6 +1102,66 @@ class JobStore:
         return {"root": root, "members": members, "ids": ids, "successor": successor,
                 "attempts": len(members), "latest": (members[-1] if members else {"id": job_id})}
 
+    def version_target(self, job_id: str) -> dict:
+        """Resolve a version request: the referenced job must exist; the new version
+        attaches to the latest member of that job's chain (root + repair_of successors)."""
+        jid = job_id.strip() if isinstance(job_id, str) else ""
+        if not SAFE_JOB_ID.fullmatch(jid):
+            raise ValueError("version_of must be a job id (12 hex): got %r" % (job_id,))
+        try:
+            doc = self._read(jid)
+        except (OSError, ValueError, json.JSONDecodeError):
+            raise LookupError("version_of job %s not found" % jid)
+        lin = self._lineage(jid)
+        ids = lin.get("ids") or [jid]
+        latest_id = ids[-1]
+        latest = lin.get("latest") or doc
+        return {"root": lin.get("root") or jid, "latest": latest_id,
+                "latest_job": latest, "count": len(ids), "ids": ids}
+
+    def create_version(self, job_id: str, overrides: dict | None = None,
+                       requested_by: str | None = None) -> dict:
+        """Create version N+1 of a job's request from its latest version.
+
+        Same source bytes and parameters unless overridden: description, views, atlas,
+        views_forced, control, moss_prefix/neg/enrich, seed_requested (a pinned seed stays
+        pinned; unpinned re-rolls unless seed_requested is passed). The new job carries
+        repair_of = the latest version, so the chain stays linear V1 -> V2 -> V3. Refuses
+        while a version is still queued/running."""
+        ov = dict(overrides or {})
+        tgt = self.version_target(job_id)
+        latest_id = tgt["latest"]
+        latest = tgt["latest_job"] or {}
+        if latest.get("status") in ("queued", "running"):
+            raise ValueError("the request already has an active version (%s %s); wait for it to finish"
+                             % (latest_id, latest.get("status")))
+
+        def pick(key, default_key=None):
+            return ov[key] if key in ov else latest.get(default_key or key)
+
+        filename = str(pick("filename") or "")
+        if ov.get("data_b64"):
+            payload = base64.b64decode(str(ov["data_b64"]), validate=True)
+        else:
+            source = self.root / latest_id / "source" / filename
+            if not filename or not source.is_file():
+                raise ValueError("the previous version's source is not in the run directory; pass filename + data_b64")
+            payload = source.read_bytes()
+        requester = self.requester_of(latest_id, latest) or requested_by
+        job = self.create(
+            filename, str(pick("description") or ""), int(pick("views") or 16),
+            int(pick("atlas") or 2048), payload,
+            requested_by=requester,
+            control=str(pick("control") or ""),
+            seed_requested=pick("seed_requested"),
+            moss_prefix=pick("moss_prefix"),
+            moss_neg=ov["moss_neg"] if "moss_neg" in ov else latest.get("moss_neg_override"),
+            moss_enrich=pick("moss_enrich", "moss_enrich_override"),
+            views_forced=ov["views_forced"] if "views_forced" in ov else latest.get("views_forced"),
+            extra={"repair_of": latest_id, "repair_trigger": "manual"},
+        )
+        return self.get(job["id"])
+
     def _request_state(self, job: dict, lineage: dict | None = None) -> dict:
         """The request's derived state across its attempt chain (status + flags + acceptance).
 
@@ -1222,6 +1282,8 @@ class JobStore:
                 "requester": requester, "flag_count": len(flags_job),
                 "superseded_by": (last_sup.get("successor") if superseded else None),
                 "successor": lin.get("successor"), "attempts": attempts,
+                "versions": attempts, "latest_version": attempts,
+                "version_root": lin.get("root"),
                 "latest_attempt": latest_id, "request_root": lin.get("root")}
 
     def _decorate(self, job: dict, lineage: dict | None = None, rows: dict | None = None) -> dict:
@@ -1236,6 +1298,13 @@ class JobStore:
         job["review"] = dict(reviews[-1], count=len(reviews)) if reviews else None
         job["successor"] = lin.get("successor")
         job["attempts"] = lin.get("attempts")
+        ids = lin.get("ids") or [job_id]
+        version = ids.index(job_id) + 1 if job_id in ids else 1
+        job["version"] = version
+        job["versions_total"] = len(ids)
+        job["version_root"] = lin.get("root")
+        job["version_ids"] = list(ids)
+        job["previous"] = ids[version - 2] if version >= 2 else None
         job["request"] = self._request_state(job, lin)
         # #1174 clause 3 (amended) / #1218: the failed-generation ticket and Kevu's beat need
         # the classifier class and the actual failure sentence (from the log when `error` is
@@ -1941,6 +2010,8 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                     "input_tags": {"low_priority": "glTF material name dustbake_lowprio* or node/mesh name lowprio*/dustbake_lowprio* (case-insensitive): objective weight 0.1, no coverage floor, low-priority-only directions capped at the 256 px tile and cannot win the hero rung (th-01o)"},
                     "api": ["GET /api/health", "GET /api/info", "GET /api/jobs", "POST /api/jobs",
                             "POST /api/jobs optional views_forced: [\"AZ/EL\" | \"top\"|\"bottom\"|\"front\"|\"back\"] (each pinned to the hero rung, max 16)",
+                            "POST /api/jobs optional version_of: \"<job id>\" — create the next version (V2, V3, ...) of that job's request (rows carry version, versions_total, version_root, previous, version_ids)",
+                            "POST /api/jobs/<id>/version {overrides...} — create the next version from the request's latest version (same source/parameters unless overridden: description, views, atlas, views_forced, control, seed_requested, moss_prefix, moss_neg, moss_enrich, filename+data_b64)",
                             "POST /grade {\"job\": \"<run id>\"}",
                             "POST /api/jobs/<id>/flag {\"whats_wrong\": \"...\", \"by\": \"...\"}",
                             "POST /api/jobs/<id>/accept {\"evidence\": \"...\"} + Authorization: Bearer <reader token>",
@@ -2077,6 +2148,34 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 return self._json({"error": "grade failed: %s: %s" % (type(exc).__name__, exc)},
                                   HTTPStatus.INTERNAL_SERVER_ERROR)
             return self._json(record)
+
+        def _version(self, job_id: str) -> None:
+            """POST /api/jobs/<id>/version {overrides...} -> 201.
+
+            Create the next version (V2, V3, ...) of this request from its latest version:
+            same source and parameters unless overridden (description, views, atlas,
+            views_forced, control, seed_requested, moss_prefix, moss_neg, moss_enrich,
+            filename+data_b64 for a new source). {} reruns the request unchanged."""
+            had_auth = bool((self.headers.get("Authorization") or "").strip())
+            reader = self._reader()
+            if had_auth and reader is None:
+                return self._json({"error": "invalid reader token (Authorization: Bearer)"},
+                                  HTTPStatus.UNAUTHORIZED)
+            try:
+                value = self._read_json()
+            except (ValueError, json.JSONDecodeError) as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            allowed = {"description", "views", "atlas", "views_forced", "control",
+                       "seed_requested", "moss_prefix", "moss_neg", "moss_enrich",
+                       "filename", "data_b64"}
+            overrides = {k: v for k, v in value.items() if k in allowed}
+            try:
+                stored = store.create_version(job_id, overrides, requested_by=reader)
+            except LookupError as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            except (ValueError, binascii.Error, json.JSONDecodeError) as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return self._json(stored, HTTPStatus.CREATED)
 
         def _flag(self, job_id: str) -> None:
             """POST /api/jobs/<id>/flag {"whats_wrong": "...", "by": "..."} -> 201 (ticket #1173).
@@ -2279,6 +2378,9 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
             claim_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/claim", path)
             if claim_match:
                 return self._claim(claim_match.group(1))
+            version_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/version", path)
+            if version_match:
+                return self._version(version_match.group(1))
             if path != "/api/jobs":
                 return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             try:
@@ -2289,6 +2391,19 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 if had_auth and reader is None:
                     return self._json({"error": "invalid reader token (Authorization: Bearer)"},
                                       HTTPStatus.UNAUTHORIZED)
+                version_ref = value.get("version_of")
+                if version_ref is None:
+                    version_ref = value.get("repair_of")
+                extra = None
+                if version_ref is not None:
+                    if not isinstance(version_ref, str) or not version_ref.strip():
+                        raise ValueError("version_of must be a job id (12 hex)")
+                    tgt = store.version_target(version_ref.strip())
+                    latest_job = tgt.get("latest_job") or {}
+                    if latest_job.get("status") in ("queued", "running"):
+                        raise ValueError("the request already has an active version (%s %s); wait for it to finish"
+                                         % (tgt["latest"], latest_job.get("status")))
+                    extra = {"repair_of": tgt["latest"], "repair_trigger": "manual"}
                 job = store.create(str(value.get("filename", "")), str(value.get("description", "")),
                                    int(value.get("views", 16)), int(value.get("atlas", 2048)), payload,
                                    requested_by=reader, control=str(value.get("control") or ""),
@@ -2296,8 +2411,10 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                                    moss_prefix=value.get("moss_prefix"),
                                    moss_neg=value.get("moss_neg"),
                                    moss_enrich=value.get("moss_enrich"),
-                                   views_forced=value.get("views_forced"))
+                                   views_forced=value.get("views_forced"), extra=extra)
                 return self._json(job, HTTPStatus.ACCEPTED)
+            except LookupError as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
             except (ValueError, binascii.Error, json.JSONDecodeError) as exc:
                 return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
 

@@ -30,6 +30,16 @@ resulting atlas, GLB, depth sheet, spin and run log.
   ladder rung; the planner fills the remaining panels and never drops a forced shot.
   Low-priority input geometry (`dustbake_lowprio*` material or `lowprio*` node/mesh name)
   is weighted 0.1 in the planner and carries no coverage floor; see **Accepted inputs**.
+  Optional **`version_of`** (alias `repair_of`) names an existing job id: the new job
+  becomes the next version (V2, V3 …) of that job's request instead of a separate job —
+  see **Job versions**.
+- `POST /api/jobs/<id>/version` — accepts JSON overrides (may be `{}`) and returns `201`:
+  creates the **next version** (V2, V3 …) of that job's request from its latest version.
+  The source bytes and all parameters (description, views, atlas, views_forced, control,
+  seed_requested, moss_prefix, moss_neg, moss_enrich) are cloned unless overridden; pass
+  `filename` + `data_b64` to attach a new source. A pinned seed stays pinned; an unpinned
+  request re-rolls unless `seed_requested` is passed. Refused (`400`) while the request has
+  a queued/running version; unknown id `404`.
 - `GET /api/jobs/<id>`, `/files`, `/files/<name>`, and `/log` — status and safe output reads.
 - `POST /api/jobs/<id>/flag` — accepts JSON `{whats_wrong, by?}` and returns `201`: the user's
   verdict on a generation, stored **beside** the record in `<runs>/<id>/flag.json` (append-only,
@@ -50,6 +60,35 @@ resulting atlas, GLB, depth sheet, spin and run log.
 - `GET /api/open` — every request whose derived `request.open` is true (state, reason, owner,
   next_action, updated_at); `GET /open` is the Open work page.
 - `GET /renders` — the page of successful generations shown as renders (thumb_*.jpg / view_*.png / spin.gif).
+
+## Job versions (V2, V3 …)
+
+A restart of a rejected/failed job is a **new version of the same request**, not a new job.
+Every job row carries `version` (1-based), `versions_total`, `version_root` (the V1 id),
+`version_ids` (oldest → newest) and `previous`; the derived `request` carries `versions`,
+`latest_version` and `version_root`. The lineage is the existing `repair_of` pointer
+(root + successors), so tickets, requester inheritance and acceptance are unchanged: one
+request, one acceptance, one ticket across all its versions.
+
+Two ways to create the next version (Vela's restart path):
+
+```sh
+# 1) one call: clone the latest version of job <id>, override what changed
+curl -s -X POST "$HOST/api/jobs/<id>/version" -H 'Content-Type: application/json' \
+  -H 'X-Requested-With: XMLHttpRequest' -H 'Origin: '"$HOST" \
+  -d '{"description":"a bulkhead lamp with a conical shade ...","views":16}'
+
+# 2) re-post as usual, linked: POST /api/jobs with "version_of": "<any job id in the chain>"
+curl -s -X POST "$HOST/api/jobs" -H 'Content-Type: application/json' \
+  -H 'X-Requested-With: XMLHttpRequest' -H 'Origin: '"$HOST" \
+  -d "{\"filename\":\"pod.glb\",\"description\":\"...\",\"views\":16,\"atlas\":2048,\"version_of\":\"<id>\",\"data_b64\":\"$b64\"}"
+```
+
+The work surface groups a request's versions under the newest one: it shows a **V2 of N**
+badge, a version strip linking every version (`V1 · V2 · …`), and a collapsible
+**Earlier versions** section with each earlier version's full card (its views, review and
+status). A single-version job looks exactly as before. Passing a non-latest id always
+attaches to the latest version, so chains stay linear.
 
 ## Request state (lifecycle standard, #1174, 2026-12-14; clause 3 amended 2026-12-15)
 

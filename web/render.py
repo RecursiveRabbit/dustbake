@@ -95,11 +95,16 @@ def _render_card(job: dict, shadow_first: set, reasons: list) -> str:
     parts = []
     parts.append('<article class="job" id="job-%s" data-job="%s">' % (esc(job_id), esc(job_id)))
 
+    v_total = int(job.get("versions_total") or 1)
+    v_num = int(job.get("version") or 1)
     head = ['<div class="job-head">',
             '<strong>%s</strong>' % esc(job_id),
             '<span>%s</span>' % esc(job.get("filename")),
             '<span class="badge">%s</span>' % esc(STATE_TEXT.get(req_state, req_state)),
             '<span class="badge">run: %s</span>' % esc(status)]
+    if v_total > 1:
+        head.append('<span class="badge version" title="version %d of %d of this request">V%d <small>of %d</small></span>'
+                    % (v_num, v_total, v_num, v_total))
     if job_id in shadow_first:
         head.append('<span class="badge shadow">shadow candidate</span>')
     if job.get("control"):
@@ -120,13 +125,24 @@ def _render_card(job: dict, shadow_first: set, reasons: list) -> str:
     parts.append('<p class="meta">%s</p>' % meta)
     parts.append('<p class="meta">%s</p>' % esc(fmt_postflight(job)))
 
-    req_line = "request: %s · attempts %s/%s" % (
-        esc(req_state), esc(job.get("attempts") or 1), esc(req.get("attempt_cap") or 5))
+    if v_total > 1:
+        req_line = "request: %s · version V%d of %d" % (esc(req_state), v_num, v_total)
+    else:
+        req_line = "request: %s" % esc(req_state)
     if req.get("reason"):
         req_line += " — %s" % esc(req.get("reason"))
     if job.get("successor"):
         req_line += " · successor %s" % esc(job.get("successor"))
     parts.append('<p class="meta">%s</p>' % req_line)
+    version_ids = job.get("version_ids") or []
+    if v_total > 1 and len(version_ids) > 1:
+        chips = []
+        for i, vid in enumerate(version_ids, 1):
+            if vid == job_id:
+                chips.append('<a class="current" href="#job-%s">V%d</a>' % (esc(vid), i))
+            else:
+                chips.append('<a href="#job-%s">V%d</a>' % (esc(vid), i))
+        parts.append('<p class="meta versions-line">versions: %s</p>' % " · ".join(chips))
     if job.get("successor"):
         parts.append('<p class="meta"><a href="#job-%s">new attempt / successor: %s ↗</a></p>'
                      % (esc(job.get("successor")), esc(job.get("successor"))))
@@ -256,8 +272,31 @@ def _render_card(job: dict, shadow_first: set, reasons: list) -> str:
     return "\n".join(parts)
 
 
+def _render_version_group(members: list, shadow_first: set, reasons: list) -> str:
+    """One request card: the newest version first; earlier versions fold into a
+    <details> strip so a rehash reads as V2 of V1, not as an unrelated job."""
+    # newest (highest version) first regardless of queue order
+    members = sorted(members, key=lambda j: int(j.get("version") or 1), reverse=True)
+    latest = members[0]
+    out = [_render_card(latest, shadow_first, reasons)]
+    older = members[1:]
+    if older:
+        labels = []
+        for job in sorted(older, key=lambda j: int(j.get("version") or 1)):
+            verdict = (job.get("review") or {}).get("rating") or job.get("status") or "?"
+            labels.append("V%s %s" % (job.get("version") or 1, verdict))
+        body = "\n".join(_render_card(job, shadow_first, reasons) for job in older)
+        out.append('<details class="versions"><summary>%s</summary>\n%s\n</details>'
+                   % (esc("Earlier versions (%d): %s" % (len(older), " · ".join(labels))), body))
+    return "\n".join(out)
+
+
 def render_jobs_fragment(snapshot: dict) -> str:
-    """The summary line + job cards (the #runs-fragment inner HTML)."""
+    """The summary line + job cards (the #runs-fragment inner HTML).
+
+    Cards are grouped by request lineage (version_root): the newest version shows first
+    with a V{n} badge and a version strip; earlier versions of the same request fold into
+    one collapsible 'Earlier versions' section under it."""
     queue = snapshot.get("queue") or []
     reasons = snapshot.get("reasons") or []
     shadow_first = set(snapshot.get("shadow_first") or [])
@@ -268,7 +307,15 @@ def render_jobs_fragment(snapshot: dict) -> str:
     if not queue:
         out.append('<div id="jobs"><p class="muted">No finished runs yet.</p></div>')
     else:
-        cards = "\n".join(_render_card(job, shadow_first, reasons) for job in queue)
+        groups: list[list] = []
+        index: dict[str, int] = {}
+        for job in queue:
+            root = str(job.get("version_root") or job.get("id") or "")
+            if root not in index:
+                index[root] = len(groups)
+                groups.append([])
+            groups[index[root]].append(job)
+        cards = "\n".join(_render_version_group(g, shadow_first, reasons) for g in groups)
         out.append('<div id="jobs">\n%s\n</div>' % cards)
     return "\n".join(out)
 

@@ -1940,5 +1940,111 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(body["atlas"], 2048)
 
 
+    # ---- job versions (V2, V3 ...): restarts are versions of the original request -----
+
+    def test_post_job_with_version_of_links_next_version(self):
+        root = self.store.create("tiny.glb", "a tiny chair", 4, 512, b"glb")
+        self.wait(root["id"])
+        status, v2 = self.json_request("/api/jobs", "POST", {
+            "filename": "tiny.glb", "description": "a tiny chair v2", "views": 4, "atlas": 512,
+            "data_b64": base64.b64encode(b"glb").decode(), "version_of": root["id"]},
+            origin=self.base)
+        self.assertEqual(status, 202, v2)
+        self.assertEqual(v2.get("repair_of"), root["id"])
+        self.wait(v2["id"])
+        _, row2 = self.json_request(f"/api/jobs/{v2['id']}")
+        self.assertEqual(row2["version"], 2)
+        self.assertEqual(row2["versions_total"], 2)
+        self.assertEqual(row2["version_root"], root["id"])
+        self.assertEqual(row2["version_ids"], [root["id"], v2["id"]])
+        self.assertEqual(row2["previous"], root["id"])
+        self.assertEqual(row2["request"]["attempts"], 2)
+        self.assertEqual(row2["request"]["versions"], 2)
+        self.assertEqual(row2["request"]["latest_attempt"], v2["id"])
+        _, row1 = self.json_request(f"/api/jobs/{root['id']}")
+        self.assertEqual(row1["version"], 1)
+        self.assertEqual(row1["versions_total"], 2)
+        self.assertEqual(row1["successor"], v2["id"])
+        self.assertIsNone(row1["previous"])
+
+    def test_version_endpoint_clones_latest_and_chains_linearly(self):
+        root = self.store.create("tiny.glb", "first prompt", 4, 512, b"glb", control="ctl-1",
+                                 seed_requested=42, moss_neg="neg words", views_forced=["top"])
+        self.wait(root["id"])
+        status, v2 = self.json_request(f"/api/jobs/{root['id']}/version", "POST",
+                                       {"description": "second prompt", "views": 8}, origin=self.base)
+        self.assertEqual(status, 201, v2)
+        self.assertEqual(v2["version"], 2)
+        self.assertEqual(v2["versions_total"], 2)
+        self.assertEqual(v2["description"], "second prompt")
+        self.assertEqual(v2["views"], 8)
+        self.assertEqual(v2["atlas"], 512)
+        self.assertEqual(v2.get("control"), "ctl-1")
+        self.assertEqual(v2.get("seed_requested"), 42)
+        self.assertEqual(v2.get("moss_neg_override"), "neg words")
+        self.assertEqual(v2.get("views_forced"), ["0/90"])
+        self.assertEqual(v2.get("repair_of"), root["id"])
+        self.assertEqual((self.store.root / v2["id"] / "source" / "tiny.glb").read_bytes(), b"glb")
+        self.wait(v2["id"])
+        # calling /version on the root (not the latest) still chains after V2 -> V3 and
+        # inherits V2's overridden description
+        status, v3 = self.json_request(f"/api/jobs/{root['id']}/version", "POST", {}, origin=self.base)
+        self.assertEqual(status, 201, v3)
+        self.assertEqual(v3["version"], 3)
+        self.assertEqual(v3["versions_total"], 3)
+        self.assertEqual(v3.get("repair_of"), v2["id"])
+        self.assertEqual(v3["description"], "second prompt")
+        self.assertEqual(v3["version_ids"], [root["id"], v2["id"], v3["id"]])
+        # unknown id -> 404; malformed id does not match the route -> 404
+        status, err = self.json_request("/api/jobs/ffffffffffff/version", "POST", {}, origin=self.base)
+        self.assertEqual(status, 404)
+        status, err = self.json_request("/api/jobs/not-a-jobid/version", "POST", {}, origin=self.base)
+        self.assertEqual(status, 404)
+
+    def test_version_endpoint_refuses_while_a_version_is_active(self):
+        job = self.store.create("tiny.glb", "a tiny chair", 4, 512, b"glb")
+        self.wait(job["id"])
+        self.store._update(job["id"], status="queued")
+        try:
+            status, err = self.json_request(f"/api/jobs/{job['id']}/version", "POST", {}, origin=self.base)
+            self.assertEqual(status, 400)
+            self.assertIn("active version", err.get("error", ""))
+        finally:
+            self.store._update(job["id"], status="succeeded")
+
+    def test_render_groups_versions_under_latest_with_v_badge(self):
+        import render
+        root = self.store.create("tiny.glb", "a tiny chair", 4, 512, b"glb")
+        self.wait(root["id"])
+        status, _ = self.json_request(f"/api/jobs/{root['id']}/review", "POST",
+                                      {"rating": "reject", "reason": "Bad shot choice", "by": "evans"},
+                                      origin=self.base)
+        self.assertEqual(status, 201)
+        status, v2 = self.json_request(f"/api/jobs/{root['id']}/version", "POST",
+                                       {"description": "a tiny chair, improved"}, origin=self.base)
+        self.assertEqual(status, 201)
+        self.wait(v2["id"])
+        snap = self.store.view_snapshot()
+        html = render.render_jobs_fragment(snap)
+        self.assertIn("badge version", html)
+        self.assertIn("V2 <small>of 2</small>", html)
+        self.assertIn("version V2 of 2", html)
+        self.assertIn("versions-line", html)
+        self.assertIn("Earlier versions (1)", html)
+        self.assertIn("V1 reject", html)
+        self.assertIn('href="#job-%s"' % root["id"], html)
+        self.assertLess(html.index('id="job-%s"' % v2["id"]), html.index('id="job-%s"' % root["id"]),
+                        "the latest version card renders before its earlier versions")
+        # a single-version job keeps the old look (no V badge)
+        solo = self.store.create("solo.glb", "a solo thing", 4, 512, b"glb")
+        self.wait(solo["id"])
+        snap2 = self.store.view_snapshot()
+        html2 = render.render_jobs_fragment(snap2)
+        card_start = html2.index('id="job-%s"' % solo["id"])
+        card_end = html2.find('<article class="job"', card_start + 1)
+        solo_html = html2[card_start: card_end if card_end >= 0 else None]
+        self.assertNotIn("badge version", solo_html)
+
+
 if __name__ == "__main__":
     unittest.main()

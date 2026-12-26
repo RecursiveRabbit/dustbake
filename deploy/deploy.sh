@@ -14,6 +14,7 @@ set -eu
 RUN=/home/sexton/dustbake-api/run
 RUNS=/home/sexton/dustbake-api/var/runs
 HEALTH=http://100.64.0.1:18900/api/health
+QRG=/home/sexton/qr-regression
 
 cd "$RUN"
 [ "$(git rev-parse --abbrev-ref HEAD)" = "master" ] || { echo "refusing: run root is not on master"; exit 2; }
@@ -36,6 +37,16 @@ health_repo_head() {
   curl -s --max-time 3 "$HEALTH" | python3 -c 'import json,sys
 try: print(json.load(sys.stdin).get("repo_head") or "")
 except Exception: print("")'
+}
+
+# #1351 (2026-12-26): is the QR-gate candidate directory holding a verified candidate for NEW?
+# ok = candidate.json commit == $NEW and candidate/dustbake's sha256 == binary_sha256.
+cand_ok() {
+  python3 -c 'import json,hashlib,sys
+try:
+    i=json.load(open(sys.argv[1])); b=open(sys.argv[2],"rb").read()
+    print("ok" if i.get("commit")==sys.argv[3] and i.get("binary_sha256")==hashlib.sha256(b).hexdigest() else "no")
+except Exception: print("no")' "$QRG/candidate/candidate.json" "$QRG/candidate/dustbake" "$NEW" 2>/dev/null || true
 }
 
 # #1351 (2026-12-26, Evans: 'When you merge to master I want it deployed and pushed to
@@ -93,13 +104,51 @@ if [ "$STATE" != "0 0" ] && [ "$FORCE" != "yes" ]; then
 fi
 [ "$STATE" != "0 0" ] && echo "FORCED: a job is in flight (running queued = $STATE) and DEPLOY_FORCE=yes — proceeding (the restart requeues it)"
 
+# #1351 (2026-12-26, bomu's ask on the ticket): a src/Cargo.toml merge needs no hand.
+# Before the QR gate asks for it, stage the candidate for NEW here — under the same lock
+# qr_regression.py stage takes (stage.lock) — rotating an older candidate aside (never
+# deleting one) and building with deploy/build-candidate.sh. If the build fails the gate
+# is NOT called (no sticky candidate_blocked) and the script exits 6; the next tick retries.
+SRC_CHANGED=$(git diff --name-only "$OLD" "$NEW" -- src Cargo.toml | head -1)
+if [ -n "$SRC_CHANGED" ]; then
+  if [ "$(cand_ok)" = "ok" ]; then
+    echo "stage: candidate for $(echo "$NEW" | cut -c1-8) already staged"
+  else
+    exec 9>"$QRG/stage.lock"
+    flock 9
+    if [ "$(cand_ok)" = "ok" ]; then
+      echo "stage: candidate for $(echo "$NEW" | cut -c1-8) already staged (another stage finished it)"
+    else
+      if [ -d "$QRG/candidate" ]; then
+        HAVE=$(python3 -c 'import json,sys
+try: print(json.load(open(sys.argv[1])).get("commit") or "")
+except Exception: print("")' "$QRG/candidate/candidate.json" 2>/dev/null || true)
+        PREV="$QRG/candidate.prev-$(echo "${HAVE:-unknown}" | cut -c1-8)"
+        [ -e "$PREV" ] && PREV="$PREV-$(date +%Y%m%d-%H%M%S)"
+        mv "$QRG/candidate" "$PREV"
+        echo "stage: rotated candidate $(echo "${HAVE:-unknown}" | cut -c1-8) -> $(basename "$PREV")"
+      fi
+      echo "stage: $SRC_CHANGED changed; no candidate for $(echo "$NEW" | cut -c1-8) — building with deploy/build-candidate.sh"
+      if ! ./deploy/build-candidate.sh "$NEW"; then
+        echo "stage: build-candidate.sh FAILED for $(echo "$NEW" | cut -c1-8) — gate not asked, no candidate_blocked; the next tick retries" >&2
+        exit 6
+      fi
+      if [ "$(cand_ok)" != "ok" ]; then
+        echo "stage: candidate.json/disk did NOT verify for $(echo "$NEW" | cut -c1-8) — gate not asked; the next tick retries" >&2
+        exit 6
+      fi
+      echo "stage: candidate $(echo "$NEW" | cut -c1-8) staged ($(sha256sum "$QRG/candidate/dustbake" | cut -c1-16))"
+    fi
+    exec 9>&-
+  fi
+fi
+
 # #1160 QR regression gate (bead th-1er). DAILY REPORTING ONLY until a real passing baseline
 # exists: /home/sexton/qr-regression/state.json says gate=off until qr_regression.py
 # enable-gate is run on a genuine pass. When the gate is ON, the candidate commit must pass
 # the deterministic QR fixture BEFORE it is merged/deployed: a failed candidate does NOT
 # deploy, and qr_regression.py appends its identity + evidence to th-1er and asks Lark's
 # dedicated session exactly "What about this deployment broke the test?" (diagnosis only).
-QRG=/home/sexton/qr-regression
 if [ -f "$QRG/qr_regression.py" ] && python3 "$QRG/qr_regression.py" gate-status >/dev/null 2>&1; then
   echo "qr gate: on — testing candidate $(git rev-parse --short=8 "$NEW") before merge"
   if python3 "$QRG/qr_regression.py" candidate --commit "$NEW" --old "$OLD"; then

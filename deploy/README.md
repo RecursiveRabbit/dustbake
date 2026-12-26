@@ -151,11 +151,19 @@ one report on bead `th-1er`. A BLOCKED candidate for a src change is sticky in s
 `candidate_blocked`: stage the candidate (`deploy/build-candidate.sh <full sha>`, or
 `qr_regression.py stage <sha>` which also clears the block) and the next tick deploys.
 
-A commit that changes `src/` or `Cargo.toml` must have a candidate binary staged for exactly that
+A commit that changes `src/` or `Cargo.toml` needs a candidate binary staged for exactly that
 commit BEFORE the gate can test it: `/home/sexton/qr-regression/candidate/dustbake` plus
-`candidate.json {commit, binary_sha256, mtime}`. z620 has no cargo, so stage it with
-`deploy/build-candidate.sh <commit>` (builds in a `node:20-bookworm` container with the lark pod's
-Rust toolchain from its home volume, writes candidate/). Then run `deploy.sh` (or wait for the
-timer): on PASS the merge proceeds and, because cargo is not on PATH, `deploy.sh` installs that same
-candidate binary as `runner/dustbake` (commit and sha256 re-checked against candidate.json) —
-before #1271 this branch only warned and deployed the old binary.
+`candidate.json {commit, binary_sha256, mtime}`. z620 has no cargo, so it is built with
+`deploy/build-candidate.sh <commit>` (a `node:20-bookworm` container with the lark pod's Rust
+toolchain from its home volume, writes candidate/). Then on PASS the merge proceeds and, because
+cargo is not on PATH, `deploy.sh` installs that same candidate binary as `runner/dustbake` (commit
+and sha256 re-checked against candidate.json) — before #1271 this branch only warned and deployed
+the old binary.
+
+**Since #1351 (2026-12-26) deploy.sh stages it itself, before the gate (§ the QR gate above):**
+when `src/` or `Cargo.toml` changed and no verified candidate for NEW is staged, it takes
+`qr_regression.py`'s `stage.lock`, rotates an older candidate aside to `candidate.prev-<sha8>`
+(never deletes one), runs `deploy/build-candidate.sh <NEW>` and verifies candidate.json against
+the disk. A failed build exits 6 **without calling the gate** — no sticky `candidate_blocked` —
+and the next tick retries. `qr_regression.py stage <sha>` remains the hand's one-shot (it
+also stops the timer while it builds).

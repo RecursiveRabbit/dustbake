@@ -1,4 +1,6 @@
 //! Camera planning without any generation: analytic visibility + greedy set cover.
+//! (2026-12-26, #1351: no behaviour change — a comment-only src touch to exercise the
+//! deploy's auto-stage of a src-change candidate; see deploy/deploy.sh.)
 use crate::geom::Mesh;
 use crate::views::{self, Camera};
 

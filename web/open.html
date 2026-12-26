@@ -59,11 +59,14 @@ function card(job) {
   const state = el('span', req.state || job.status);
   state.className = 'state';
   head.append(state);
+  const vTotal = job.versions_total || 1;
+  if (vTotal > 1) head.append(el('span', `V${job.version || 1} of ${vTotal}`));
   head.append(el('span', `job ${job.id} · ${job.created_at || ''}`));
   box.append(head);
   if (job.description) box.append(el('p', job.description));
   const dl = document.createElement('dl');
   const row = (k, v) => { dl.append(el('dt', k), el('dd', v == null ? '—' : String(v))); };
+  if (vTotal > 1) row('versions', (job.version_ids || []).map((id, i) => `V${i + 1} ${id}`).join(' · '));
   row('reason', req.reason);
   row('owner', req.owner);
   row('next action', req.next_action);

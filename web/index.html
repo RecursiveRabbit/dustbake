@@ -27,6 +27,12 @@ code, pre { font-family:ui-monospace,SFMono-Regular,monospace; font-size:13px; }
 .job-head { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; }
 .badge { display:inline-block; border:1px solid var(--line); border-radius:99px; padding:2px 8px; font-size:12px; color:var(--accent); }
 .badge.shadow { color:var(--warn); border-color:#6b5a2e; }
+.badge.version { color:#15200f; background:var(--accent); border-color:var(--accent); font-weight:700; }
+.badge.version small { font-weight:400; opacity:.8; }
+details.versions { margin-top:8px; border-left:2px solid var(--line); padding-left:10px; }
+details.versions > summary { cursor:pointer; color:var(--muted); font-size:13px; padding:3px 0; }
+.versions-line a { text-decoration:none; padding:0 2px; }
+.versions-line a.current { color:var(--ink); font-weight:700; }
 .job-head strong { font-family:ui-monospace,SFMono-Regular,monospace; }
 .prompt { margin:8px 0 4px; } .meta { color:var(--muted); font-size:13px; margin:2px 0; }
 .sources { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; margin-top:10px; }
@@ -153,6 +159,21 @@ function fragmentProtected() {
   return Array.from(jobsEl.querySelectorAll('.job')).some((card) => card.dataset.dirty === '1');
 }
 
+// A version-strip link (#job-<id>) may point inside a collapsed 'Earlier versions'
+// <details>; open every ancestor details and scroll the card into view.
+function openHashTarget() {
+  if (!location.hash) return;
+  const el = document.getElementById(location.hash.slice(1));
+  if (!el) return;
+  let node = el.parentElement;
+  while (node) {
+    if (node.tagName === 'DETAILS') node.open = true;
+    node = node.parentElement;
+  }
+  el.scrollIntoView({block: 'start'});
+}
+window.addEventListener('hashchange', openHashTarget);
+
 async function swapFragment() {
   if (document.hidden) return;
   if (fragmentProtected()) return;
@@ -163,6 +184,7 @@ async function swapFragment() {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const html = await response.text();
     $('runs-fragment').innerHTML = html;
+    openHashTarget();
     const etag = (response.headers.get('ETag') || '').replace(/"/g, '');
     if (etag) currentRevision = etag;
     pendingRevision = null;

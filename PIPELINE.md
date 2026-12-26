@@ -104,8 +104,11 @@ These were each discovered by breaking them. A change that violates one is a bug
    and Rust `geom::orient_outward` (run inside `geom::load_report`) welds each mesh's
    positions, flips any connected component whose area-weighted `(centroid − centre)·normal`
    sum is strongly negative (open sheets sum ≈0 and are left alone), and flips
-   vertex normals with the winding. `run.json.orientation` records
-   `{components, flipped}`; the run log prints `run: orientation F/C ...`. Measured on
+   vertex normals with the winding. `run.json.orientation` records both loads:
+   top-level `{components, flipped}` (and `source.{path,components,flipped}`) are the
+   **source** `model.glb` repair count, while `mesh.{path,components,flipped}` is the
+   post-prep `model_uv.glb` guard load (prep.py already recalculated, so normally 0).
+   The run log prints both `source F/C` and `mesh load F/C`. Measured on
    command_tower: seen 3,195 → 109,499 samples, group targets 0/1 → 20/22, cert
    0.008 → 0.456; freight_tug 8,908 → 190,878, cert 0.028 → 0.534; freight_pod_01
    1,364 → 190,660, cert 0.003 → 0.573.

@@ -1219,7 +1219,15 @@ fn main() -> Result<()> {
             // one-camera-per-face rule, at the lowest pixel cost within 2048x2048.
             let pad = std::env::var("DUSTBAKE_PAD").ok().and_then(|v| v.parse().ok()).unwrap_or(1.2f32);
             let (meshes, orient) = geom::load_report(&model)?;
-            println!("run: orientation {}/{} welded components had inward winding and were flipped (th-orient)",
+            // The orientation record must name its object: prep.py already calls
+            // recalc_face_normals on model_uv.glb, so the guard load of model_uv
+            // reads flipped=0 even when the source model.glb had inward parts
+            // (command_tower 14/60). Measure the source too; report both.
+            let source_orient = if model == glb { orient } else {
+                geom::load_report(&glb).map(|(_, o)| o).unwrap_or(orient)
+            };
+            println!("run: orientation source {}/{} welded components had inward winding; mesh load flipped {}/{} (th-orient)",
+                     source_orient.flipped, source_orient.components,
                      orient.flipped, orient.components);
             let (mn, mx) = geom::robust_bounds(&meshes);
             let bbox = fit::Bbox { min: mn, max: mx };
@@ -1405,7 +1413,17 @@ fn main() -> Result<()> {
                 report["extra_boxes"] = serde_json::Value::Array(extra_box_json.clone());
             }
             report["orientation"] = serde_json::json!({
-                "components": orient.components, "flipped": orient.flipped,
+                // top-level components/flipped = source repair (pre-prep);
+                // source/mesh name the two loads explicitly.
+                "components": source_orient.components, "flipped": source_orient.flipped,
+                "source": {
+                    "path": glb.display().to_string(),
+                    "components": source_orient.components, "flipped": source_orient.flipped,
+                },
+                "mesh": {
+                    "path": model.display().to_string(),
+                    "components": orient.components, "flipped": orient.flipped,
+                },
             });
             report["view_plan"] = serde_json::json!({
                 "template": plan.template, "sheet": [plan.sheet_w, plan.sheet_h],

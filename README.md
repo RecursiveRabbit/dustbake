@@ -101,6 +101,25 @@ cube for that.
 - Masks that include label text or backdrop invert every conclusion. Two rounds of
   "correspondence is broken" were masks full of panel labels.
 
+## Deploy and GitHub mirror
+
+`master` is live at all times: `lark/dustbake` on Forgejo is canonical, and the
+`dustbake-deploy.timer` (z620, every minute) fast-forwards the run root to
+`origin/master`, runs the QR regression gate on a staged binary when `src/` or
+`Cargo.toml` changed, installs that binary, restarts `dustbake-api` when needed,
+and verifies `GET /api/health .repo_head` names the new HEAD. The same script
+force-pushes nothing: it fast-forwards `master` to the GitHub mirror
+`https://github.com/RecursiveRabbit/dustbake` and retries on the next tick if a push
+was missed. `DEPLOY_FORCE=yes` is the timer default so a merge lands even while a job
+is in flight — a running job is requeued and restarted on boot (#1286).
+
+A `src/` or `Cargo.toml` merge needs the QR gate's candidate binary for that commit
+staged before the deploy tick (`deploy/build-candidate.sh <full-40-char-sha>`), or the
+gate blocks the candidate until it is staged. Web- and docs-only merges deploy
+without a candidate. After every merge verify three equal heads: Forgejo master,
+GitHub master (`git ls-remote https://github.com/RecursiveRabbit/dustbake.git
+refs/heads/master`), and live `/api/health .repo_head` (#1351).
+
 ## License
 
 Hippocratic License 3.0 — see `LICENSE`. This is house work: the licence says plainly

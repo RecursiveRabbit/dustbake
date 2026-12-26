@@ -6,4 +6,9 @@ After=network-online.target dustbake-api.service
 Type=oneshot
 User=sexton
 Group=sexton
+# #1351 (2026-12-26, Evans: "I want to be hosting Master live at all times"): every merge
+# lands, even while a job is in flight. A restart requeues an interrupted job
+# (JobStore._resume) and the intake batchfile retries. A hand can still run
+# DEPLOY_FORCE=no deploy.sh to hold for a zero-job slot.
+Environment=DEPLOY_FORCE=yes
 ExecStart=/home/sexton/dustbake-api/run/deploy/deploy.sh

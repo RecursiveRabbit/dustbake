@@ -38,6 +38,31 @@ try: print(json.load(sys.stdin).get("repo_head") or "")
 except Exception: print("")'
 }
 
+# #1351 (2026-12-26, Evans: 'When you merge to master I want it deployed and pushed to
+# GitHub'): the GitHub mirror RecursiveRabbit/dustbake carries master. The deploy pushes
+# HEAD:master with sexton's deploy key (host alias github-dustbake) — a fast-forward push:
+# git refuses a non-ff, so GitHub is never force-pushed. It runs only after /api/health
+# named the deployed HEAD, and also on the 'up to date' path so a failed push heals on the
+# next tick; refs/remotes/github/master (git updates it on a successful push) is the
+# witness that the mirror already carries HEAD.
+GITHUB_REMOTE=$(git config --get remote.github.url || true)
+mirror_github() {
+  if [ -z "$GITHUB_REMOTE" ]; then
+    echo "mirror: no github remote in the run root — GitHub not pushed"
+    return 0
+  fi
+  if [ "$(git rev-parse -q --verify refs/remotes/github/master 2>/dev/null || echo none)" = "$(git rev-parse HEAD)" ]; then
+    echo "mirror: github master up to date $(git rev-parse --short=8 HEAD)"
+    return 0
+  fi
+  if git push -q github HEAD:master; then
+    echo "mirror: github master -> $(git rev-parse --short=8 HEAD)"
+  else
+    echo "mirror: FAILED to push master to GitHub; github master may be behind — the next tick retries" >&2
+    return 1
+  fi
+}
+
 if [ "${1:-}" = "--status" ]; then
   echo "HEAD       $(git rev-parse --short=8 HEAD) $(git log -1 --format=%s)"
   echo "origin     $(git rev-parse --short=8 origin/master 2>/dev/null || echo '(unfetched)') $(git remote get-url origin)"
@@ -51,14 +76,22 @@ OLD=$(git rev-parse HEAD)
 NEW=$(git rev-parse origin/master)
 if [ "$OLD" = "$NEW" ]; then
   echo "up to date $(git rev-parse --short=8 HEAD)"
+  mirror_github || exit 5
   exit 0
 fi
 
+# DEPLOY_FORCE=yes (#1286, 2026-12-22, Evans 18:43: the intake is a batchfile on Squid's
+# terminal that retries on failure — a restart that interrupts its job does not lose it; the
+# service requeues it, JobStore._resume). Since #1351 (Evans 2026-12-26: 'I want to be hosting
+# Master live at all times') the deploy unit sets DEPLOY_FORCE=yes — every merge lands even
+# while a job is in flight; a hand can still run DEPLOY_FORCE=no deploy.sh to hold for a slot.
+FORCE="${DEPLOY_FORCE:-no}"
 STATE=$(jobs_state)
-if [ "$STATE" != "0 0" ]; then
+if [ "$STATE" != "0 0" ] && [ "$FORCE" != "yes" ]; then
   echo "deferred: a job is in flight (running queued = $STATE); origin/master $(git rev-parse --short=8 "$NEW") not merged"
   exit 2
 fi
+[ "$STATE" != "0 0" ] && echo "FORCED: a job is in flight (running queued = $STATE) and DEPLOY_FORCE=yes — proceeding (the restart requeues it)"
 
 # #1160 QR regression gate (bead th-1er). DAILY REPORTING ONLY until a real passing baseline
 # exists: /home/sexton/qr-regression/state.json says gate=off until qr_regression.py
@@ -75,6 +108,17 @@ if [ -f "$QRG/qr_regression.py" ] && python3 "$QRG/qr_regression.py" gate-status
     echo "qr gate: candidate $(git rev-parse --short=8 "$NEW") FAILED the QR regression — NOT deploying"
     exit 4
   fi
+fi
+
+# #1286 (2026-12-22, dova): the gate takes ~11 s and a job posted inside that gap starts at
+# once (the worker takes it the moment it is queued), so the 0 0 read at the top is stale by
+# the time we merge — the restart would then kill a run that had just begun. Read the state
+# again here: if a job is in flight the merge WAITS (exit 2, nothing merged); the next window
+# runs it. The 0 0 check at the top stays (a deferral there costs nothing, not even a gate run).
+STATE=$(jobs_state)
+if [ "$STATE" != "0 0" ] && [ "$FORCE" != "yes" ]; then
+  echo "deferred after gate: a job started while the gate ran (running queued = $STATE); origin/master $(git rev-parse --short=8 "$NEW") not merged"
+  exit 2
 fi
 
 git merge --ff-only -q origin/master
@@ -155,4 +199,5 @@ echo "deployed $(echo "$OLD" | cut -c1-8) -> $SHORT  ($(git log -1 --format=%s))
 echo "restart=$RESTARTED  web/*.py changed: ${CHANGED:-none}"
 echo "health repo_head=$RH"
 [ "$RH" = "$SHORT" ] || { echo "FAIL: /api/health repo_head does not name HEAD"; exit 3; }
+mirror_github || exit 5
 exit 0

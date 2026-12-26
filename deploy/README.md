@@ -54,9 +54,11 @@ sudo systemctl enable --now dustbake-api
 - Restart only at **zero Berth leases** (`BERTH_SOCKET=/run/berth/berth.sock berth status`), and
   compare a lease's **age** with the daemon's uptime afterwards: younger than the restart means it
   was granted after (nothing stranded); older means it was stranded.
-- A restart **re-queues** jobs that were `queued` and marks a `running` job
-  `failed — interrupted by a service restart; the run directory is kept`. Nothing is resumed
-  silently.
+- A restart **re-queues** jobs: a `queued` job stays queued, and a `running` job is
+  re-queued by `JobStore._resume` (status `queued`, note "resumed after a service restart;
+  the run is restarted") — the requester asked for a textured object, so a restart delays a
+  generation instead of cancelling it. (The old text here said a running job was marked
+  `failed — interrupted by a service restart`; that was true before `_resume`.)
 - Page changes need **no restart**: `web/index.html` and `web/static/*` are read per request.
 
 ## The one check that says whether the deployed software is current
@@ -81,8 +83,12 @@ The run root pulls `origin` from `lark/dustbake` over SSH with a read-only deplo
 
 ```
 origin  ssh://git@forgejo-dustbake/lark/dustbake.git
-github  https://github.com/RecursiveRabbit/dustbake.git      (mirror only)
+github  ssh://git@github-dustbake/RecursiveRabbit/dustbake.git    (mirror; pushed by deploy.sh, #1351)
 ```
+
+The GitHub push uses sexton's own deploy key: `/home/sexton/.ssh/dustbake-github_ed25519`,
+host alias `github-dustbake` in `~/.ssh/config`, registered on GitHub as a read-write
+deploy key on `RecursiveRabbit/dustbake` (`z620 dustbake mirror (sexton, #1351)`).
 
 ### The deploy path
 
@@ -92,20 +98,37 @@ github  https://github.com/RecursiveRabbit/dustbake.git      (mirror only)
 ```
 
 What it does, in order: `git fetch origin master`; if `origin/master` is already HEAD it
-stops ("up to date"). Otherwise it refuses (exit 2, nothing changed) if any job is
-`running` or `queued` — a restart re-queues queued jobs and fails a running one. Then
-`git merge --ff-only origin/master` (never a force-merge; a diverged branch is refused).
-If any `web/*.py` changed it runs `sudo -n systemctl restart dustbake-api`; `web/index.html`
+says "up to date" and still runs `mirror_github` (see below). Otherwise it runs the QR
+gate on the candidate (§ below; gate on → required to pass), then `git merge --ff-only
+origin/master` (never a force-merge; a diverged branch is refused). A job in flight no
+longer holds the merge: since #1351 the deploy unit sets `DEPLOY_FORCE=yes` (Evans
+2026-12-26: "I want to be hosting Master live at all times"), and a restart does not lose
+the job — `JobStore._resume` requeues a running job (`status` running → queued, note
+"resumed after a service restart; the run is restarted") and the intake batchfile retries.
+`DEPLOY_FORCE=no deploy.sh` still holds for a zero-job slot if a hand wants one. If any
+`web/*.py` changed it runs `sudo -n systemctl restart dustbake-api`; `web/index.html`
 and `web/static/*` are read per request and need no restart, and `pipeline/`/`tools/` run
 per job as subprocesses. Finally it curls `/api/health` and exits 0 only when `repo_head`
-equals the new HEAD.
+equals the new HEAD, then pushes HEAD to GitHub (§ The GitHub mirror, below).
 
 A systemd timer (`dustbake-deploy.timer`, every minute, `deploy/dustbake-deploy.service`
 + `.timer` installed under `/etc/systemd/system/`) runs the same script, so a commit pushed
-to `lark/dustbake` master reaches the workbench within about a minute, and waits for a
-free job slot if one is in flight. That is the whole path from a commit to the served
-bytes: **push to `lark/dustbake` master → the timer pulls → `/api/health` `repo_head` names
-the commit.**
+to `lark/dustbake` master reaches the workbench within about a minute — with a job in
+flight too (#1351) — and is pushed to GitHub in the same tick. That is the whole path from
+a commit to the served bytes: **push to `lark/dustbake` master → the timer pulls →
+`/api/health` `repo_head` names the commit → `git push github HEAD:master`.**
+
+## The GitHub mirror (#1351, 2026-12-26)
+
+`RecursiveRabbit/dustbake` on GitHub is the public mirror of `lark/dustbake`. Since #1351
+(Evans: "When you merge to master I want it deployed and pushed to GitHub") `deploy.sh`
+pushes the deployed HEAD to GitHub on every master advance: after `/api/health` has named
+the new HEAD, `git push github HEAD:master` — fast-forward only (git refuses a non-ff, so
+GitHub is never force-pushed) — and again on the "up to date" path whenever
+`refs/remotes/github/master` does not carry HEAD, so a failed push heals on the next tick.
+A failed push exits 5 after the deploy is already live (the mirror stays behind; the next
+minute's tick retries). The witness is
+`git -C /home/sexton/dustbake-api/run rev-parse github/master` (== HEAD after a push).
 
 After any deploy, the checks are the ones above: `GET /api/health` (`repo_head`), `GET /`
 (the page), `POST /grade {"job":"<run id>"}` (the seven-key record), and
@@ -124,7 +147,9 @@ The web login is the Forgejo account `lark`; the API token stays at
 `deploy.sh` runs the QR regression gate before merging a new `origin/master`: with
 `/home/sexton/qr-regression/state.json` `gate: on`, `qr_regression.py candidate --commit NEW --old OLD`
 tests the candidate in Lark's canonical harness (in her pod). FAIL or BLOCKED -> no merge, exit 4,
-one report on bead `th-1er`.
+one report on bead `th-1er`. A BLOCKED candidate for a src change is sticky in state.json
+`candidate_blocked`: stage the candidate (`deploy/build-candidate.sh <full sha>`, or
+`qr_regression.py stage <sha>` which also clears the block) and the next tick deploys.
 
 A commit that changes `src/` or `Cargo.toml` must have a candidate binary staged for exactly that
 commit BEFORE the gate can test it: `/home/sexton/qr-regression/candidate/dustbake` plus

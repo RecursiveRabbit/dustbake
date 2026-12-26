@@ -114,11 +114,13 @@ was missed. `DEPLOY_FORCE=yes` is the timer default so a merge lands even while 
 is in flight — a running job is requeued and restarted on boot (#1286).
 
 A `src/` or `Cargo.toml` merge needs the QR gate's candidate binary for that commit
-staged before the deploy tick (`deploy/build-candidate.sh <full-40-char-sha>`), or the
-gate blocks the candidate until it is staged. Web- and docs-only merges deploy
-without a candidate. After every merge verify three equal heads: Forgejo master,
-GitHub master (`git ls-remote https://github.com/RecursiveRabbit/dustbake.git
-refs/heads/master`), and live `/api/health .repo_head` (#1351).
+staged before the gate can test it; since #1351 the deploy tick stages it itself
+(`deploy/build-candidate.sh <full-40-char-sha>` under `stage.lock`) before asking the
+gate. A hand can also stage with `deploy/build-candidate.sh <sha>` or
+`qr_regression.py stage <sha>`. Web- and docs-only merges deploy without a candidate.
+After every merge verify three equal heads: Forgejo master, GitHub master
+(`git ls-remote https://github.com/RecursiveRabbit/dustbake.git refs/heads/master`),
+and live `/api/health .repo_head` (#1351).
 
 ## License
 

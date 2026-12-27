@@ -57,6 +57,36 @@ except Exception: print("no")' "$QRG/candidate/candidate.json" "$QRG/candidate/d
 # next tick; refs/remotes/github/master (git updates it on a successful push) is the
 # witness that the mirror already carries HEAD.
 GITHUB_REMOTE=$(git config --get remote.github.url || true)
+# #1358 (2026-12-27): qr-regression/deployed-dustbake is only refreshed by the daily
+# 06:20 run, so after an auto-stage deploy it can lag the live runner binary until the
+# next daily tick. Refresh that snapshot from the live runner binary on every deploy.sh
+# run (up-to-date and deploy paths); /api/health remains the authoritative live identity.
+refresh_qr_deployed() {
+  python3 - "$RUN/../runner/dustbake" <<'QR_PY' || true
+import json, os, shutil, sys
+from pathlib import Path
+try:
+    cfg = json.load(open("/home/sexton/qr-regression/config.json"))
+    dst = Path(cfg["canonical"]["deployed_bin_host"]) if cfg.get("canonical", {}).get("deployed_bin_host") else None
+except Exception:
+    dst = None
+if dst is None:
+    sys.exit(0)
+src = Path(sys.argv[1])
+try:
+    if not src.is_file() or (dst.is_file() and os.path.samefile(src, dst)):
+        sys.exit(0)
+    if dst.is_file() and src.read_bytes() == dst.read_bytes():
+        print("qr-record: deployed-dustbake already current")
+        sys.exit(0)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst); os.chmod(dst, 0o755)
+    print("qr-record: refreshed deployed-dustbake from live runner binary")
+except Exception as exc:
+    print("qr-record: refresh failed:", type(exc).__name__, exc)
+QR_PY
+}
+
 mirror_github() {
   if [ -z "$GITHUB_REMOTE" ]; then
     echo "mirror: no github remote in the run root — GitHub not pushed"
@@ -87,6 +117,7 @@ OLD=$(git rev-parse HEAD)
 NEW=$(git rev-parse origin/master)
 if [ "$OLD" = "$NEW" ]; then
   echo "up to date $(git rev-parse --short=8 HEAD)"
+  refresh_qr_deployed
   mirror_github || exit 5
   exit 0
 fi
@@ -248,5 +279,6 @@ echo "deployed $(echo "$OLD" | cut -c1-8) -> $SHORT  ($(git log -1 --format=%s))
 echo "restart=$RESTARTED  web/*.py changed: ${CHANGED:-none}"
 echo "health repo_head=$RH"
 [ "$RH" = "$SHORT" ] || { echo "FAIL: /api/health repo_head does not name HEAD"; exit 3; }
+refresh_qr_deployed
 mirror_github || exit 5
 exit 0

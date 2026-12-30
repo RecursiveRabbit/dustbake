@@ -2046,5 +2046,61 @@ class DashboardTest(unittest.TestCase):
         self.assertNotIn("badge version", solo_html)
 
 
+    def test_delete_finished_job_removes_run_dir_and_all_projections(self):
+        job = self.store.create("probe.glb", "mistaken probe", 4, 512, b"glb")
+        self.wait(job["id"])
+        self.store._update(job["id"], status="failed", error="Not available.")
+        _, open_before = self.json_request("/api/open")
+        self.assertIn(job["id"], [row["id"] for row in open_before["open"]])
+        _, reviews_before = self.json_request("/api/reviews")
+        self.assertIn(job["id"], [row["id"] for row in reviews_before["queue"]])
+        job_dir = self.store.root / job["id"]
+        self.assertTrue(job_dir.is_dir())
+        status, result = self.json_request(f"/api/jobs/{job['id']}", "DELETE")
+        self.assertEqual(status, 200)
+        self.assertEqual(result.get("id"), job["id"])
+        self.assertTrue(result.get("deleted"))
+        self.assertFalse(job_dir.exists(), "run directory must be removed")
+        self.assertEqual(self.json_request(f"/api/jobs/{job['id']}")[0], 404)
+        _, jobs = self.json_request("/api/jobs")
+        self.assertNotIn(job["id"], [row["id"] for row in jobs["jobs"]])
+        _, opened = self.json_request("/api/open")
+        self.assertNotIn(job["id"], [row["id"] for row in opened["open"]])
+        _, reviews = self.json_request("/api/reviews")
+        self.assertNotIn(job["id"], [row["id"] for row in reviews["queue"]])
+
+    def test_delete_refuses_active_job_with_409(self):
+        jid = "aaaaaaaaaaaa"
+        d = self.store.root / jid
+        (d / "out").mkdir(parents=True)
+        (d / "status.json").write_text(json.dumps({
+            "id": jid, "filename": "active.glb", "description": "running",
+            "status": "running", "created_at": "2026-12-30T12:00:00-05:00",
+            "files": [], "requested_by": None,
+        }))
+        self.store.invalidate()
+        status, err = self.json_request(f"/api/jobs/{jid}", "DELETE")
+        self.assertEqual(status, 409)
+        self.assertIn("running", err.get("error", ""))
+        self.assertTrue(d.is_dir(), "an active run dir must not be deleted")
+        status, err = self.json_request(f"/api/jobs/{jid}/withdraw", "POST", {})
+        self.assertEqual(status, 409)
+        self.assertTrue(d.is_dir())
+
+    def test_withdraw_post_alias_and_origin_guard(self):
+        job = self.store.create("probe2.glb", "mistaken probe", 4, 512, b"glb")
+        self.wait(job["id"])
+        status, _ = self.json_request(f"/api/jobs/{job['id']}/withdraw", "POST", {},
+                                      origin="http://evil.example:18900")
+        self.assertEqual(status, 403)
+        self.assertTrue((self.store.root / job["id"]).is_dir())
+        status, result = self.json_request(f"/api/jobs/{job['id']}/withdraw", "POST", {},
+                                           origin=self.base)
+        self.assertEqual(status, 200)
+        self.assertTrue(result.get("deleted"))
+        self.assertFalse((self.store.root / job["id"]).exists())
+        status, _ = self.json_request("/api/jobs/000000000000", "DELETE")
+        self.assertEqual(status, 404)
+
 if __name__ == "__main__":
     unittest.main()

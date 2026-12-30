@@ -20,6 +20,7 @@ import os
 import queue
 import re
 import signal
+import shutil
 import struct
 import subprocess
 import sys
@@ -78,6 +79,9 @@ STATIC_TYPES = {
     ".map": "application/json; charset=utf-8",
 }
 SAFE_JOB_ID = re.compile(r"^[0-9a-f]{12}$")
+
+class JobActiveError(Exception):
+    """A queued/running job cannot be deleted; withdraw it after it finishes."""
 
 # Forced hero shots (th-s3q): each `--view AZ/EL` passed to `dustbake run` pins that
 # camera to the planner's hero rung (locked into the order, never dropped; see
@@ -1344,6 +1348,30 @@ class JobStore:
             job["ticket"] = {"filed": False, "bead": None, "external_ref": None}
         return job
 
+    def delete(self, job_id: str) -> dict:
+        """Remove a finished job's run dir and drop it from every read projection.
+
+        For mistaken/probe submissions (Evans 2026-12-30, c9744b07cae9) that should never
+        have been accepted. Only terminal jobs can be deleted; queued/running jobs raise
+        JobActiveError (the worker owns their run dir). The snapshot invalidation bumps
+        the revision so open pages/SSE see the row disappear immediately.
+        """
+        if not SAFE_JOB_ID.fullmatch(job_id):
+            raise ValueError("Bad job id")
+        with self._cache_lock:
+            job_dir = self.root / job_id
+            status_path = job_dir / "status.json"
+            if not status_path.is_file():
+                raise FileNotFoundError(job_id)
+            job = self._read(job_id)
+            status = job.get("status")
+            if status in ("queued", "running"):
+                raise JobActiveError("job %s is %s; only a finished job can be deleted" % (job_id, status))
+            shutil.rmtree(job_dir)
+            self.invalidate()
+            return {"id": job_id, "deleted": True, "status": status,
+                    "filename": job.get("filename")}
+
     def list(self) -> list[dict]:
         # Shallow copies: callers add presentation fields (e.g. /api/reviews sets "files")
         # and must not mutate the shared snapshot.
@@ -2026,7 +2054,9 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                             "GET /api/jobs/<id>/failure",
                             "GET /api/jobs/<id>/grade",
                             "GET /api/jobs/<id>", "GET /api/jobs/<id>/files", "GET /api/jobs/<id>/files/<name>",
-                            "GET /api/jobs/<id>/log"],
+                            "GET /api/jobs/<id>/log",
+                            "DELETE /api/jobs/<id> (delete a finished mistaken/probe job: removes its run dir, drops it from /api/jobs, /api/open, /api/reviews)",
+                            "POST /api/jobs/<id>/withdraw (alias for DELETE /api/jobs/<id>)",],
                 })
             if path == "/api/jobs":
                 return self._json({"jobs": store.list()})
@@ -2354,10 +2384,36 @@ def make_handler(store: JobStore, allowed_hosts: set[str], readers_file: Path | 
                 return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
             return self._json(stored, HTTPStatus.CREATED)
 
+        def _delete_job(self, job_id: str) -> None:
+            """Shared implementation for DELETE /api/jobs/<id> and POST .../withdraw."""
+            try:
+                result = store.delete(job_id)
+            except JobActiveError as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.CONFLICT)
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            except FileNotFoundError:
+                return self._json({"error": "job not found"}, HTTPStatus.NOT_FOUND)
+            except OSError as exc:
+                return self._json({"error": "delete failed: %s" % exc}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            return self._json(result, HTTPStatus.OK)
+
+        def do_DELETE(self) -> None:
+            if not self._host_ok() or not self._origin_ok():
+                return self._json({"error": "origin not allowed"}, HTTPStatus.FORBIDDEN)
+            path = unquote(urlsplit(self.path).path)
+            match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})", path)
+            if not match:
+                return self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+            return self._delete_job(match.group(1))
+
         def do_POST(self) -> None:
             if not self._host_ok() or not self._origin_ok():
                 return self._json({"error": "origin not allowed"}, HTTPStatus.FORBIDDEN)
             path = urlsplit(self.path).path
+            withdraw_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/withdraw", path)
+            if withdraw_match:
+                return self._delete_job(withdraw_match.group(1))
             if path == "/grade":
                 return self._grade()
             flag_match = re.fullmatch(r"/api/jobs/([0-9a-f]{12})/flag", path)

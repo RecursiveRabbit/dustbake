@@ -286,6 +286,54 @@ class TicketingTest(unittest.TestCase):
         self.assertEqual(record["phase"], "achieved")
         self.assertEqual(len(self.client.closed), 1)
 
+    def test_legacy_accept_flag_never_files_a_bead_or_reopens(self):
+        """th-9oq: a pre-#1233 accept-flag record is a rating, not a user report."""
+        # a succeeded job with only a legacy accept flag files no bead
+        self.write_job("aaaaaaaaaaaa", status="succeeded", exit_code=0, error=None,
+                       postflight=self._passed_postflight(),
+                       created_at="2026-12-15T07:00:00-05:00",
+                       finished_at="2026-12-15T07:01:00-05:00")
+        self.store.add_flag("aaaaaaaaaaaa",
+                            "review: accept \u00b7 reason: Acceptable result \u00b7 corrections: Accept.",
+                            "evans")
+        self.sweep()
+        self.assertEqual(self.client.created, [])
+        self.assertEqual(ticketing.lifecycle(self.store, [self.store._read("aaaaaaaaaaaa")])["phase"],
+                         "checks_passed")
+
+        # an existing bead: a legacy accept flag on the new attempt leaves it checks_passed,
+        # then the acceptance closes it, and another legacy accept flag does not reopen it
+        self.write_job("bbbbbbbbbbbb", status="failed", created_at="2026-12-15T06:00:00-05:00",
+                       finished_at="2026-12-15T06:01:00-05:00")
+        self.sweep()
+        self.assertEqual(len(self.client.created), 1)
+        self.write_job("cccccccccccc", status="succeeded", exit_code=0, error=None,
+                       postflight=self._passed_postflight(), repair_of="bbbbbbbbbbbb",
+                       repair_class="C", repair_attempt=1, repair_trigger="manual",
+                       created_at="2026-12-15T07:10:00-05:00",
+                       finished_at="2026-12-15T07:11:00-05:00")
+        self.store.add_flag("cccccccccccc", "review: accept \u00b7 reason: Acceptable result",
+                            "evans")
+        self.sweep()
+        record = json.loads((self.root / "bbbbbbbbbbbb" / "ticket.json").read_text())
+        self.assertEqual(record["phase"], "checks_passed")
+        self.store.add_acceptance("cccccccccccc", "evans", "looked at the four views")
+        self.sweep()
+        self.assertEqual(len(self.client.closed), 1)
+        record = json.loads((self.root / "bbbbbbbbbbbb" / "ticket.json").read_text())
+        self.assertEqual(record["phase"], "achieved")
+        # a later legacy accept flag on the newest attempt is still not a user report
+        self.store.add_flag("cccccccccccc", "review: accept \u00b7 reason: Great", "evans")
+        self.sweep()
+        self.assertEqual(record["phase"], "achieved")
+        record = json.loads((self.root / "bbbbbbbbbbbb" / "ticket.json").read_text())
+        self.assertEqual(record["phase"], "achieved")
+        self.assertEqual(self.client.reopened, [])
+        # a real flag after acceptance still reopens on the same row
+        self.store.add_flag("cccccccccccc", "the ochre panels are missing", "evans")
+        self.sweep()
+        self.assertEqual(len(self.client.reopened), 1)
+
     def test_review_reject_files_by_reason_and_grouping(self):
         """2026-12-20: review rejects route to one bead per canonical reason, not per job;
         same reason (case/whitespace folded) -> same bead + another job comment; new reason -> new bead."""

@@ -88,6 +88,23 @@ REVIEW_REASON_PREFIX = "dustbake:review-reason:"
 REVIEW_REASON_DIR = "review-reasons"
 
 
+# Pre-#1233 /accept (rating review) also wrote a flag record whose text starts
+# "review: accept". It is a rating, not a user report: never a rejection, never reopens
+# or files a bead. Forward accepts write no flag (add_review is rating-only on accept);
+# any legacy accept-flag already on disk is ignored wherever flags are read.
+LEGACY_ACCEPT_FLAG_PREFIX = "review: accept"
+
+
+def is_legacy_accept_flag(flag) -> bool:
+    return (isinstance(flag, dict)
+            and str(flag.get("whats_wrong") or "").strip().startswith(LEGACY_ACCEPT_FLAG_PREFIX))
+
+
+def effective_flags(flags) -> list:
+    """Flag entries that are actual user reports (legacy accept-flag records dropped)."""
+    return [f for f in (flags or []) if isinstance(f, dict) and not is_legacy_accept_flag(f)]
+
+
 # ---------------------------------------------------------------------------------------
 # config
 # ---------------------------------------------------------------------------------------
@@ -553,8 +570,8 @@ def build_description(store, root: dict, req: dict, group: list, verdict: dict, 
             if not gid:
                 continue
             try:
-                flags += [(gid, f) for f in ((store.read_flag(gid) or {}).get("flags") or [])
-                          if isinstance(f, dict)]
+                flags += [(gid, f) for f in effective_flags(
+                          (store.read_flag(gid) or {}).get("flags") or [])]
             except Exception:
                 pass
     if flags:
@@ -608,7 +625,8 @@ def _event_comments(store, root: dict, group: list, public_url: str | None = Non
             if not gid:
                 continue
             try:
-                flags += [(gid, f) for f in ((store.read_flag(gid) or {}).get("flags") or [])]
+                flags += [(gid, f) for f in effective_flags(
+                          (store.read_flag(gid) or {}).get("flags") or [])]
             except Exception:
                 pass
     for gid, f in flags:
@@ -705,8 +723,8 @@ def lifecycle(store, group: list) -> dict:
     flags, accepts = [], []
     for gid in ids:
         try:
-            flags += [(gid, f) for f in ((store.read_flag(gid) or {}).get("flags") or [])
-                      if isinstance(f, dict)]
+            flags += [(gid, f) for f in effective_flags(
+                      (store.read_flag(gid) or {}).get("flags") or [])]
         except Exception:
             pass
         try:
@@ -925,7 +943,7 @@ def sweep(store, client=None, now: datetime | None = None, since: datetime | Non
                     continue  # the reject is carried by the review-reason bead, not a per-job bead
                 # A user reject (flag) is a report even when the automatic re-run already
                 # succeeded and the request reads `updated` (or is re-running): file it.
-                flagged = any(((store.read_flag(g.get("id")) or {}).get("flags") or [])
+                flagged = any(effective_flags((store.read_flag(g.get("id")) or {}).get("flags") or [])
                               for g in group if g.get("id")) if hasattr(store, "read_flag") else False
                 if req.get("state") not in ("failed", "repair_queue", "needs_work"):
                     if not flagged or lifecycle(store, group)["phase"] not in ("failed", "reopened"):

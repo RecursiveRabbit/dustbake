@@ -745,7 +745,7 @@ class JobStore:
                 job = self._read(job_id)
             except (OSError, ValueError, json.JSONDecodeError):
                 job = {"id": job_id}
-            for entry in record.get("flags") or []:
+            for entry in ticketing.effective_flags(record.get("flags") or []):
                 rows.append({"job": job_id, "filename": job.get("filename"),
                              "description": job.get("description"),
                              "status": job.get("status"), "at": entry.get("at"),
@@ -1187,9 +1187,9 @@ class JobStore:
                 if requester:
                     break
 
-        flags_job = (self.read_flag(job_id) or {}).get("flags") or []
+        flags_job = ticketing.effective_flags((self.read_flag(job_id) or {}).get("flags") or [])
         last_flag_job = flags_job[-1] if flags_job else None
-        flags_latest = (self.read_flag(latest_id) or {}).get("flags") or []
+        flags_latest = ticketing.effective_flags((self.read_flag(latest_id) or {}).get("flags") or [])
         last_flag = flags_latest[-1] if flags_latest else None
         accepts_all = []
         for member in members:
@@ -1295,7 +1295,7 @@ class JobStore:
         job_id = job.get("id", "")
         lin = lineage or self._lineage(job_id, rows)
         record = self.read_flag(job_id)
-        flags = (record or {}).get("flags") or []
+        flags = ticketing.effective_flags((record or {}).get("flags") or [])
         job["flag"] = dict(flags[-1], count=len(flags)) if flags else None
         review_record = self.read_review(job_id)
         reviews = (review_record or {}).get("reviews") or []

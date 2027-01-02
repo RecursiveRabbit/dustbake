@@ -350,6 +350,29 @@ class DashboardTest(unittest.TestCase):
                                       {"evidence": "x"}, headers=self.auth("dova"))
         self.assertEqual(status, 404)
 
+    def test_legacy_accept_flag_is_a_rating_not_a_user_report(self):
+        """th-9oq: pre-#1233 accept wrote a flag 'review: accept ...'; it must not hold the
+        request in needs_work, and the flags survey must not report it as a user report."""
+        result = self._new_job_as("dova")
+        jid = result["id"]
+        stored = self.store.add_flag(
+            jid, "review: accept \u00b7 reason: Acceptable result \u00b7 corrections: Accept.", "evans")
+        self.assertEqual(stored["count"], 1)
+        _, view = self.json_request(f"/api/jobs/{jid}")
+        self.assertEqual(view["request"]["state"], "generated_unverified")
+        self.assertTrue(view["request"]["open"])
+        self.assertIsNone(view["flag"])
+        self.assertEqual(view["request"]["flag_count"], 0)
+        _, flags = self.json_request("/api/flags")
+        self.assertEqual([f for f in flags["flags"] if f["job"] == jid], [])
+        self.assertEqual(view["request"]["requester"], "dova")
+        # a genuine user report still reopens it to needs_work
+        self.store.add_flag(jid, "the panels are grey, not ochre", "evans")
+        _, view = self.json_request(f"/api/jobs/{jid}")
+        self.assertEqual(view["request"]["state"], "needs_work")
+        self.assertEqual(view["request"]["flag_count"], 1)
+        self.assertIn("panels are grey", view["request"]["reason"])
+
     def test_acceptance_requires_an_authenticated_reader(self):
         """#1176: no token (naming anyone in the body) and an unknown token are refused; the
         derived state stays open and no acceptance record is written."""
